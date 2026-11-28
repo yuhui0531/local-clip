@@ -400,6 +400,11 @@ private actor SuspendingPinnedStore: HistoryRepository {
         hidden.revision = 1
         await fakeStore.setSettings(hidden)
         try await wait { controller.count == 0 }
+        // 取消回调异步标记；并行负载下按超时轮询，不假设即时可见，by AI.Coding。
+        let cancelDeadline = ContinuousClock.now + .seconds(5)
+        while !(await fakeStore.detailCancelled), ContinuousClock.now < cancelDeadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
         #expect(await fakeStore.detailCancelled)
         #expect(!loadingWindow.hasDisplayedContent)
         #expect(loadingWindow.contentMode == .empty)
