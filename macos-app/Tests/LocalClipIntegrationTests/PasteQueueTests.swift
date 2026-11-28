@@ -66,9 +66,15 @@ import Testing
     /// 按选择顺序逐项粘贴，处理中再按忽略；用完自动结束并注销快捷键，by AI.Coding。
     @Test func pastesInOrderAndEnds() async throws {
         let h = try await harness(); defer { try? FileManager.default.removeItem(at: h.root) }
-        h.model.startPasteQueue(h.ids)
+        h.model.refresh()
+        try await until(h) { !h.model.historyBusy }
+        h.model.select(h.ids[1])
+        h.model.choose(h.ids[0], modifiers: .command)
+        h.model.choose(h.ids[2], modifiers: .command)
+        #expect(h.model.orderedSelection == Array(h.ids.reversed()))
+        h.model.startPasteQueue(h.model.pickedSelection)
         #expect(h.model.pasteQueueActive && h.recorder.registered == 1 && h.model.pasteQueueStatus?.hasPrefix("粘贴队列 0/3") == true)
-        for (step, text) in ["first", "second", "third"].enumerated() {
+        for (step, text) in ["second", "first", "third"].enumerated() {
             h.model.pasteQueueNext(target: h.apps.remembered)
             h.model.pasteQueueNext(target: h.apps.remembered)   // 处理中重入被忽略
             // 最后一项完成后队列结束、位置清零，所以只看事件数与反馈数。

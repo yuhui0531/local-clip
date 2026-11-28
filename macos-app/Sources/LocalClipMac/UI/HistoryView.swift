@@ -341,11 +341,25 @@ private struct HistoryScroller: View {
     @State private var scrollPosition = ScrollPosition(edge: .leading)
     @State private var scrollWheelState = HistoryScrollWheel.State()
     var body: some View {
-        ScrollViewReader { proxy in
+        let snapshot = list.snapshot
+        let positions = Dictionary(uniqueKeysWithValues: zip(snapshot.selectionOrder, 1...))
+        let selectionKey = snapshot.selectedIDs.hashValue
+        let hasNonText = snapshot.items.contains { positions[$0.id] != nil && ($0.kind == .image || $0.kind == .mixed) }
+        return ScrollViewReader { proxy in
             ScrollView(.horizontal) {
                 LazyHStack(spacing: HistoryView.cardSpacing) {
-                    ForEach(Array(strip.model.items.enumerated()), id: \.element.id) { index, item in
-                        ClipCard(item: item, index: index, selected: strip.model.selectedIDs.contains(item.id) || (strip.model.contentEditorPresented && strip.model.contentEditor?.id == item.id), dragging: strip.draggedIDs.contains(item.id), editing: strip.renamingID == item.id, hidden: strip.hideContents, quickModifiers: strip.model.settings.quickModifiers, height: strip.cardHeight, categoryID: strip.categoryID, categories: strip.categories, target: strip.target, selectionCount: strip.model.selectedIDs.contains(item.id) ? strip.model.selectedIDs.count : 0, selectionHasNonText: strip.model.items.contains { strip.model.selectedIDs.contains($0.id) && ($0.kind == .image || $0.kind == .mixed) }, queueShortcut: strip.model.settings.queueShortcut, model: strip.model, previewGeneration: strip.focusRequest, detailPending: strip.detailPending && strip.model.selectedID == item.id, showsQuickBadge: strip.quickBadges, selectionKey: strip.model.selectedIDs.contains(item.id) ? strip.model.selectedIDs.hashValue : 0).equatable().id(item.id)
+                    ForEach(Array(snapshot.items.enumerated()), id: \.element.id) { index, item in
+                        let position = positions[item.id]
+                        ClipCard(item: item, index: index,
+                            selected: position != nil || (strip.model.contentEditorPresented && strip.model.contentEditor?.id == item.id),
+                            dragging: strip.draggedIDs.contains(item.id), editing: strip.renamingID == item.id,
+                            hidden: strip.hideContents, quickModifiers: strip.model.settings.quickModifiers, height: strip.cardHeight,
+                            categoryID: strip.categoryID, categories: strip.categories, target: strip.target,
+                            selectionCount: position == nil ? 0 : positions.count, selectionHasNonText: hasNonText,
+                            queueShortcut: strip.model.settings.queueShortcut, model: strip.model, previewGeneration: strip.focusRequest,
+                            detailPending: strip.detailPending && snapshot.selectedID == item.id, showsQuickBadge: strip.quickBadges,
+                            pickOrder: positions.count >= 2 ? position : nil, selectionKey: position == nil ? 0 : selectionKey
+                        ).equatable().id(item.id)
                             .transition(.opacity.combined(with: .scale(scale: 0.92)))
                             // 详情贴着所选卡片弹出，而不是远在底栏右侧的按钮，by AI.Coding。
                             // 详情内容备好后才弹出，弹出即最终尺寸，by AI.Coding。
@@ -531,7 +545,7 @@ private struct HistoryMultiSelectBar: View {
                 if failure { errorButton }
                 Menu {
                     joinMenu(blocked)
-                    Button("加入粘贴队列") { model.startPasteQueue(model.orderedSelection) }
+                    Button("加入粘贴队列") { model.startPasteQueue(model.pickedSelection) }
                     Menu("加入分类") { SelectedCategoryItems(model: model, value: value, divided: true) }.disabled(categoryDisabled)
                     Button(favorite ? "取消收藏" : "收藏") { model.change(.favorites(model.orderedSelection, !favorite)) }.disabled(!model.canDisplayContents)
                     Divider()
@@ -547,7 +561,7 @@ private struct HistoryMultiSelectBar: View {
                 Menu { joinItems } label: { barIcon("text.append") }
                     .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize()
                     .disabled(blocked).help(blocked ? "合并粘贴：所选内容包含无文本项目" : "合并粘贴").accessibilityLabel("合并粘贴")
-                ToolbarIconButton(symbol: "list.number", help: "加入粘贴队列：每按一次 \(HotKeyService.label(model.settings.queueShortcut)) 依次粘贴下一项", label: "加入粘贴队列") { model.startPasteQueue(model.orderedSelection) }
+                ToolbarIconButton(symbol: "list.number", help: "加入粘贴队列：每按一次 \(HotKeyService.label(model.settings.queueShortcut)) 依次粘贴下一项", label: "加入粘贴队列") { model.startPasteQueue(model.pickedSelection) }
                 Menu { SelectedCategoryItems(model: model, value: value, divided: true) } label: { barIcon("folder") }
                     .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize().disabled(categoryDisabled).help("加入分类").accessibilityLabel("加入分类")
                 ToolbarIconButton(symbol: favorite ? "star.fill" : "star", tint: favorite ? .orange : nil, help: favorite ? "取消收藏" : "收藏") { model.change(.favorites(model.orderedSelection, !favorite)) }
@@ -721,6 +735,7 @@ struct ClipCard: View, Equatable {
     var detailPending = false
     /// 按住快速粘贴修饰键时才显示⌘N角标，by AI.Coding。
     var showsQuickBadge = false
+    var pickOrder: Int? = nil
     /// 所选组身份：组成员变化时重新判定VoiceOver“纯文本复制”，未选中为0，by AI.Coding。
     var selectionKey = 0
     @State private var plainCopyAllowed = false
@@ -795,7 +810,7 @@ struct ClipCard: View, Equatable {
             && lhs.categoryID == rhs.categoryID && lhs.categories == rhs.categories && lhs.target == rhs.target
             && lhs.selectionCount == rhs.selectionCount && lhs.selectionHasNonText == rhs.selectionHasNonText && lhs.queueShortcut == rhs.queueShortcut
             && (lhs.item.kind != .file || lhs.previewGeneration == rhs.previewGeneration) && lhs.detailPending == rhs.detailPending
-            && lhs.showsQuickBadge == rhs.showsQuickBadge && lhs.selectionKey == rhs.selectionKey
+            && lhs.showsQuickBadge == rhs.showsQuickBadge && lhs.pickOrder == rhs.pickOrder && lhs.selectionKey == rhs.selectionKey
     }
     private var code: Bool { item.kind == .text && detectedLanguage != nil }
     /// 代码上限12.5pt，普通文本沿用原字号与紧凑布局，by AI.Coding。
@@ -939,6 +954,14 @@ struct ClipCard: View, Equatable {
     }
     /// 初始化编辑内容，不把种类默认标题误存成自定义名称，by AI.Coding。
     private func startNameEditing() { nameDraft = item.title ?? "" }
+    private func numberBadge(_ text: String, background: Color) -> some View {
+        Text(verbatim: text)
+            .font(.system(size: LCStyle.FontSize.caption, weight: .medium, design: .monospaced))
+            .padding(.horizontal, LCStyle.Spacing.xs).padding(.vertical, 1)
+            .background(background, in: RoundedRectangle(cornerRadius: LCStyle.Radius.control))
+            .fixedSize()
+            .accessibilityHidden(true)
+    }
     private var cardBody: some View {
         VStack(spacing: 0) {
             HStack(spacing: tiny ? 4 : 7) {
@@ -964,6 +987,9 @@ struct ClipCard: View, Equatable {
                     else { Image(systemName: symbol).font(.system(size: tiny ? 11 : 15, weight: .medium))
                         .frame(maxWidth: .infinity, maxHeight: .infinity).background(Color.white.opacity(0.18), in: RoundedRectangle(cornerRadius: LCStyle.Radius.control, style: .continuous)) }
                 }.frame(width: iconSize, height: iconSize).help(sourceDescription)
+                if let pickOrder, !hidden {
+                    numberBadge(String(pickOrder), background: Color(nsColor: headerText).opacity(0.15))
+                }
             }.foregroundStyle(Color(nsColor: headerText)).padding(.leading, tiny ? 8 : 14).padding(.trailing, tiny ? 6 : 10)
                 .frame(height: headerHeight).background(Color(nsColor: headerColor))
             // 正文独占剩余区域；长文件名和多行文字只能在正文内截断，不挤掉标题和底栏。
@@ -1001,13 +1027,10 @@ struct ClipCard: View, Equatable {
                         .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(item.id)) } action: { infoRect = $0 }
                 }
                 if index < 9 && !tiny {
-                    Text(HotKeyService.label(Shortcut(keyCode: [18,19,20,21,23,22,26,28,25][index], modifiers: quickModifiers)))
-                        .font(.system(size: LCStyle.FontSize.caption, weight: .medium, design: .monospaced))
-                        .padding(.horizontal, 4).padding(.vertical, 1)
-                        .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: LCStyle.Radius.control))
+                    numberBadge(HotKeyService.label(Shortcut(keyCode: [18,19,20,21,23,22,26,28,25][index], modifiers: quickModifiers)),
+                                background: Color.primary.opacity(0.05))
                         .opacity(showsQuickBadge ? 1 : 0)
                         .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: showsQuickBadge)
-                        .accessibilityHidden(true)
                 }
             // 度量文字用 meta 等宽数字；tiny 卡片仍用 caption，角标自带字体不受影响，by AI.Coding。
             }.font(.system(size: tiny ? LCStyle.FontSize.caption : LCStyle.FontSize.meta).monospacedDigit()).foregroundStyle(.secondary).padding(.horizontal, tiny ? 8 : 12)
@@ -1059,6 +1082,7 @@ struct ClipCard: View, Equatable {
             // 每张卡片只暴露一个可操作元素；重命名时保留原生输入框，by AI.Coding。
             .accessibilityElement(children: editing ? .contain : .ignore)
             .accessibilityLabel(accessibilityDescription).accessibilityAddTraits(selected ? [.isButton, .isSelected] : [.isButton])
+            .accessibilityValue(hidden ? "" : pickOrder.map { "第 \($0) 个选中" } ?? "")
             .accessibilityAction { model.select(item.id) }
             .accessibilityAction(named: Text("复制并粘贴")) { model.doubleClick(item.id) }
             .accessibilityAction(named: Text("重命名")) { model.beginRename(item.id) }
@@ -1125,7 +1149,7 @@ struct ClipCard: View, Equatable {
                             Button(style.title) { style == .newline ? model.perform() : model.perform(.plainText, join: style) }
                         }
                     }.disabled(blocked).help(blocked ? "所选内容包含无文本项目" : "按所选方式合并后粘贴")
-                    Button("加入粘贴队列") { model.startPasteQueue(model.orderedSelection) }
+                    Button("加入粘贴队列") { model.startPasteQueue(model.pickedSelection) }
                         .help("每按一次 \(HotKeyService.label(model.settings.queueShortcut)) 依次粘贴下一项")
                 }
                 Divider()

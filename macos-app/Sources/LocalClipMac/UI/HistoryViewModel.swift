@@ -69,7 +69,8 @@ import LocalClipCore
         }
     }
     @Published public private(set) var sourceSuggestions: [SourceAttribution] = []
-    public private(set) var selectedIDs: Set<ClipID> { get { listState[\.selectedIDs] } set { listState[\.selectedIDs] = newValue } }
+    public var selectedIDs: Set<ClipID> { listState.current.selectedIDs }
+    public var pickedSelection: [ClipID] { listState.current.selectionOrder }
     @Published public var categoryColor = "34C759"
     @Published public var actualPanelHeight = 340.0
     @Published public var dragActive = false
@@ -738,7 +739,7 @@ import LocalClipCore
                 }
                 listState.update {
                     if !preserveWindow {
-                        selectedIDs.removeAll()
+                        listState.replace(nil)
                         anchorID = nil
                         scrollAnchor = nil; historyOffset = 0
                         scrollRestoration = .init(offset: 0)
@@ -749,10 +750,9 @@ import LocalClipCore
                     }
                     items = visible; cursor = window.cursor; loading = false; listState.queryStatus.update(failed: false)
                     if preserveWindow {
-                        selectedIDs.formIntersection(Set(items.map(\.id)))
+                        listState.retain(itemIDs)
                         if firstCardPending { firstCardPending = false; select(items.first?.id) }
-                        else if let selectedID, contains(selectedID) { select(selectedID, preserveSelection: true) }
-                        else { select(items.isEmpty ? nil : items[min(previousIndex, items.count - 1)].id) }
+                        else { selectAfterPruning(fallback: items.isEmpty ? nil : items[min(previousIndex, items.count - 1)].id) }
                     } else {
                         firstCardPending = false; select(items.first?.id)
                     }
@@ -829,7 +829,7 @@ import LocalClipCore
     /// 高亮立即更新；快速连续选择取消旧元数据请求，完整正文仅在详情打开时读取。
     public func select(_ id: ClipID?, preserveSelection: Bool = false, keepDetail: Bool = false) {
         guard !dragActive else { return }
-        if !preserveSelection { selectedIDs = Set(id.map { [$0] } ?? []); anchorID = id }
+        if !preserveSelection { listState.replace(id); anchorID = id }
         if selectedID == id {
             guard let id else { return }
             // 同一ID仅元数据变化时保留正文；内容变化时重载详情，避免复制或检视旧版本。
@@ -948,14 +948,23 @@ import LocalClipCore
     private func isVisible(_ item: ClipSummary) -> Bool {
         !pendingDeletion.contains(item.id) && (settings.retentionDays == 0 || item.isProtected || item.lastCopiedAt > clock.now() - Int64(settings.retentionDays) * dayMS)
     }
+    /// 主选项失效时先聚焦仍选中的卡片，整组选项都消失才选相邻卡片，by AI.Coding。
+    private func selectAfterPruning(fallback: ClipID?) {
+        let picks = pickedSelection
+        guard let first = picks.first else { select(fallback); return }
+        let focus = selectedID.flatMap { picks.contains($0) ? $0 : nil } ?? first
+        if let anchorID, !contains(anchorID) { self.anchorID = focus }
+        select(focus, preserveSelection: true)
+    }
     /// 唤醒和精确截止任务复查内存状态；所有异步发布同时调用相同规则。
     func revalidateVisibleContent() {
-        let previousCount = items.count
-        items.removeAll { !isVisible($0) }; selectedIDs.subtract(pendingDeletion)
+        let previousIDs = itemIDs
+        items.removeAll { !isVisible($0) }
+        listState.remove(previousIDs.subtracting(itemIDs).union(pendingDeletion))
         if let detail, !isVisible(detail.summary) { invalidateDetail() }
-        if let selectedID, !contains(selectedID) { select(items.first?.id) }
+        if let selectedID, !contains(selectedID) { selectAfterPruning(fallback: items.first?.id) }
         // 本页到期后重新取第一页，让更旧但仍有效的收藏不会困在不可见的下一页。
-        if previousCount != items.count { refresh() }
+        if previousIDs.count != items.count { refresh() }
         scheduleVisibilityDeadline()
     }
     /// 只安排当前可见普通内容的最近期限，避免持续轮询全库。
@@ -989,7 +998,7 @@ import LocalClipCore
     private var panelPasteInProgress = false
     /// 按配置动作执行；输出状态不会写成目标已接收。
     public func perform(_ format: OutputFormat? = nil, action: PasteAction? = nil, transform: TextTransform? = nil, join: JoinStyle = .newline, ids: [ClipID]? = nil) {
-        let ids = ids ?? orderedSelection
+        let ids = ids ?? pickedSelection
         guard !panelPasteInProgress, !ids.isEmpty else { return }
         panelPasteInProgress = true
         Task {
@@ -1169,9 +1178,9 @@ import LocalClipCore
                     if case .delete(let ids) = change {
                         // 确认后仅撤销被删记录，保留相邻卡片；在途旧查询也受删除集合过滤。
                         let previous = items.firstIndex(where: { $0.id == selectedID }) ?? 0
-                        selectedIDs.subtract(ids); pendingDeletion.formUnion(ids)
+                        listState.remove(Set(ids)); pendingDeletion.formUnion(ids)
                         withAnimation(NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? nil : .snappy(duration: 0.2)) { items.removeAll { pendingDeletion.contains($0.id) } }
-                        select(items.isEmpty ? nil : items[min(previous, items.count - 1)].id)
+                        selectAfterPruning(fallback: items.isEmpty ? nil : items[min(previous, items.count - 1)].id)
                     } else { selectedMetadata = nil }
                 }, didApply: {
                     // 提交前查询已作废；提交事件拥有刷新，不能在返回时取消新版本查询，by AI.Coding。
@@ -1322,9 +1331,10 @@ import LocalClipCore
         dragAccesses.removeAll(); draggedIDs = []; dragActive = false
         // 手势内冻结来源；释放后按原顺序选择最近存活记录，不能保留已删除的ID/详情，by AI.Coding。
         if wasDragging {
-            let visible = Set(items.map(\.id))
+            let visible = itemIDs
+            listState.retain(visible)
             if let selectedID, visible.contains(selectedID) {
-                selectedIDs.formIntersection(visible); selectedIDs.insert(selectedID)
+                listState.append(contentsOf: [selectedID])
                 select(selectedID, preserveSelection: true)
             } else {
                 var nearest: ClipID?, distance = Int.max
@@ -1334,7 +1344,7 @@ import LocalClipCore
                         if offset <= distance { nearest = id; distance = offset }
                     }
                 }
-                select(nearest ?? items.first?.id)
+                selectAfterPruning(fallback: nearest ?? items.first?.id)
             }
         }
         dragSelection = nil; dragQuerySignature = nil; panelInteractionChanged?()
@@ -1438,7 +1448,7 @@ import LocalClipCore
         hiddenRefresh?.cancel(); searching?.cancel(); paging?.cancel(); delayedLoading?.cancel()
         queryID = UUID(); pendingPageNavigation = nil; paging = nil; searching = nil
         queryState.literal = ""; clearHistoryFilters(); queryConditions = []; queryProblems = []
-        cursor = nil; items = []; selectedIDs = []; select(nil)
+        cursor = nil; items = []; listState.replace(nil); select(nil)
         firstCardPending = true; hiddenChanges = true; loading = true
         listState.queryStatus.update(switching: true)
         if !panelVisible { prepareHiddenFirstScreen() } else { refresh() }
@@ -1560,7 +1570,7 @@ import LocalClipCore
             for id in ids { if (try? await store.metadata(id: id, at: clock.now())) != nil { valid.insert(id) } }
             guard generation == queryID else { return }
             // 只移除已失效的快照ID；校验期间同一查询发布的新选择不能被旧快照清掉，by AI.Coding。
-            selectedIDs.subtract(ids.subtracting(valid))
+            listState.remove(ids.subtracting(valid))
         }
     }
     /// 分类被删除后清理筛选身份，不能困在已经不存在的空分类中。
@@ -1578,16 +1588,20 @@ import LocalClipCore
         let until = calendar.date(byAdding: .day, value: 1, to: calendar.startOfDay(for: max(dateFrom, dateUntil)))!
         return (Int64(from.timeIntervalSince1970 * 1000), Int64(until.timeIntervalSince1970 * 1000))
     }
-    public var orderedSelection: [ClipID] { items.filter { selectedIDs.contains($0.id) }.map(\.id) }
+    public var orderedSelection: [ClipID] {
+        let ids = selectedIDs
+        return items.filter { ids.contains($0.id) }.map(\.id)
+    }
     /// Command切换单条，Shift基于稳定ID锚点扩选；原生文字编辑不进入此路径。
     public func choose(_ id: ClipID, modifiers: NSEvent.ModifierFlags = NSEvent.modifierFlags) {
         guard !dragActive else { return }
         focusResults?()
         if modifiers.contains(.shift), let anchorID, let start = items.firstIndex(where: { $0.id == anchorID }), let end = items.firstIndex(where: { $0.id == id }) {
-            selectedIDs.formUnion(items[min(start,end)...max(start,end)].map(\.id)); select(id, preserveSelection: true)
+            listState.append(contentsOf: items[min(start,end)...max(start,end)].map(\.id))
+            select(id, preserveSelection: true)
         } else if modifiers.contains(.command) {
-            if selectedIDs.contains(id) { selectedIDs.remove(id) } else { selectedIDs.insert(id) }
-            anchorID = id; select(selectedIDs.contains(id) ? id : orderedSelection.first, preserveSelection: true)
+            let added = listState.toggle(id)
+            anchorID = id; select(added ? id : orderedSelection.first, preserveSelection: true)
         } else { select(id) }
     }
     public func extendNavigation(_ delta: Int) {
@@ -1597,9 +1611,9 @@ import LocalClipCore
     }
     public func selectAllResults() {
         guard !queryPending else { return }
-        selectedIDs.formUnion(items.map(\.id)); select(items.first?.id, preserveSelection: true)
+        listState.append(contentsOf: items.map(\.id)); select(items.first?.id, preserveSelection: true)
         guard cursor != nil else { return }
-        loadRemainingPages(failure: "结果已变化，请重新全选", onPage: { [weak self] in self?.selectedIDs.formUnion($0.map(\.id)) })
+        loadRemainingPages(failure: "结果已变化，请重新全选", onPage: { [weak self] in self?.listState.append(contentsOf: $0.map(\.id)) })
     }
     public func edgeSelection(_ last: Bool, extend: Bool) {
         guard !queryPending else { return }

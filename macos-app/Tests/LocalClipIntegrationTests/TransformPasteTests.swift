@@ -21,6 +21,24 @@ import Testing
     }
     private func written(_ raw: RawBoard) -> [String] { raw.items.flatMap { $0.keys }.filter { $0 != NativePasteboardAccess.ownType } }
 
+    @Test func modelJoinsInPickOrder() async throws {
+        let h = try harness(); defer { try? FileManager.default.removeItem(at: h.root) }
+        let now = SystemClock().now()
+        let a = try await ingest(h.store, "A", at: now), b = try await ingest(h.store, "B", at: now + 1)
+        let c = try await ingest(h.store, "C", at: now + 2)
+        let model = HistoryViewModel(store: h.store, capture: h.capture, paste: h.paste, derived: DerivedContentService(store: h.store))
+        model.refresh()
+        let loaded = ContinuousClock.now + .seconds(15)
+        while model.historyBusy && ContinuousClock.now < loaded { try await Task.sleep(for: .milliseconds(10)) }
+        model.select(b); model.choose(a, modifiers: .command); model.choose(c, modifiers: .command)
+        #expect(model.orderedSelection == [c, b, a])
+        model.perform(.plainText, action: .copy, join: .sqlList)
+        let deadline = ContinuousClock.now + .seconds(15)
+        while model.message.isEmpty && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(model.message == "已复制")
+        #expect(h.raw.items.first?[SupportedType.string] == Data("'B', 'A', 'C'".utf8))
+    }
+
     /// AC3/AC6：直接粘贴写入转换后的纯文本并发送粘贴；自写不新增历史，原记录不变，by AI.Coding。
     @Test func directPasteWritesTransformedPlainTextOnly() async throws {
         let h = try harness(); defer { try? FileManager.default.removeItem(at: h.root) }

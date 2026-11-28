@@ -25,11 +25,12 @@ import LocalClipCore
     }
     @Published private(set) var snapshot = Snapshot()
     fileprivate func update(from list: HistoryListState.Snapshot, metadata: ClipMetadata?) {
-        let value = Snapshot(itemCount: list.items.count, selectedCount: list.selectedIDs.count, selectedIDs: list.selectedIDs,
+        let selectedIDs = list.selectedIDs
+        let value = Snapshot(itemCount: list.items.count, selectedCount: selectedIDs.count, selectedIDs: selectedIDs,
             selectedID: list.selectedID, selectedItem: list.items.first { $0.id == list.selectedID },
             selectedMetadata: metadata, loading: list.loading, hasMore: list.cursor != nil,
-            textCapability: .init(ids: list.selectedIDs, fingerprints: Dictionary(uniqueKeysWithValues:
-                list.items.filter { list.selectedIDs.contains($0.id) }.map { ($0.id, $0.contentFingerprint ?? "") })))
+            textCapability: .init(ids: selectedIDs, fingerprints: Dictionary(uniqueKeysWithValues:
+                list.items.filter { selectedIDs.contains($0.id) }.map { ($0.id, $0.contentFingerprint ?? "") })))
         if value != snapshot { snapshot = value }
     }
 }
@@ -47,7 +48,8 @@ import LocalClipCore
 @MainActor final class HistoryListState: ObservableObject {
     struct Snapshot: Equatable {
         var items: [ClipSummary] = []
-        var selectedIDs: Set<ClipID> = []
+        fileprivate(set) var selectionOrder: [ClipID] = []
+        var selectedIDs: Set<ClipID> { Set(selectionOrder) }
         var selectedID: ClipID?
         var loading = false
         var cursor: SearchCursor?
@@ -61,6 +63,30 @@ import LocalClipCore
     let footerState = HistoryFooterState()
     let queryStatus = HistoryQueryStatus()
     private var pending: Snapshot?
+    var current: Snapshot { pending ?? snapshot }
+
+    func replace(_ id: ClipID?) {
+        self[\.selectionOrder] = id.map { [$0] } ?? []
+    }
+    func toggle(_ id: ClipID) -> Bool {
+        if let index = current.selectionOrder.firstIndex(of: id) {
+            self[\.selectionOrder].remove(at: index)
+            return false
+        }
+        self[\.selectionOrder].append(id)
+        return true
+    }
+    func append(contentsOf ids: [ClipID]) {
+        var seen = current.selectedIDs
+        self[\.selectionOrder].append(contentsOf: ids.filter { seen.insert($0).inserted })
+    }
+    func remove(_ ids: Set<ClipID>) {
+        guard !ids.isEmpty else { return }
+        self[\.selectionOrder].removeAll(where: ids.contains)
+    }
+    func retain(_ ids: Set<ClipID>) {
+        self[\.selectionOrder].removeAll { !ids.contains($0) }
+    }
     /// 选择元数据只有底栏消费，不让异步元数据结果重新计算整条历史，by AI.Coding。
     var selectedMetadata: ClipMetadata? {
         didSet {
@@ -78,7 +104,7 @@ import LocalClipCore
         footerState.update(from: value, metadata: selectedMetadata)
     }
     subscript<Value: Equatable>(_ key: WritableKeyPath<Snapshot, Value>) -> Value {
-        get { (pending ?? snapshot)[keyPath: key] }
+        get { current[keyPath: key] }
         set {
             if pending != nil { pending![keyPath: key] = newValue }
             else if snapshot[keyPath: key] != newValue {

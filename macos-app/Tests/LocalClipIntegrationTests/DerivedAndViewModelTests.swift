@@ -21,6 +21,114 @@ struct ImageFixtures {
     }
 }
 @MainActor struct DerivedAndViewModelTests {
+    private func waitUntil(_ ready: () -> Bool) async throws {
+        let deadline = ContinuousClock.now + .seconds(15)
+        while !ready(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        try #require(ready())
+    }
+
+    private func selectionModel(at root: URL, clock: any ClipClock = SystemClock()) async throws -> HistoryViewModel {
+        let store = try HistoryStore(location: root, clock: clock), now = clock.now()
+        for index in 0..<8 {
+            let text = "pick-\(index)"
+            _ = try await store.ingest(.init(payload: .init([.init([.init(SupportedType.string, Data(text.utf8))])])),
+                                       at: now + Int64(index))
+        }
+        let board = MacPasteboardClient(access: RawBoard()), capture = CaptureCoordinator(board: board, store: store, clock: clock)
+        let model = HistoryViewModel(store: store, capture: capture,
+            paste: PasteCoordinator(board: board, applications: FakeApplications(), store: store, capture: capture, clock: clock),
+            derived: DerivedContentService(store: store), clock: clock)
+        let side = HistoryView.cardSide(height: model.settings.panelHeight)
+        model.configureHistoryViewport(width: 2 * HistoryView.cardInset + 4 * side + 3 * HistoryView.cardSpacing, cardWidth: side)
+        try await model.start()
+        capture.stop()
+        try await waitUntil { !model.historyBusy && model.items.count == 4 }
+        return model
+    }
+
+    @Test func commandReverseRangeAndPagedSelectAllPreservePickOrder() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let model = try await selectionModel(at: root)
+        let ids = model.items.map(\.id)
+        model.choose(ids[1], modifiers: [])
+        model.choose(ids[3], modifiers: .command)
+        model.choose(ids[0], modifiers: .shift)
+        #expect(model.pickedSelection == [ids[1], ids[3], ids[0], ids[2]])
+        model.choose(ids[0], modifiers: .command)
+        #expect(model.pickedSelection == [ids[1], ids[3], ids[2]])
+        model.choose(ids[0], modifiers: .command)
+        let picks = [ids[1], ids[3], ids[2], ids[0]]
+        #expect(model.pickedSelection == picks && model.orderedSelection == ids)
+        model.selectAllResults()
+        try await waitUntil { !model.historyBusy && !model.hasMore }
+        let all = model.items.map(\.id)
+        #expect(all.count == 8)
+        #expect(model.pickedSelection == picks + Array(all.dropFirst(4)))
+        #expect(model.selectedIDs == Set(all))
+
+        model.query = "pick-7"; model.searchChanged(debounce: false)
+        try await waitUntil { !model.historyBusy }
+        #expect(model.pickedSelection == [ids[0]])
+        model.resetHistorySession()
+        #expect(model.pickedSelection.isEmpty && model.selectedIDs.isEmpty)
+        try await waitUntil { !model.historyBusy }
+        #expect(model.pickedSelection == [ids[0]])
+    }
+
+    @Test(arguments: ["panel", "store", "drag"])
+    func removingFocusedPickKeepsSurvivorsInOrder(_ path: String) async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let model = try await selectionModel(at: root)
+        let ids = model.items.map(\.id)
+        model.select(ids[2]); model.choose(ids[0], modifiers: .command); model.choose(ids[3], modifiers: .command)
+        if path == "drag" { _ = model.prepareDrag(ids[3]) }
+        if path == "panel" {
+            let deleted = await withCheckedContinuation { continuation in
+                model.change(.delete([ids[3]])) { continuation.resume(returning: $0) }
+            }
+            #expect(deleted)
+        } else {
+            let preview = try await model.store.preview(.delete([ids[3]]))
+            _ = try await model.store.apply(preview.token)
+        }
+        try await waitUntil { !model.historyBusy && !model.contains(ids[3]) }
+        if path == "drag" { model.finishDrag(cancelled: true) }
+        #expect(model.pickedSelection == [ids[2], ids[0]])
+        #expect(model.selectedIDs == [ids[0], ids[2]] && model.selectedID == ids[2])
+    }
+
+    @Test func expiryImmediatelyPrunesNonFocusedPick() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let clock = ViewModelClock(), model = try await selectionModel(at: root, clock: clock)
+        let ids = model.items.map(\.id)
+        let protect = try await model.store.preview(.favorites([ids[2], ids[0]], true))
+        _ = try await model.store.apply(protect.token)
+        try await waitUntil { !model.historyBusy && model.items.filter(\.isFavorite).count == 2 }
+        model.select(ids[2]); model.choose(ids[3], modifiers: .command); model.choose(ids[0], modifiers: .command)
+        clock.advance(31 * dayMS)
+        model.revalidateVisibleContent()
+        #expect(model.pickedSelection == [ids[2], ids[0]] && model.selectedID == ids[0])
+        try await waitUntil { !model.historyBusy }
+        #expect(model.pickedSelection == [ids[2], ids[0]])
+    }
+
+    @Test func cardEqualityIncludesPickOrderWhileQuickBadgeIsVisible() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let model = try await selectionModel(at: root)
+        let item = try #require(model.items.first)
+        let card = ClipCard(item: item, index: 0, selected: true, dragging: false, editing: false, hidden: false,
+            quickModifiers: model.settings.quickModifiers, height: 200, categoryID: nil, categories: [], target: nil,
+            selectionCount: 2, selectionHasNonText: false, queueShortcut: model.settings.queueShortcut,
+            model: model, previewGeneration: UUID(), showsQuickBadge: true, pickOrder: 1)
+        var reordered = card
+        reordered.pickOrder = 2
+        #expect(card != reordered)
+    }
+
     /// 第一页同时到期后重查，下一页中的旧收藏仍然出现。
     @Test func AC19_E02_expiredPageRevealsOlderFavorite() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
