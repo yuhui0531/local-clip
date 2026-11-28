@@ -397,6 +397,9 @@ import LocalClipCore
     /// 粘贴队列快捷键只在队列进行中注册；由宿主接到系统全局快捷键，by AI.Coding。
     public var registerQueueShortcut: ((Shortcut) -> Bool)?
     public var unregisterQueueShortcut: (() -> Void)?
+    /// 快速切换浮层快捷键（热键 id 3）；配置非 nil 时注册，清空时注销，by AI.Coding。
+    public var registerQuickSwitchShortcut: ((Shortcut) -> Bool)?
+    public var unregisterQuickSwitchShortcut: (() -> Void)?
     public var pasteQueueChanged: (() -> Void)?
     /// 第二个参数表示失败；回退（内容已复制）与失败使用不同图标，by AI.Coding。
     public var showPasteFeedback: ((String, Bool) -> Void)?
@@ -1521,10 +1524,29 @@ import LocalClipCore
             }
             if replacingQueueShortcut { activeQueueShortcut = next.queueShortcut; pendingQueueShortcut = next.queueShortcut }
             defer { pendingQueueShortcut = nil }
+            let changingQuickSwitch = next.quickSwitcherShortcut != previous.quickSwitcherShortcut
+            if changingQuickSwitch {
+                if let proposed = next.quickSwitcherShortcut {
+                    if registerQuickSwitchShortcut?(proposed) == false {
+                        if replacingQueueShortcut, pasteQueueActive, let previousQueueShortcut {
+                            if registerQueueShortcut?(previousQueueShortcut) == true { activeQueueShortcut = previousQueueShortcut }
+                            else { stopPasteQueue() }
+                        }
+                        if next.shortcut != previous.shortcut { _ = registerShortcut?(previous.shortcut) }
+                        capture.updatePolicy(previous); message = "快速切换快捷键注册冲突，保留原快捷键"; return
+                    }
+                } else {
+                    unregisterQuickSwitchShortcut?()
+                }
+            }
             do {
                 settings = try await store.updateCaptureSettings(next); capture.updatePolicy(settings); settingsChanged?()
                 notice("设置已保存")
             } catch {
+                if changingQuickSwitch {
+                    if let prev = previous.quickSwitcherShortcut { _ = registerQuickSwitchShortcut?(prev) }
+                    else { unregisterQuickSwitchShortcut?() }
+                }
                 if replacingQueueShortcut, pasteQueueActive, activeQueueShortcut == next.queueShortcut, let previousQueueShortcut {
                     if registerQueueShortcut?(previousQueueShortcut) == true { activeQueueShortcut = previousQueueShortcut }
                     else { stopPasteQueue() }

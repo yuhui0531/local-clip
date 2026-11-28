@@ -116,15 +116,17 @@ enum FilePreviewContent: Equatable, Sendable {
     }
 }
 
-/// 管理窗口复用卡片的原生预览器；测试替身只记录呈现意图，不创建可见窗口，by AI.Coding。
+/// 管理窗口与快速切换浮层复用卡片的原生预览器；测试替身只记录呈现意图，不创建可见窗口，by AI.Coding。
 @MainActor protocol ClipPreviewPresenting: AnyObject {
     var isVisible: Bool { get }
+    var previewWindow: NSWindow? { get }
     func show(_ values: [QuickPreview.Item], parent: NSWindow?, excludeFromSharing: Bool)
     func show(_ values: [QuickPreview.Item], clipID: ClipID?, parent: NSWindow?, excludeFromSharing: Bool)
     func close()
     func setSharing(excluded: Bool)
 }
 extension ClipPreviewPresenting {
+    var previewWindow: NSWindow? { nil }
     func show(_ values: [QuickPreview.Item], clipID: ClipID?, parent: NSWindow?, excludeFromSharing: Bool) {
         show(values, parent: parent, excludeFromSharing: excludeFromSharing)
     }
@@ -132,7 +134,7 @@ extension ClipPreviewPresenting {
 
 // 空格与“预览”菜单共用的类Quick Look窗口：作为历史面板的子窗口，打开时不抢key，面板不会因失焦被收起，by AI.Coding。
 @MainActor final class QuickPreview: NSObject, NSWindowDelegate, ClipPreviewPresenting {
-    enum Item { case file(URL, hasSavedCopy: Bool), image(NSImage, bytes: Int) }
+    enum Item { case file(URL, hasSavedCopy: Bool), image(NSImage, bytes: Int), text(title: String, subtitle: String, content: String) }
     /// 两处入口共享文件/纯图片规则、40MP限制及多图顺序；后台只返回可发送的图片字节。
     static func loadItems(_ detail: ClipDetail) async -> [Item] {
         if let urls = detail.payload.fileURLs {
@@ -143,6 +145,19 @@ extension ClipPreviewPresenting {
             detail.payload.items.compactMap { RichContent.fullImage(.init([$0])) }
         }.value
         return bytes.compactMap { data in NSImage(data: data).map { Item.image($0, bytes: data.count) } }
+    }
+    /// 快速切换浮层空格预览：文件与图片沿用 loadItems，文本/链接/混合内容同样复用 QuickPreview 窗口，by AI.Coding。
+    static func loadPreviewItems(_ detail: ClipDetail) async -> [Item] {
+        let media = await loadItems(detail)
+        if !media.isEmpty { return media }
+        let plain = detail.payload.plainText
+            ?? detail.payload.items.map { RichContent.attributed($0).string }.joined(separator: "\n")
+        let content = plain.isEmpty ? detail.summary.preview : plain
+        guard !content.isEmpty else { return [] }
+        let title = detail.summary.title ?? HistoryView.kindName(detail.summary.kind)
+        let subtitle = [HistoryView.sourceName(detail.summary.source), HistoryViewModel.bytes(detail.payload.byteCount)]
+            .filter { !$0.isEmpty }.joined(separator: " · ")
+        return [.text(title: title, subtitle: subtitle, content: content)]
     }
     /// 正文与编辑器共用的着色范围上限；超出部分保持纯文字，长文件滚动与选择不受影响。
     static let highlightLimit = 200_000
@@ -163,6 +178,7 @@ extension ClipPreviewPresenting {
     private var imageView: ImageScrollView?
     private var appearance: NSKeyValueObservation?
     var isVisible: Bool { window?.isVisible == true }
+    var previewWindow: NSWindow? { window }
     /// 打开期间切换“共享时隐藏”也立即生效，不等下次打开。
     func setSharing(excluded: Bool) { window?.sharingType = excluded ? .none : .readOnly }
 
@@ -274,6 +290,21 @@ extension ClipPreviewPresenting {
                     self.appearance = textView.observe(\.effectiveAppearance) { textView, _ in
                         MainActor.assumeIsolated { CodeTextView.apply(highlight, to: textView) }
                     }
+                }
+            }
+        case .text(let title, let subtitle, let content):
+            caption.stringValue = prefix + title
+            info.stringValue = subtitle
+            let view = CodeTextView.make(text: content, editable: false)
+            setBody(view)
+            let current = index
+            loading = Task { [weak self] in
+                guard let self,
+                      let highlight = await SyntaxHighlighter.detail.highlight(content, languageHint: nil, limit: Self.highlightLimit),
+                      !Task.isCancelled, self.index == current, let textView = view.documentView as? NSTextView else { return }
+                CodeTextView.apply(highlight, to: textView)
+                self.appearance = textView.observe(\.effectiveAppearance) { textView, _ in
+                    MainActor.assumeIsolated { CodeTextView.apply(highlight, to: textView) }
                 }
             }
         }

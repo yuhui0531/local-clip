@@ -431,6 +431,9 @@ import LocalClipCore
                     }
                 }
             }
+
+        case .text:
+            break
         }
     }
 

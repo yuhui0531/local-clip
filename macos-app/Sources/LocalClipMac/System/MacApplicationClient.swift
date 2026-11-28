@@ -2,6 +2,7 @@
 import AppKit
 // C SDK把只读使用的AX提示常量导入为共享变量；限定当前C接口的并发边界，实际调用仍限定主线程。
 @preconcurrency import ApplicationServices
+import Carbon
 import OSLog
 import LocalClipCore
 @MainActor public final class MacApplicationClient: ApplicationClient {
@@ -70,6 +71,53 @@ import LocalClipCore
     /// 常见辅助功能标识支持英文及中文终端描述。
     static func isTerminalMetadata(_ value: String) -> Bool {
         value.localizedCaseInsensitiveContains("terminal") || value.contains("终端")
+    }
+    /// 安全输入启用或聚焦控件为密码框时返回 true，不读取控件正文，by AI.Coding。
+    public func isSecureInputFocused(in target: TargetToken?) -> Bool {
+        if IsSecureEventInputEnabled() { return true }
+        guard let target, permitted, isAlive(target) else { return false }
+        let element = (focusTarget == target ? rememberedFocus : nil) ?? focusedElement(in: target)
+        guard let element else { return false }
+        let role = attribute(kAXRoleAttribute, of: element) as? String ?? ""
+        let subrole = attribute(kAXSubroleAttribute, of: element) as? String ?? ""
+        return Self.isSecureInputMetadata(role: role, subrole: subrole)
+    }
+    static func isSecureInputMetadata(role: String, subrole: String) -> Bool {
+        subrole == "AXSecureTextField" || role == "AXSecureTextField"
+    }
+    /// 主线程读取当前焦点光标矩形并转换到 AppKit 坐标；Electron 等未暴露 AX 边界时返回 nil 由调用方降级，by AI.Coding。
+    public func focusedCaretRect(in target: TargetToken?) -> NSRect? {
+        guard let target, permitted, isAlive(target) else { return nil }
+        let element = (focusTarget == target ? rememberedFocus : nil) ?? focusedElement(in: target)
+        guard let element else { return nil }
+        AXUIElementSetMessagingTimeout(element, 0.1)
+        guard let rangeValue = attribute(kAXSelectedTextRangeAttribute, of: element),
+              CFGetTypeID(rangeValue) == AXValueGetTypeID() else { return nil }
+        var boundsRef: CFTypeRef?
+        guard AXUIElementCopyParameterizedAttributeValue(
+            element,
+            kAXBoundsForRangeParameterizedAttribute as CFString,
+            rangeValue,
+            &boundsRef
+        ) == .success, let boundsRef, CFGetTypeID(boundsRef) == AXValueGetTypeID() else { return nil }
+        var axRect = CGRect.zero
+        guard AXValueGetValue(unsafeDowncast(boundsRef, to: AXValue.self), .cgRect, &axRect) else { return nil }
+        let primaryMaxY = NSScreen.screens.first?.frame.maxY ?? NSScreen.main?.frame.maxY ?? 0
+        return Self.appKitRect(fromAXRect: axRect, primaryScreenMaxY: primaryMaxY)
+    }
+    /// AX 坐标（主屏左上原点、Y 向下）转换为 AppKit 坐标（主屏左下原点、Y 向上），无效或全零矩形返回 nil，by AI.Coding。
+    static func appKitRect(fromAXRect axRect: CGRect, primaryScreenMaxY: CGFloat) -> NSRect? {
+        guard primaryScreenMaxY > 0,
+              axRect.origin.x.isFinite, axRect.origin.y.isFinite,
+              axRect.size.width.isFinite, axRect.size.height.isFinite,
+              axRect.size.width >= 0, axRect.size.height >= 0,
+              axRect.size.width > 0 || axRect.size.height > 0 else { return nil }
+        return NSRect(
+            x: axRect.origin.x,
+            y: primaryScreenMaxY - axRect.origin.y - axRect.size.height,
+            width: axRect.size.width,
+            height: axRect.size.height
+        )
     }
     public var permitted: Bool { AXIsProcessTrusted() }
     /// 用户点击粘贴但未授权时打开授权向导，不修改系统权限数据库，by AI.Coding。

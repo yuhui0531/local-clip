@@ -42,8 +42,9 @@ public struct SettingsView: View {
     @State private var draftID = UUID()
     @State private var retention = "30"
     @State private var quota = "500"
-    @State private var recording = false
-    @State private var recordingQueue = false
+    private enum ShortcutRecordingTarget { case panel, queue, quickSwitcher }
+    @State private var recordingTarget: ShortcutRecordingTarget?
+    private var recording: Bool { recordingTarget != nil }
     @State private var confirmingDragFiles = false
     @State private var monitor: Any?
     @State private var loginStatus = ""
@@ -83,8 +84,8 @@ public struct SettingsView: View {
                         Toggle("紧凑布局", isOn: setting(\.compactLayout))
                         Toggle("显示菜单栏图标", isOn: setting(\.showMenuIcon))
                         LabeledContent("全局快捷键") {
-                            Button(recording && !recordingQueue ? "按下新的快捷键…" : HotKeyService.label(model.settings.shortcut)) { recordShortcut() }
-                                .help(recording ? "按 Esc 取消" : "点按后按下新的快捷键")
+                            Button(recordingTarget == .panel ? "按下新的快捷键…" : HotKeyService.label(model.settings.shortcut)) { recordShortcut(.panel) }
+                                .help(recordingTarget == .panel ? "按 Esc 取消" : "点按后按下新的快捷键")
                         }
                         // 登录启动显示系统真实状态，开关只在用户点击时请求注册。
                         Toggle("登录时启动", isOn: Binding(get: { loginEnabled }, set: { loginChange($0) }))
@@ -150,8 +151,19 @@ public struct SettingsView: View {
                         Picker("切换／新建分类", selection: setting(\.boardModifiers)) { Text("⌘⇧ + ← / → / N").tag(UInt32(768)); Text("⌘⌥ + ← / → / N").tag(UInt32(2304)); Text("⌃⌥ + ← / → / N").tag(UInt32(6144)) }
                         // 只在粘贴队列进行中注册，平时不占用该组合键，by AI.Coding。
                         LabeledContent("粘贴队列下一项") {
-                            Button(recording && recordingQueue ? "按下新的快捷键…" : HotKeyService.label(model.settings.queueShortcut)) { recordShortcut(queue: true) }
-                                .help(recording && recordingQueue ? "按 Esc 取消" : "多选后右键“加入粘贴队列”，每按一次粘贴下一项")
+                            Button(recordingTarget == .queue ? "按下新的快捷键…" : HotKeyService.label(model.settings.queueShortcut)) { recordShortcut(.queue) }
+                                .help(recordingTarget == .queue ? "按 Esc 取消" : "多选后右键“加入粘贴队列”，每按一次粘贴下一项")
+                        }
+                        // 独立快捷键唤出快速切换浮层；默认关闭，不拦截系统 ⌘V，by AI.Coding。
+                        LabeledContent("快速切换浮层") {
+                            Button(recordingTarget == .quickSwitcher ? "按下新的快捷键…" : model.settings.quickSwitcherShortcut.map(HotKeyService.label) ?? "未设置") { recordShortcut(.quickSwitcher) }
+                                .help(recordingTarget == .quickSwitcher ? "按 Esc 取消" : "按住修饰键连续按主键切换最近 9 条记录，松开修饰键直接粘贴")
+                            if model.settings.quickSwitcherShortcut != nil {
+                                Button("清除") {
+                                    stopRecording()
+                                    model.updateSettings { $0.quickSwitcherShortcut = nil }
+                                }
+                            }
                         }
                         LabeledContent("辅助功能权限") {
                             Label(permitted ? "已授予" : "未授予", systemImage: permitted ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
@@ -358,11 +370,11 @@ public struct SettingsView: View {
         guard picker.runModal() == .OK, let url = picker.url else { return nil }
         return Bundle(url: url)?.bundleIdentifier
     }
-    /// 只捕获本设置窗口内用户主动录制的一次按键。
-    private func recordShortcut(queue: Bool = false) {
+    /// 只捕获本设置窗口内用户主动录制的一次按键，并校验面板、队列与快速切换快捷键互斥，by AI.Coding。
+    private func recordShortcut(_ target: ShortcutRecordingTarget) {
         // 再次点击当前录制按钮取消；切换另一个按钮仍可直接开始录制。
-        if recording && recordingQueue == queue { stopRecording(); return }
-        stopRecording(); recording = true; recordingQueue = queue
+        if recordingTarget == target { stopRecording(); return }
+        stopRecording(); recordingTarget = target
         let window = NSApp.keyWindow
         monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak window] event in
             guard let window, event.window === window else { return event }
@@ -375,16 +387,37 @@ public struct SettingsView: View {
             if flags.contains(.shift) { modifiers |= UInt32(shiftKey) }
             if flags.contains(.control) { modifiers |= UInt32(controlKey) }
             let shortcut = Shortcut(keyCode: UInt32(event.keyCode), modifiers: modifiers)
-            let queue = recordingQueue
-            // 重复冲突也直接展示本次反馈，且不先注册覆盖另一个快捷键。
-            if shortcut == (queue ? model.settings.shortcut : model.settings.queueShortcut) {
-                feedback = "面板与队列快捷键不能相同"; model.message = feedback; stopRecording(); return nil
+            let currentTarget = recordingTarget ?? target
+            // 重复冲突直接展示本次反馈，不先注册覆盖另一个快捷键。
+            if let conflict = Self.shortcutConflictMessage(shortcut, for: currentTarget, settings: model.settings) {
+                feedback = conflict; model.message = feedback; stopRecording(); return nil
             }
-            stopRecording(); model.updateSettings { if queue { $0.queueShortcut = shortcut } else { $0.shortcut = shortcut } }; return nil
+            stopRecording()
+            model.updateSettings {
+                switch currentTarget {
+                case .panel: $0.shortcut = shortcut
+                case .queue: $0.queueShortcut = shortcut
+                case .quickSwitcher: $0.quickSwitcherShortcut = shortcut
+                }
+            }
+            return nil
         }
     }
+    private static func shortcutConflictMessage(_ shortcut: Shortcut, for target: ShortcutRecordingTarget, settings: SettingsSnapshot) -> String? {
+        switch target {
+        case .panel:
+            if shortcut == settings.queueShortcut { return "面板与队列快捷键不能相同" }
+            if shortcut == settings.quickSwitcherShortcut { return "面板与快速切换快捷键不能相同" }
+        case .queue:
+            if shortcut == settings.shortcut { return "面板与队列快捷键不能相同" }
+            if shortcut == settings.quickSwitcherShortcut { return "队列与快速切换快捷键不能相同" }
+        case .quickSwitcher:
+            if shortcut == settings.shortcut || shortcut == settings.queueShortcut { return "快速切换快捷键不能与面板或队列快捷键相同" }
+        }
+        return nil
+    }
     /// 窗口关闭和录制完成都移除监听。
-    private func stopRecording() { if let monitor { NSEvent.removeMonitor(monitor) }; monitor = nil; recording = false; recordingQueue = false }
+    private func stopRecording() { if let monitor { NSEvent.removeMonitor(monitor) }; monitor = nil; recordingTarget = nil }
     /// 只在用户点击时请求注册，不把 API 返回当作系统授权完成。
     private func loginChange(_ enabled: Bool) {
         do { try login.setEnabled(enabled); refreshLogin() }

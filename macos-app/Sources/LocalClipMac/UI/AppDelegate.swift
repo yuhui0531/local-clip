@@ -84,6 +84,8 @@ import LocalClipCore
     private var queueFade: Task<Void, Never>?
     /// 钉在屏幕上的悬浮卡片控制器：独立于底部面板和历史管理窗口存活，by AI.Coding。
     private var pinnedClips: PinnedClipController?
+    /// 独立快捷键唤出的快速切换浮层控制器，by AI.Coding。
+    private var quickSwitcher: QuickSwitcherController?
     private var activatedObserver: NSObjectProtocol?
     private var wakeObserver: NSObjectProtocol?
     private var screenObserver: NSObjectProtocol?
@@ -188,15 +190,41 @@ import LocalClipCore
             )
             pinnedClips = pinnedController
             model.pinToScreen = { [weak self] id in self?.pinnedClips?.pin(id) }
+            let switcher = QuickSwitcherController(
+                store: store,
+                initialSettings: initialSettings,
+                peekTarget: { [weak self] in self?.applications.target() },
+                captureTarget: { [weak self] in
+                    guard let self else { return nil }
+                    let target = self.applications.target()
+                    if let target { self.lastExternal = target; self.applications.rememberFocus(for: target) }
+                    else { self.applications.rememberFocus(for: nil) }
+                    return target
+                },
+                isSecureInput: { [weak self] target in self?.applications.isSecureInputFocused(in: target) ?? false },
+                caretRect: { [weak self] target in self?.applications.focusedCaretRect(in: target) },
+                onBeforePresent: { [weak self] in
+                    if self?.panelPresented == true { self?.dismissHistory(animated: false) }
+                },
+                onPaste: { [weak self] ids, target, format in
+                    await self?.pasteFromQuickSwitcher(ids: ids, target: target, format: format) ?? .failed("应用尚未就绪")
+                },
+                onFeedback: { [weak self] message, failed in self?.showPasteFeedback(message, failed: failed) }
+            )
+            switcher.onPinFromPreview = { [weak self] id in self?.pinnedClips?.pin(id) }
+            quickSwitcher = switcher
             paste.closePanel = model.closePanel
             let copyJournal = location.appendingPathComponent("FinderCopyJournal", isDirectory: true)
             paste.copyJournal = copyJournal
             hotkeys.onInvoke = { [weak self] in self?.toggleHistory() }
             model.registerQueueShortcut = { [weak self] in self?.hotkeys.registerQueue($0) ?? false }
             model.unregisterQueueShortcut = { [weak self] in self?.hotkeys.unregisterQueue() }
+            model.registerQuickSwitchShortcut = { [weak self] in self?.hotkeys.registerQuickSwitch($0) ?? false }
+            model.unregisterQuickSwitchShortcut = { [weak self] in self?.hotkeys.unregisterQuickSwitch() }
             model.pasteQueueChanged = { [weak self] in self?.updateMenu(); self?.updateQueuePanel() }
             model.showsQueuePanel = true
             hotkeys.onQueueInvoke = { [weak self] in self?.pasteQueueNext() }
+            hotkeys.onQuickSwitchInvoke = { [weak self] in self?.quickSwitcher?.invoke() }
             modelStartup = Task {
                 do {
                     // 手动暂停只作用于上一轮运行，定时暂停和隐私规则由采集器保留，by AI.Coding。
@@ -204,6 +232,7 @@ import LocalClipCore
                     guard !Task.isCancelled else { model.capture.stop(); return }
                     self.model = model
                     self.pinnedClips?.start(initialSettings: model.settings)
+                    self.quickSwitcher?.start(initialSettings: model.settings)
                     observeLifecycle(); installKeyboard()
                     startMaintenance(for: model)
                     // 上次进程崩溃遗留的已登记Finder复制暂存；后台执行，不阻塞回执与采集。
@@ -211,6 +240,9 @@ import LocalClipCore
                     // 先确认真实存储恢复，再给安装器回执；权限引导可能等待用户，不能阻塞回执，by AI.Coding。
                     if !Self.isolatedRun { UpdateInstaller.acknowledgeStartup(); UpdateChecker.shared.startupFinished() }
                     if !hotkeys.register(model.settings.shortcut) { model.message = "快捷键注册冲突，菜单栏仍可使用" }
+                    if let quick = model.settings.quickSwitcherShortcut, !hotkeys.registerQuickSwitch(quick) {
+                        model.message = "快速切换快捷键注册冲突，请在设置 › 粘贴中更换"
+                    }
                     applyAppearanceSettings(); updateMenu()
                     // 再次打开应用触发接替时，新进程完成启动后继续展示用户请求的历史。
                     if CommandLine.arguments.contains("--show-history") { showHistory() }
@@ -247,6 +279,7 @@ import LocalClipCore
                     guard !Task.isCancelled else { return }
                     model.capture.stop()
                     pinnedClips?.stop(); pinnedClips = nil
+                    quickSwitcher?.stop(); quickSwitcher = nil
                     sourceObserver?.stop(); sourceObserver = nil
                     handleStorageStartupFailure(error)
                 }
@@ -569,6 +602,13 @@ import LocalClipCore
         model.notifyPasteResult(result, includeCopy: true)
         return result
     }
+    /// 快速切换浮层粘贴：沿用统一输出与使用记录管线，多选时按点击顺序合并粘贴，by AI.Coding。
+    private func pasteFromQuickSwitcher(ids: [ClipID], target: TargetToken?, format: OutputFormat?) async -> PasteResult {
+        guard let model else { return .failed("应用尚未就绪") }
+        let result = await model.output(.init(ids: ids, format: format ?? model.settings.defaultFormat, action: .directPaste, target: target, join: .newline))
+        model.notifyPasteResult(result, includeCopy: true)
+        return result
+    }
     /// 同一快捷键按实际可见状态切换；关闭不刷新历史或重记粘贴目标。
     private func toggleHistory() {
         let began = model?.settings.timingEnabled == true ? ContinuousClock.now : nil
@@ -712,9 +752,15 @@ import LocalClipCore
         status?.isVisible = model.settings.showMenuIcon || !registered
         status?.button?.appearsDisabled = !model.settings.captureEnabled
         if !registered { model.message = "快捷键冲突，菜单栏入口保留" }
-        // 已显示的队列浮窗、钉住卡片与历史面板同时生效，不等下一次更新，by AI.Coding。
-        Self.applySharing(model.settings.excludeFromSharing, to: [panel, queuePanel, managerWindow] + (pinnedClips?.windows ?? []))
+        if let quick = model.settings.quickSwitcherShortcut {
+            if !hotkeys.registerQuickSwitch(quick) { model.message = "快速切换快捷键注册冲突，请在设置 › 粘贴中更换" }
+        } else {
+            hotkeys.unregisterQuickSwitch()
+        }
+        // 已显示的队列浮窗、钉住卡片、快速切换浮层与历史面板同时生效，不等下一次更新，by AI.Coding。
+        Self.applySharing(model.settings.excludeFromSharing, to: [panel, queuePanel, managerWindow, quickSwitcher?.window] + (pinnedClips?.windows ?? []))
         pinnedClips?.applySettings(model.settings)
+        quickSwitcher?.applySettings(model.settings)
         model.actualPanelHeight = model.settings.panelHeight; placePanel(to: panel?.screen)
     }
     static func applySharing(_ exclude: Bool, to windows: [NSWindow?]) {
@@ -767,7 +813,7 @@ import LocalClipCore
                 showingCategoryEditor: self.model?.showingCategoryEditor == true,
                 showingFilters: self.model?.showingFilters == true || self.model?.showingStatusDetail == true,
                 showingContentEditor: self.model?.contentEditorPresented == true, queue: self.queuePanel, manager: self.managerWindow,
-                pinned: self.pinnedClips?.windows ?? [])
+                pinned: self.pinnedClips?.windows ?? [], quickSwitcher: self.quickSwitcher?.window)
             // 有未提交输入时外部点击只移开焦点，不能绕过显式关闭的保存保护。
             guard self.model?.surfaceEdits.hasChanges(.cards) != true, self.model?.surfaceEdits.resolving != true else { return }
             guard self.focusState.shouldDismiss(panelIsKey: panel.isKeyWindow, ownsKeyWindow: ownsKey,
@@ -788,16 +834,16 @@ import LocalClipCore
         guard generation == current else { return }
         panel.orderOut(nil); panel.alphaValue = 1; panel.ignoresMouseEvents = false
     }
-    /// 父子窗口与自有弹窗共享面板交互，设置、反馈、队列、历史管理与钉住窗口均不属于历史面板，by AI.Coding。
+    /// 父子窗口与自有弹窗共享面板交互，设置、反馈、队列、历史管理、钉住窗口与快速切换浮层均不属于历史面板，by AI.Coding。
     static func ownsHistoryWindow(_ window: NSWindow?, panel: NSWindow?, settings: NSWindow?,
                                   feedback: NSWindow?, showingDetail: Bool,
                                   showingCategoryEditor: Bool, showingFilters: Bool,
                                   showingContentEditor: Bool = false, queue: NSWindow? = nil, manager: NSWindow? = nil,
-                                  pinned: [NSWindow] = []) -> Bool {
-        guard let window, !ownedBy(window, manager), !pinned.contains(where: { ownedBy(window, $0) }) else { return false }
+                                  pinned: [NSWindow] = [], quickSwitcher: NSWindow? = nil) -> Bool {
+        guard let window, !ownedBy(window, manager), !ownedBy(window, quickSwitcher), !pinned.contains(where: { ownedBy(window, $0) }) else { return false }
         var owner: NSWindow? = window
         while let value = owner {
-            if value is PinnedClipWindow { return false }
+            if value is PinnedClipWindow || value is QuickSwitcherPanel { return false }
             if value === panel { return true }
             owner = value.sheetParent ?? value.parent
         }
@@ -1194,7 +1240,7 @@ import LocalClipCore
             if Self.ownsHistoryWindow(event.window, panel: panel, settings: self.settingsWindow, feedback: self.feedbackPanel,
                 showingDetail: self.model?.showingDetail == true, showingCategoryEditor: self.model?.showingCategoryEditor == true,
                 showingFilters: self.model?.showingFilters == true || self.model?.showingStatusDetail == true, showingContentEditor: self.model?.contentEditorPresented == true, queue: self.queuePanel, manager: self.managerWindow,
-                pinned: self.pinnedClips?.windows ?? []) {
+                pinned: self.pinnedClips?.windows ?? [], quickSwitcher: self.quickSwitcher?.window) {
                 // 迟到的旧输入不能取消较新的外部关闭任务，by AI.Coding。
                 if self.focusState.ownedInteraction(at: event.timestamp) { self.focusDismissal?.cancel() }
             } else if event.window != nil {
@@ -1275,8 +1321,9 @@ import LocalClipCore
             if let eventWindow = event.window, eventWindow.ignoresMouseEvents { return nil }
             // 子确认窗自行处理Return/Esc/Tab，不能落入卡片重命名或内容编辑的快捷键分支。
             if event.window is SurfaceConfirmation.Panel { return event }
-            // 钉住的悬浮卡片独立处理原生按键（如⌘W、文字复制），不由历史面板劫持，by AI.Coding。
+            // 钉住的悬浮卡片与快速切换浮层各自独立处理本地按键，不由历史面板劫持，by AI.Coding。
             if event.window is PinnedClipWindow { return event }
+            if event.window is QuickSwitcherPanel || self.quickSwitcher?.owns(event.window) == true { return event }
             let modifiers = event.modifierFlags.intersection([.command, .option, .control, .shift])
             if modifiers == [.command], event.keyCode == 13,
                event.window === self.settingsWindow || event.window === self.managerWindow || event.window === self.panel {
@@ -1324,7 +1371,7 @@ import LocalClipCore
                   Self.ownsHistoryWindow(event.window, panel: panel, settings: self.settingsWindow, feedback: self.feedbackPanel,
                       showingDetail: model.showingDetail, showingCategoryEditor: model.showingCategoryEditor,
                       showingFilters: model.showingFilters || model.showingStatusDetail, showingContentEditor: model.contentEditorPresented, queue: self.queuePanel, manager: self.managerWindow,
-                      pinned: self.pinnedClips?.windows ?? []) || (event.window == nil && panel.isKeyWindow) else { return event }
+                      pinned: self.pinnedClips?.windows ?? [], quickSwitcher: self.quickSwitcher?.window) || (event.window == nil && panel.isKeyWindow) else { return event }
             self.focusState.ownedInteraction(at: event.timestamp)
             // 面板内确认期间按键只作答：Return确认、Esc取消，其余不进入搜索或历史操作；输入法组字时先交给候选，by AI.Coding。
             if model.panelConfirmation != nil {
@@ -1427,6 +1474,7 @@ import LocalClipCore
         model?.capture.stop(); maintenance?.cancel(); hotkeys.stop()
         feedbackTask?.cancel(); feedbackPanel?.orderOut(nil); queueFade?.cancel(); queuePanel?.orderOut(nil)
         pinnedClips?.stop(); pinnedClips = nil
+        quickSwitcher?.stop(); quickSwitcher = nil
         focusDismissal?.cancel()
         for observer in focusObservers { NotificationCenter.default.removeObserver(observer) }
         focusObservers.removeAll()

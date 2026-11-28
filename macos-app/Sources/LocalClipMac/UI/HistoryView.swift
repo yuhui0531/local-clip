@@ -240,6 +240,20 @@ public struct HistoryView: View {
     }
     static func sourceName(_ source: SourceAttribution) -> String { ["frontmost", "declared"].contains(source.basis) ? source.name : "来源未知" }
     static func kindSymbol(_ kind: ClipKind) -> String { switch kind { case .text: "text.alignleft"; case .url: "link"; case .image: "photo"; case .file: "doc.on.doc"; case .mixed: "square.stack" } }
+    /// 类型色与来源主色在历史卡片和快速切换浮层共用，保持视觉一致，by AI.Coding。
+    static func kindTint(_ kind: ClipKind) -> Color {
+        switch kind {
+        case .text: Color(red: 0.36, green: 0.38, blue: 0.80)
+        case .url: Color(red: 0.11, green: 0.55, blue: 0.80)
+        case .image: Color(red: 0.24, green: 0.62, blue: 0.55)
+        case .file: Color(red: 0.35, green: 0.49, blue: 0.70)
+        case .mixed: Color(red: 0.73, green: 0.53, blue: 0.25)
+        }
+    }
+    static func headerColor(for item: ClipSummary) -> NSColor {
+        if let id = item.source.bundleID, let color = SourceApplicationObserver.headerColor(for: id) { return color }
+        return SourceApplicationObserver.headerColor(fallback: "\(item.kind)", base: NSColor(kindTint(item.kind)))
+    }
     /// 类型名称与新增文件筛选保持一致。
     public static func kindName(_ kind: ClipKind) -> String { switch kind { case .text: "文本"; case .url: "链接"; case .image: "图片"; case .file: "文件"; case .mixed: "混合" } }
 }
@@ -895,18 +909,9 @@ struct ClipCard: View, Equatable {
         if item.kind == .image || item.kind == .mixed { return title + "，" + item.preview + "，" + thumbnail }
         return title + (detection.map { "，\($0.kindName) \($0.badge)" } ?? "") + "，" + item.preview
     }
-    private var tint: Color { switch item.kind {
-        // 文本与链接色相拉开，且都不同于选中强调色，选中环不会与标题栏混在一起，by AI.Coding。
-        case .text: Color(red: 0.36, green: 0.38, blue: 0.80)
-        case .url: Color(red: 0.11, green: 0.55, blue: 0.80)
-        case .image: Color(red: 0.24, green: 0.62, blue: 0.55)
-        case .file: Color(red: 0.35, green: 0.49, blue: 0.70)
-        case .mixed: Color(red: 0.73, green: 0.53, blue: 0.25) } }
+    private var tint: Color { HistoryView.kindTint(item.kind) }
     /// 来源图标主色校正后的实色头部；无来源图标回退到校正后的类型色，by AI.Coding。
-    private var headerColor: NSColor {
-        if let id = item.source.bundleID, let color = SourceApplicationObserver.headerColor(for: id) { return color }
-        return SourceApplicationObserver.headerColor(fallback: "\(item.kind)", base: NSColor(tint))
-    }
+    private var headerColor: NSColor { HistoryView.headerColor(for: item) }
     private var headerText: NSColor { SourceApplicationObserver.headerText(on: headerColor) }
     private var appIcon: NSImage? {
         guard let id = item.source.bundleID else { return nil }

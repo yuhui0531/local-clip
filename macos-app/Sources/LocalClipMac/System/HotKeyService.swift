@@ -10,23 +10,35 @@ import LocalClipCore
     public var onInvoke: (() -> Void)?
     /// id 2：粘贴队列下一项；只在队列进行中注册，by AI.Coding。
     public var onQueueInvoke: (() -> Void)?
+    /// id 3：唤出或步进快速切换浮层；用户未配置时不注册，by AI.Coding。
+    public var onQuickSwitchInvoke: (() -> Void)?
     public init() {}
     /// 新快捷键注册失败不丢掉旧快捷键；不使用全局键盘监听替代。
     public func register(_ shortcut: Shortcut) -> Bool { register(shortcut, id: 1) }
     public func registerQueue(_ shortcut: Shortcut) -> Bool { register(shortcut, id: 2) }
     public func unregisterQueue() { unregister(id: 2) }
+    public func registerQuickSwitch(_ shortcut: Shortcut) -> Bool { register(shortcut, id: 3) }
+    public func unregisterQuickSwitch() { unregister(id: 3) }
+    /// 按注册 id 分派回调，供 Carbon 事件回调与静默单元测试共用，by AI.Coding。
+    func dispatch(id: UInt32) {
+        switch id {
+        case 2: onQueueInvoke?()
+        case 3: onQuickSwitchInvoke?()
+        default: onInvoke?()
+        }
+    }
     private func register(_ shortcut: Shortcut, id: UInt32) -> Bool {
         if shortcut == registered[id] { return true }
         if handler == nil {
             var event = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
             let status = InstallEventHandler(GetApplicationEventTarget(), { _, event, context in
                 guard let context, let event else { return OSStatus(eventNotHandledErr) }
-                // 按注册时的id分派，面板与队列快捷键互不干扰。
+                // 按注册时的id分派，面板、队列与快速切换快捷键互不干扰，by AI.Coding。
                 var key = EventHotKeyID()
                 guard GetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID), nil,
                                         MemoryLayout<EventHotKeyID>.size, nil, &key) == noErr else { return OSStatus(eventNotHandledErr) }
                 let owner = Unmanaged<HotKeyService>.fromOpaque(context).takeUnretainedValue()
-                MainActor.assumeIsolated { key.id == 2 ? owner.onQueueInvoke?() : owner.onInvoke?() }
+                MainActor.assumeIsolated { owner.dispatch(id: key.id) }
                 return noErr
             }, 1, &event, Unmanaged.passUnretained(self).toOpaque(), &handler)
             guard status == noErr else { return false }

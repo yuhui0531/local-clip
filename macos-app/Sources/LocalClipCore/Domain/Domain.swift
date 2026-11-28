@@ -247,6 +247,8 @@ public struct SettingsSnapshot: Codable, Equatable, Sendable {
         get { queueShortcutValue ?? Shortcut(keyCode: 9, modifiers: 6144) }
         set { queueShortcutValue = newValue }
     }
+    /// 快速切换浮层快捷键；nil 表示关闭（默认），缺失字段按关闭处理，by AI.Coding。
+    public var quickSwitcherShortcut: Shortcut? = nil
     public var revision: Int64 = 0
     public init() {}
     /// 设置范围校验不影响测试注入的小配额。
@@ -254,6 +256,10 @@ public struct SettingsSnapshot: Codable, Equatable, Sendable {
         guard (0...365).contains(retentionDays), (100 * MiB...4096 * MiB).contains(quotaBytes), shortcut.keyCode <= 127,
               shortcut.modifiers != 0, queueShortcut.keyCode <= 127, queueShortcut.modifiers != 0, queueShortcut != shortcut, (220...520).contains(panelHeight),
               [UInt32(256),4096,2048,768].contains(quickModifiers), [UInt32(768),2304,6144].contains(boardModifiers) else { throw StoreError.invalidSettings }
+        if let quickSwitcherShortcut {
+            guard quickSwitcherShortcut.keyCode <= 127, quickSwitcherShortcut.modifiers != 0,
+                  quickSwitcherShortcut != shortcut, quickSwitcherShortcut != queueShortcut else { throw StoreError.invalidSettings }
+        }
     }
     /// 所有入库入口应用同一策略，旧配置快照不得穿透新暂停。
     public func rejection(source: SourceAttribution, types: [[String]], revision: Int64? = nil, at: Instant = SystemClock().now()) -> SkipReason? {
