@@ -513,7 +513,7 @@ private struct ManagerDetail: View {
                 if row.kind == .image || row.kind == .file {
                     Button("预览") { model.preview(row.id) }.help("空格预览，再按空格或Esc关闭")
                 }
-                if hasOCR { Button("复制图中文字") { history.copyImageText(id: row.id) } }
+                if hasOCR { Button("复制图中文字") { history.copyImageTextFromManager(id: row.id) } }
                 let existingURLs = urls.filter { FileManager.default.fileExists(atPath: $0.path) }
                 if !urls.isEmpty {
                     Button("在访达中显示") { NSWorkspace.shared.activateFileViewerSelecting(existingURLs) }

@@ -229,8 +229,7 @@ import LocalClipCore
             // 所有设置来源共用隐藏撤销边界，不能只覆盖设置窗口入口，by AI.Coding。
             if settings.excludeFromSharing != oldValue.excludeFromSharing { quickPreview.setSharing(excluded: settings.excludeFromSharing) }
             if settings.hideContents && !oldValue.hideContents {
-                showingDetail = false; invalidateDetail(); imageTextTask?.cancel(); imageTextGeneration = UUID()
-                if message == "正在识别图中文字…" { message = "" }
+                showingDetail = false; invalidateDetail(); cancelImageText()
             }
             if settings.imageTextSearchSince != oldValue.imageTextSearchSince || settings.hideContents != oldValue.hideContents { syncImageTextIndex() }
         }
@@ -252,6 +251,7 @@ import LocalClipCore
     }
     /// Esc分级：面板内确认 → 自有弹窗 → 清空搜索词（焦点回结果）→ 返回true表示应关闭面板；输入法候选由调用方先放行，by AI.Coding。
     func handleEscape() -> Bool {
+        cancelPanelImageText()
         if panelConfirmation != nil { answerPanelConfirmation(false) }
         else if quickPreview.isVisible { quickPreview.close(); previewFollowsSelection = false }
         else if showingCategoryEditor { showingCategoryEditor = false }
@@ -280,7 +280,10 @@ import LocalClipCore
     }
     @Published public var showingDetail = false {
         didSet {
-            if oldValue && !showingDetail { rememberNativePopoverDismissal(); previewFollowsSelection = false }
+            if oldValue && !showingDetail {
+                rememberNativePopoverDismissal(); previewFollowsSelection = false
+                if panelVisible, imageTextOrigin == .detail { cancelImageText() }
+            }
             if showingDetail && !canDisplayContents { showingDetail = false; return }
             if showingDetail, let editor = contentEditor {
                 if !editor.hasChanges && !editor.saving { discardContentEdit() }
@@ -530,12 +533,13 @@ import LocalClipCore
             do { try await Task.sleep(for: .milliseconds(2)) } catch { return }
         }
     }
-    public func panelVisibilityChanged(_ visible: Bool) {
+    public func panelVisibilityChanged(_ visible: Bool, forPaste: Bool = false) {
         panelVisible = visible
         refreshPastePermissionNotice()
         thumbnailCleanup?.cancel(); thumbnailCleanup = nil
         hiddenRefresh?.cancel()
         if !visible {
+            if !forPaste { cancelPanelImageText() }
             // 尚未打开的编辑请求与Space预览不在隐藏面板上弹出；已经输入的草稿保留到下次打开。
             contentEditRequest = UUID(); if quickLookTask != nil { endQuickLook() }
             answerPanelConfirmation(false)
@@ -888,8 +892,6 @@ import LocalClipCore
     /// 详情显示才加载完整格式；关闭时释放大内容，保留轻量选择状态。
     public func detailVisibilityChanged() {
         panelInteractionChanged?()
-        // 从详情发起的识别随详情关闭取消，不写剪贴板，by AI.Coding。
-        if !showingDetail, imageTextFromDetail { imageTextTask?.cancel(); imageTextTask = nil }
         // 关闭详情只是释放预览；从详情接续的转换不应被视为记录失效而取消，by AI.Coding。
         if showingDetail { loadDetail() } else { invalidateDetail(cancelTransformMenu: false, keepPreview: true) }
     }
@@ -2013,29 +2015,64 @@ import LocalClipCore
     }
     // 内部只读任务句柄让并发回归等待真实完成，不用固定sleep猜测识别时序。
     private(set) var imageTextTask: Task<Void, Never>?
-    private var imageTextFromDetail = false
+    private enum ImageTextOrigin { case card, detail, manager }
+    private var imageTextOrigin: ImageTextOrigin?
     private var imageTextGeneration = UUID()
     /// 可控识别边界用于验证延迟完成；生产仍使用本地Vision识别，by AI.Coding。
     var recognizeImageText: @Sendable (ClipboardPayload) async throws -> [String] = { try await ImageTextRecognizer.recognize($0) }
-    /// 复制图中文字：只在用户点击时识别原图，只复制不粘贴（识别可能超过1秒）；隐藏内容时不提供，by AI.Coding。
-    public func copyImageText(id: ClipID, fromDetail: Bool = false) {
+    /// 面板关闭或 Esc 只撤销由面板发起的识别，by AI.Coding。
+    func cancelPanelImageText() {
+        if imageTextOrigin == .card || imageTextOrigin == .detail { cancelImageText() }
+    }
+    private func cancelImageText() {
+        imageTextTask?.cancel(); imageTextTask = nil
+        imageTextOrigin = nil; imageTextGeneration = UUID()
+        if message == "正在识别图中文字…" { message = "" }
+    }
+    public func copyImageText(id: ClipID, fromDetail: Bool = false, action: PasteAction = .copy) {
+        recognizeText(id: id, origin: fromDetail ? .detail : .card, action: action)
+    }
+    func copyImageTextFromManager(id: ClipID) {
+        recognizeText(id: id, origin: .manager, action: .copy)
+    }
+    /// 按下时读取修饰键，识别期间松开 ⌥ 不改变本次动作，by AI.Coding。
+    func pasteImageText(id: ClipID, fromDetail: Bool = false, modifiers: NSEvent.ModifierFlags = NSApp?.currentEvent?.modifierFlags ?? NSEvent.modifierFlags) {
+        copyImageText(id: id, fromDetail: fromDetail, action: modifiers.contains(.option) ? .copy : .directPaste)
+    }
+    private func recognizeText(id: ClipID, origin: ImageTextOrigin, action: PasteAction) {
         guard canDisplayContents else { return }
-        imageTextTask?.cancel(); imageTextFromDetail = fromDetail; imageTextGeneration = UUID()
+        cancelImageText()
+        imageTextOrigin = origin
         let generation = imageTextGeneration, clipboardCount = paste.clipboardChangeCount
+        let target = action == .directPaste ? pasteTarget() : nil
         notice("正在识别图中文字…")
         imageTextTask = Task { [weak self] in
             guard let self else { return }
+            defer { if generation == imageTextGeneration { imageTextOrigin = nil } }
             do {
                 let payload = try await store.loadPayload(id: id, at: clock.now())
+                try Task.checkCancellation()
                 let lines = try await recognizeImageText(payload)
                 let metadata = try await store.metadata(id: id, at: clock.now())
                 let currentSettings = try await store.settings()
                 try Task.checkCancellation()
                 guard generation == imageTextGeneration, canDisplayContents,
                       !currentSettings.hideContents, isVisible(metadata.summary) else { return }
-                let result = paste.copyText(lines.joined(separator: "\n"), expectedChangeCount: clipboardCount)
-                let text = result == .copied ? "已复制图中文字（\(lines.count) 行）" : result.message
-                notice(text); showPasteFeedback?(text, result != .copied)
+                let text = lines.joined(separator: "\n")
+                if action == .directPaste {
+                    let result = await paste.pasteText(text, target: target, expectedChangeCount: clipboardCount)
+                    try Task.checkCancellation()
+                    showPasteResult(result)
+                    notifyPasteResult(result)
+                } else {
+                    let result = paste.copyText(text, expectedChangeCount: clipboardCount)
+                    if result == .copied {
+                        let confirmation = "已复制图中文字（\(lines.count) 行）"
+                        notice(confirmation); showPasteFeedback?(confirmation, false)
+                    } else {
+                        message = result.message; showPasteFeedback?(result.message, true)
+                    }
+                }
             } catch is CancellationError { if generation == imageTextGeneration, message == "正在识别图中文字…" { message = "" } }
             catch let error as ImageTextRecognizer.Failure { if generation == imageTextGeneration && canDisplayContents { message = error.message; showPasteFeedback?(error.message, true) } }
             catch { if generation == imageTextGeneration && canDisplayContents { message = "识别失败，记录已变化"; showPasteFeedback?(message, true) } }

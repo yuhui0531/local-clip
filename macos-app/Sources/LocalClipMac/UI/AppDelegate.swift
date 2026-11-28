@@ -213,7 +213,7 @@ import LocalClipCore
             )
             switcher.onPinFromPreview = { [weak self] id in self?.pinnedClips?.pin(id) }
             quickSwitcher = switcher
-            paste.closePanel = model.closePanel
+            paste.closePanel = { [weak self] _ in self?.dismissHistory(animated: false, forPaste: true) }
             let copyJournal = location.appendingPathComponent("FinderCopyJournal", isDirectory: true)
             paste.copyJournal = copyJournal
             hotkeys.onInvoke = { [weak self] in self?.toggleHistory() }
@@ -767,13 +767,13 @@ import LocalClipCore
         for window in windows { window?.sharingType = exclude ? .none : .readOnly }
     }
     /// 隐藏历史和其详情，不激活旧目标，也不改变系统剪贴板。
-    private func dismissHistory(animated: Bool = true, resetSession: Bool = true) {
+    private func dismissHistory(animated: Bool = true, resetSession: Bool = true, forPaste: Bool = false) {
         guard panelPresented else { return }
         panelPresented = false
         if resetSession { closingHistorySession = true }
         if activeSurface == .cards { activeSurface = nil; requestedSurface = nil }
         focusState.reset()
-        model?.panelVisibilityChanged(false)
+        model?.panelVisibilityChanged(false, forPaste: forPaste)
         focusDismissal?.cancel(); model?.showingDetail = false; model?.showingCategoryEditor = false; model?.showingFilters = false; model?.showingStatusDetail = false
         panelAnimationGeneration += 1; panelFade?.cancel(); panelFade = nil
         if model?.quickBadgesVisible == true { model?.quickBadgesVisible = false }
@@ -1044,6 +1044,7 @@ import LocalClipCore
             closingHistorySession = false
         }
         let origin = activeSurface
+        if origin == .cards, destination != .cards { model.cancelPanelImageText() }
         let request = UUID(); surfaceRequestID = request
         surfaceTask?.cancel()
         surfaceTask = Task { [weak self] in

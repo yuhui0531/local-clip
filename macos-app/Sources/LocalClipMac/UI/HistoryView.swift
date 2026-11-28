@@ -1191,7 +1191,10 @@ struct ClipCard: View, Equatable {
                 if item.kind == .file { Button("在Finder中显示") { model.select(item.id); model.openSelected(reveal: true) }; Button("打开方式…") { model.select(item.id); model.openSelected(withApplication: true) } }
                 // 缓存文件的历史副本也可用同一入口另存。
                 Button("存储为文件…") { model.select(item.id); model.saveSelectedToFile() }
-                if item.kind == .image || item.kind == .mixed || isImageFile { Button("复制图中文字") { model.copyImageText(id: item.id) }.disabled(hidden) }
+                if item.kind == .image || item.kind == .mixed || isImageFile {
+                    Button("粘贴图中文字") { model.pasteImageText(id: item.id) }.disabled(hidden).help("按住 ⌥ 仅复制")
+                    Button("复制图中文字") { model.copyImageText(id: item.id) }.disabled(hidden)
+                }
                 Divider(); Button("删除", role: .destructive) { model.change(.delete(model.selectedIDs.contains(item.id) ? model.orderedSelection : [item.id])) }
             }
     }
@@ -1444,8 +1447,15 @@ struct ClipInspector: View {
                     Spacer()
                     let hasOCR = detail.summary.kind == .image || detail.summary.kind == .mixed || detail.payload.fileURLs?.contains(where: { ClipboardPayload.isImageFile($0.path) }) == true
                     if hasOCR {
-                        Button { model.copyImageText(id: detail.summary.id, fromDetail: true) } label: { Label("复制图中文字", systemImage: "text.viewfinder") }
-                            .buttonStyle(ToolbarTabStyle(selected: true)).disabled(model.settings.hideContents).help("识别图片中的文字并复制")
+                        Menu {
+                            Button("复制图中文字") { model.copyImageText(id: detail.summary.id, fromDetail: true) }
+                        } label: {
+                            Label("粘贴图中文字", systemImage: "text.viewfinder")
+                        } primaryAction: {
+                            model.pasteImageText(id: detail.summary.id, fromDetail: true)
+                        }
+                        .buttonStyle(ToolbarTabStyle(selected: true)).fixedSize()
+                        .disabled(model.settings.hideContents).help("识别图片中的文字并粘贴，按住 ⌥ 仅复制")
                     }
                     // 详情内可一键切入同卡原位编辑；混合记录仍保留原有文字转换入口，by AI.Coding。
                     if [ClipKind.text, .url].contains(detail.summary.kind), model.detailEditable {

@@ -122,6 +122,99 @@ import Testing
         capture.tick(); try await Task.sleep(for: .milliseconds(150)); capture.stop()
         #expect(try await store.search(.init()).items.isEmpty)
     }
+    enum DelayedAction: CaseIterable {
+        case paste, targetGone, targetSwitched, clipboardChanged, receiptChanged
+        case panelClosed, escape, detailClosed, pasteClosesDetail, managerCopy, optionCopy
+    }
+
+    /// 在识别器内暂停，用假目标和内存剪贴板区分用户撤销、发送收面板与管理窗口复制，by AI.Coding。
+    @Test(.timeLimit(.minutes(1)), arguments: DelayedAction.allCases)
+    func delayedImageTextAction(_ scenario: DelayedAction) async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try HistoryStore(location: root), raw = RawBoard(), apps = FakeApplications()
+        let board = MacPasteboardClient(access: raw), capture = CaptureCoordinator(board: board, store: store)
+        let paste = PasteCoordinator(board: board, applications: apps, store: store, capture: capture)
+        let model = HistoryViewModel(store: store, capture: capture, paste: paste, derived: DerivedContentService(store: store))
+        guard case .inserted(let id) = try await store.ingest(.init(payload: payload(Data([1]))), at: SystemClock().now()) else {
+            throw StoreError.notFound
+        }
+        let started = AsyncStream<Void>.makeStream(), resume = AsyncStream<Void>.makeStream()
+        model.recognizeImageText = { _ in
+            started.continuation.yield(())
+            for await _ in resume.stream {}
+            return ["第一行", "第二行"]
+        }
+        defer { resume.continuation.finish(); started.continuation.finish() }
+        var feedback: [(message: String, failed: Bool)] = []
+        model.showPasteFeedback = { feedback.append(($0, $1)) }
+        var closes = 0
+        paste.closePanel = { [weak model] _ in
+            closes += 1
+            model?.panelVisibilityChanged(false, forPaste: true)
+            model?.showingDetail = false
+            model?.detailVisibilityChanged()
+        }
+        raw.user("原内容")
+        let initialCount = raw.count
+        apps.current = apps.remembered
+        model.target = apps.remembered
+        let fromDetail = scenario == .pasteClosesDetail || scenario == .detailClosed
+        model.showingDetail = fromDetail
+        if scenario == .managerCopy {
+            model.copyImageTextFromManager(id: id)
+        } else {
+            model.pasteImageText(id: id, fromDetail: fromDetail, modifiers: scenario == .optionCopy ? .option : [])
+        }
+        let task = try #require(model.imageTextTask)
+        Task { await task.value; started.continuation.finish() }
+        var waitForStart = started.stream.makeAsyncIterator()
+        try #require(await waitForStart.next() != nil)
+        model.target = nil
+        switch scenario {
+        case .targetGone: apps.alive = false
+        case .targetSwitched: apps.current = TargetToken(pid: 456, bundleID: "local.other", launchedAt: 200)
+        case .clipboardChanged: raw.user("新复制")
+        case .receiptChanged: apps.onRestore = { raw.user("新复制") }
+        case .panelClosed, .managerCopy: model.panelVisibilityChanged(false)
+        case .escape:
+            model.showingFilters = true
+            #expect(!model.handleEscape())
+            #expect(!model.showingFilters)
+        case .detailClosed:
+            model.showingDetail = false
+            model.detailVisibilityChanged()
+        default: break
+        }
+        resume.continuation.finish()
+        await task.value
+
+        let written = raw.items.first?[SupportedType.string]
+        let recognized = Data("第一行\n第二行".utf8)
+        switch scenario {
+        case .paste, .pasteClosesDetail:
+            #expect(closes == 1 && apps.events == 1)
+            #expect(written == recognized && raw.count == initialCount + 1)
+            #expect(model.message == PasteResult.commandSent.message)
+        case .targetGone, .targetSwitched:
+            #expect(closes == 0 && apps.events == 0 && apps.activations == 0)
+            #expect(written == recognized)
+            let reason = scenario == .targetGone ? "请选择目标应用后粘贴" : "目标已变化，请确认输入位置后手动粘贴"
+            #expect(feedback.last?.message == PasteResult.fallback(reason).message)
+            #expect(feedback.last?.failed == false)
+        case .clipboardChanged, .receiptChanged:
+            #expect(apps.events == 0 && written == Data("新复制".utf8))
+            #expect(raw.count == initialCount + (scenario == .receiptChanged ? 2 : 1))
+            #expect(feedback.last?.message.contains("剪贴板已变化") == true && feedback.last?.failed == true)
+        case .panelClosed, .escape, .detailClosed:
+            #expect(task.isCancelled && apps.events == 0 && raw.count == initialCount)
+            #expect(written == Data("原内容".utf8) && feedback.isEmpty && model.message.isEmpty)
+        case .managerCopy, .optionCopy:
+            #expect(closes == 0 && apps.events == 0 && written == recognized)
+            #expect(feedback.last?.message == "已复制图中文字（2 行）" && feedback.last?.failed == false)
+        }
+    }
+
     /// 用反向旋转/镜像的合成像素配合 EXIF，验证实际 Vision 识别而非仅解码属性。
     @Test(arguments: Array(1...8))
     func recognizesEveryEXIFOrientation(_ orientation: Int) async throws {
