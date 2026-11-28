@@ -400,9 +400,17 @@ import LocalClipCore
     public var pasteQueueChanged: (() -> Void)?
     /// 第二个参数表示失败；回退（内容已复制）与失败使用不同图标，by AI.Coding。
     public var showPasteFeedback: ((String, Bool) -> Void)?
+    /// 将单条记录钉在屏幕上；由宿主控制器接管生命周期，不绑定底部面板，by AI.Coding。
+    public var pinToScreen: ((ClipID) -> Void)?
     public var panelInteractionChanged: (() -> Void)?
     public init(store: HistoryStore, capture: CaptureCoordinator, paste: PasteCoordinator, derived: DerivedContentService, clock: any ClipClock = SystemClock()) {
         self.store = store; self.capture = capture; self.paste = paste; self.derived = derived; self.clock = clock
+        quickPreview.onPin = { [weak self] id in self?.pinClip(id) }
+    }
+    /// 隐藏内容时不创建悬浮卡片，其他情况交由独立控制器按 ID 去重处理，by AI.Coding。
+    func pinClip(_ id: ClipID) {
+        guard canDisplayContents else { return }
+        pinToScreen?(id)
     }
     /// 列表先刷新；来源和空间仅在相关入口读取，事实仍来自存储，by AI.Coding。
     public func start(resumeCapture: Bool = false) async throws {
@@ -1147,14 +1155,16 @@ import LocalClipCore
         case .failed: break
         }
     }
-    /// 仅在失败或回退时提示；发出粘贴指令后不弹窗打断使用。
-    private func notifyPasteResult(_ result: PasteResult) {
+    /// 统一粘贴/复制气泡反馈；底部面板仅提示失败、回退与智能粘贴降级，钉住卡片另提示复制结果，by AI.Coding。
+    func notifyPasteResult(_ result: PasteResult, includeCopy: Bool = false) {
         // 授权向导已说明原因和操作，不再叠加同义提示，by AI.Coding。
         if AccessibilityGuide.shared.isVisible { return }
+        let text = paste.smartPasteNotice.map { result.message + "；" + $0 } ?? result.message
         switch result {
-        case .fallback: showPasteFeedback?(message, false)
-        case .failed: showPasteFeedback?(message, true)
-        case _ where paste.smartPasteNotice != nil: showPasteFeedback?(message, true)
+        case .fallback: showPasteFeedback?(text, false)
+        case .failed: showPasteFeedback?(text, true)
+        case _ where paste.smartPasteNotice != nil: showPasteFeedback?(text, true)
+        case .copied, .filesCopied: if includeCopy { showPasteFeedback?(text, false) }
         default: break
         }
     }
@@ -1780,11 +1790,11 @@ import LocalClipCore
                 // 文件与纯图片打开预览窗口（文件按内容选择正文/系统预览，图片可缩放）；其余内容沿用详情弹窗。
                 if detail.payload.fileURLs != nil {
                     closeDetailKeepingFollow()
-                    quickPreview.show(previewItems, parent: previewParent?(), excludeFromSharing: settings.excludeFromSharing)
+                    quickPreview.show(previewItems, clipID: selectedID, parent: previewParent?(), excludeFromSharing: settings.excludeFromSharing)
                 } else if detail.summary.kind == .image {
                     closeDetailKeepingFollow()
                     guard !previewItems.isEmpty else { quickPreview.close(); message = "图片预览不可用：数据无法解码或超过40MP，原始数据已保留"; return }
-                    quickPreview.show(previewItems, parent: previewParent?(), excludeFromSharing: settings.excludeFromSharing)
+                    quickPreview.show(previewItems, clipID: selectedID, parent: previewParent?(), excludeFromSharing: settings.excludeFromSharing)
                 } else {
                     quickPreview.close()
                     showingDetail = true; detailVisibilityChanged()
