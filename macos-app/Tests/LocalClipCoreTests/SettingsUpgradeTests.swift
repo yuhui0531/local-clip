@@ -18,7 +18,7 @@ struct SettingsUpgradeTests {
          "autoCheckUpdatesValue": enabled,
          "smartPasteEditorBundleIDsValue": ["local.fixture.editor", "local.fixture.editor2"],
          "shortcut": ["keyCode": 8, "modifiers": 6400], "queueShortcutValue": ["keyCode": 11, "modifiers": 6144],
-         "quickSwitcherShortcut": ["keyCode": 9, "modifiers": 4352], "revision": 23,
+         "quickSwitcherShortcutValue": ["keyCode": 9, "modifiers": 4608], "quickSwitcherDisabledValue": !enabled, "revision": 23,
          "imageTextSearchSince": Int64(1_700_000_000_000)]
     }
 
@@ -37,7 +37,7 @@ struct SettingsUpgradeTests {
         value.autoCheckUpdates = enabled
         value.smartPasteEditorBundleIDs = ["local.fixture.editor", "local.fixture.editor2"]
         value.shortcut = .init(keyCode: 8, modifiers: 6400); value.queueShortcut = .init(keyCode: 11, modifiers: 6144)
-        value.quickSwitcherShortcut = .init(keyCode: 9, modifiers: 4352); value.revision = 23
+        value.quickSwitcherShortcut = .init(keyCode: 9, modifiers: 4608); if !enabled { value.quickSwitcherShortcut = nil }; value.revision = 23
         value.imageTextSearchSince = 1_700_000_000_000
         return value
     }
@@ -80,13 +80,13 @@ struct SettingsUpgradeTests {
         defer { try? FileManager.default.removeItem(at: root) }
         var old = document(enabled: true)
         for key in ["appearanceValue", "compactLayoutValue", "pauseUntil", "codeFilePasteEnabled",
-                    "moveUsedToFrontValue", "autoCheckUpdatesValue", "smartPasteEditorBundleIDsValue", "queueShortcutValue", "quickSwitcherShortcut", "imageTextSearchSince"] {
+                    "moveUsedToFrontValue", "autoCheckUpdatesValue", "smartPasteEditorBundleIDsValue", "queueShortcutValue", "quickSwitcherShortcutValue", "quickSwitcherDisabledValue", "imageTextSearchSince"] {
             old.removeValue(forKey: key)
         }
         try seed(root, document: old)
         let store = try HistoryStore(location: root)
         var value = try await store.settings()
-        #expect(value.appearance == .system && !value.compactLayout && value.pauseUntil == nil && value.imageTextSearchSince == nil && value.quickSwitcherShortcut == nil)
+        #expect(value.appearance == .system && !value.compactLayout && value.pauseUntil == nil && value.imageTextSearchSince == nil && value.quickSwitcherShortcut == SettingsSnapshot.defaultQuickSwitcherShortcut)
         #expect(!value.smartCodeFilePaste && value.smartPasteEditorBundleIDs.isEmpty)
         #expect(value.moveUsedToFront && value.autoCheckUpdates)
         // 比对旧文档全部字段，避免只断言新增默认值而漏掉已存在设置被覆盖。
@@ -105,11 +105,24 @@ struct SettingsUpgradeTests {
         #expect(saved.smartCodeFilePaste)
     }
 
-    /// 快速切换快捷键默认 nil（关闭），配置后必须合法且与面板、队列快捷键互斥，by AI.Coding。
+    /// 快速切换快捷键默认 ⌃⌘V，可关闭；配置后必须合法且与面板、队列快捷键互斥，by AI.Coding。
     @Test func quickSwitcherShortcutValidationAndConflicts() throws {
         var settings = SettingsSnapshot()
-        #expect(settings.quickSwitcherShortcut == nil)
+        #expect(settings.quickSwitcherShortcut == Shortcut(keyCode: 9, modifiers: 4352))
         try settings.validate()
+
+        var disabled = settings
+        disabled.quickSwitcherShortcut = nil
+        #expect(disabled.quickSwitcherShortcut == nil)
+        let decoded = try JSONDecoder().decode(SettingsSnapshot.self, from: JSONEncoder().encode(disabled))
+        #expect(decoded.quickSwitcherShortcut == nil)
+        try disabled.validate()
+
+        // 旧设置把面板快捷键改成 ⌃⌘V 时，默认值自动让位，校验仍通过。
+        var panelTaken = SettingsSnapshot()
+        panelTaken.shortcut = SettingsSnapshot.defaultQuickSwitcherShortcut
+        #expect(panelTaken.quickSwitcherShortcut == nil)
+        try panelTaken.validate()
 
         settings.quickSwitcherShortcut = Shortcut(keyCode: 9, modifiers: 4352)
         try settings.validate()

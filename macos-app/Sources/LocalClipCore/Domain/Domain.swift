@@ -247,8 +247,21 @@ public struct SettingsSnapshot: Codable, Equatable, Sendable {
         get { queueShortcutValue ?? Shortcut(keyCode: 9, modifiers: 6144) }
         set { queueShortcutValue = newValue }
     }
-    /// 快速切换浮层快捷键；nil 表示关闭（默认），缺失字段按关闭处理，by AI.Coding。
-    public var quickSwitcherShortcut: Shortcut? = nil
+    /// 快速切换浮层默认 ⌃⌘V，by AI.Coding。
+    public static let defaultQuickSwitcherShortcut = Shortcut(keyCode: 9, modifiers: 4352)
+    private var quickSwitcherShortcutValue: Shortcut?
+    private var quickSwitcherDisabledValue: Bool?
+    /// nil 表示用户已关闭；未设置时用默认 ⌃⌘V，若与面板/队列快捷键相同则视为关闭，避免旧设置升级后校验失败，by AI.Coding。
+    public var quickSwitcherShortcut: Shortcut? {
+        get {
+            if quickSwitcherDisabledValue == true { return nil }
+            if let quickSwitcherShortcutValue { return quickSwitcherShortcutValue }
+            let fallback = Self.defaultQuickSwitcherShortcut
+            return fallback == shortcut || fallback == queueShortcut ? nil : fallback
+        }
+        // 关闭时保留上次自定义值，只记关闭标记，by AI.Coding。
+        set { if let newValue { quickSwitcherShortcutValue = newValue }; quickSwitcherDisabledValue = newValue == nil }
+    }
     public var revision: Int64 = 0
     public init() {}
     /// 设置范围校验不影响测试注入的小配额。

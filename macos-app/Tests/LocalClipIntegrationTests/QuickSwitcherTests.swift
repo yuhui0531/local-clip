@@ -749,21 +749,23 @@ import Testing
 
         try await model.start()
         model.capture.stop()
-        #expect(model.settings.quickSwitcherShortcut == nil)
+        // 默认开启 ⌃⌘V。
+        #expect(model.settings.quickSwitcherShortcut == ctrlCmdV)
 
-        // 首次配置：注册并持久化
-        model.updateSettings { $0.quickSwitcherShortcut = ctrlCmdV }
-        try await wait { model.settings.quickSwitcherShortcut == ctrlCmdV }
-        #expect(registered == [ctrlCmdV])
-        #expect(try await store.settings().quickSwitcherShortcut == ctrlCmdV)
+        // 改成自定义快捷键：注册并持久化
+        let custom = Shortcut(keyCode: 9, modifiers: UInt32(controlKey | shiftKey))
+        model.updateSettings { $0.quickSwitcherShortcut = custom }
+        try await wait { model.settings.quickSwitcherShortcut == custom }
+        #expect(registered == [custom])
+        #expect(try await store.settings().quickSwitcherShortcut == custom)
 
         // 注册冲突：保留原快捷键并提示
         allowRegister = false
         let conflicting = Shortcut(keyCode: 8, modifiers: UInt32(controlKey | cmdKey))
         model.updateSettings { $0.quickSwitcherShortcut = conflicting }
         try await wait { model.message.contains("快速切换快捷键注册冲突") }
-        #expect(model.settings.quickSwitcherShortcut == ctrlCmdV)
-        #expect(try await store.settings().quickSwitcherShortcut == ctrlCmdV)
+        #expect(model.settings.quickSwitcherShortcut == custom)
+        #expect(try await store.settings().quickSwitcherShortcut == custom)
 
         // 清空为 nil：注销热键并持久化
         allowRegister = true
@@ -771,5 +773,10 @@ import Testing
         try await wait { model.settings.quickSwitcherShortcut == nil }
         #expect(unregisters == 1)
         #expect(try await store.settings().quickSwitcherShortcut == nil)
+
+        // 恢复默认：重新注册 ⌃⌘V
+        model.updateSettings { $0.quickSwitcherShortcut = SettingsSnapshot.defaultQuickSwitcherShortcut }
+        try await wait { model.settings.quickSwitcherShortcut == ctrlCmdV }
+        #expect(registered.last == ctrlCmdV)
     }
 }

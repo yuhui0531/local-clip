@@ -154,14 +154,20 @@ public struct SettingsView: View {
                             Button(recordingTarget == .queue ? "按下新的快捷键…" : HotKeyService.label(model.settings.queueShortcut)) { recordShortcut(.queue) }
                                 .help(recordingTarget == .queue ? "按 Esc 取消" : "多选后右键“加入粘贴队列”，每按一次粘贴下一项")
                         }
-                        // 独立快捷键唤出快速切换浮层；默认关闭，不拦截系统 ⌘V，by AI.Coding。
+                        // 独立快捷键唤出快速切换浮层；默认 ⌃⌘V，可关闭，不拦截系统 ⌘V，by AI.Coding。
                         LabeledContent("快速切换浮层") {
-                            Button(recordingTarget == .quickSwitcher ? "按下新的快捷键…" : model.settings.quickSwitcherShortcut.map(HotKeyService.label) ?? "未设置") { recordShortcut(.quickSwitcher) }
+                            Button(recordingTarget == .quickSwitcher ? "按下新的快捷键…" : model.settings.quickSwitcherShortcut.map(HotKeyService.label) ?? "已关闭") { recordShortcut(.quickSwitcher) }
                                 .help(recordingTarget == .quickSwitcher ? "按 Esc 取消" : "按住修饰键连续按主键切换最近 9 条记录，松开修饰键直接粘贴")
                             if model.settings.quickSwitcherShortcut != nil {
-                                Button("清除") {
+                                Button("关闭") {
                                     stopRecording()
                                     model.updateSettings { $0.quickSwitcherShortcut = nil }
+                                }
+                            } else if model.settings.shortcut != SettingsSnapshot.defaultQuickSwitcherShortcut,
+                                      model.settings.queueShortcut != SettingsSnapshot.defaultQuickSwitcherShortcut {
+                                Button("恢复 \(HotKeyService.label(SettingsSnapshot.defaultQuickSwitcherShortcut))") {
+                                    stopRecording()
+                                    model.updateSettings { $0.quickSwitcherShortcut = SettingsSnapshot.defaultQuickSwitcherShortcut }
                                 }
                             }
                         }
