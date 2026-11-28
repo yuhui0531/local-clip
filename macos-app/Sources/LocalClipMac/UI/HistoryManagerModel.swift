@@ -105,6 +105,9 @@ import LocalClipCore
     /// 每个窗口独立持有预览状态，不能借用底部卡片的选择或要求底部面板保持可见。
     init(history: HistoryViewModel, preview: any ClipPreviewPresenting = QuickPreview()) {
         self.history = history; self.quickPreview = preview
+        if let native = preview as? QuickPreview {
+            native.onPin = { [weak history] id in history?.pinClip(id) }
+        }
     }
     /// 空格只对可独立预览的图片/文件生效，重复按键不会反复开关；正文继续在检查器显示。
     @discardableResult func toggleQuickLook() -> Bool {
@@ -139,7 +142,7 @@ import LocalClipCore
                       latest.summary.contentFingerprint == value.summary.contentFingerprint else { closeQuickLook(); return }
                 guard !items.isEmpty else { closeQuickLook(); show("图片预览不可用：数据无法解码或超过40MP，原始数据已保留", failed: true); return }
                 // 等待数据库期间共享策略可能已经收紧，不能用旧快照覆盖刚生效的隐藏共享状态。
-                quickPreview.show(items, parent: previewParent?(), excludeFromSharing: history.settings.excludeFromSharing || settings.excludeFromSharing)
+                quickPreview.show(items, clipID: id, parent: previewParent?(), excludeFromSharing: history.settings.excludeFromSharing || settings.excludeFromSharing)
             } catch {
                 guard !Task.isCancelled, generation == previewID else { return }
                 closeQuickLook(); show("预览不可用，记录已变化", failed: true)

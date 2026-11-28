@@ -1149,6 +1149,7 @@ struct ClipCard: View, Equatable {
                 Button("预览") { model.preview(id: item.id) }.keyboardShortcut(.space, modifiers: [])
                 // 显式详情入口同步完成选择，再开启目标详情。
                 Button("详情") { model.showDetail(id: item.id) }.keyboardShortcut("i", modifiers: .command)
+                Button("钉在屏幕上") { model.pinClip(item.id) }.disabled(hidden)
                 Button("在历史管理中显示") { model.openHistoryManager?(model.selectedIDs.contains(item.id) ? model.orderedSelection : [item.id]) }
                 Menu("定位") {
                     Button("在历史中定位") { model.select(item.id); model.jumpToHistory() }.keyboardShortcut("g", modifiers: .command)

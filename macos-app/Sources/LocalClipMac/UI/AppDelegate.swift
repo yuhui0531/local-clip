@@ -82,6 +82,8 @@ import LocalClipCore
     /// 粘贴队列常驻浮窗：非激活、不成为key，只有“结束”按钮接收点击，by AI.Coding。
     private var queuePanel: NSPanel?
     private var queueFade: Task<Void, Never>?
+    /// 钉在屏幕上的悬浮卡片控制器：独立于底部面板和历史管理窗口存活，by AI.Coding。
+    private var pinnedClips: PinnedClipController?
     private var activatedObserver: NSObjectProtocol?
     private var wakeObserver: NSObjectProtocol?
     private var screenObserver: NSObjectProtocol?
@@ -177,6 +179,15 @@ import LocalClipCore
             model.settingsChanged = { [weak self] in self?.applyAppearanceSettings() }
             model.resizePanel = { [weak self] height, persist in self?.resizeHistory(height, persist: persist) }
             model.showPasteFeedback = { [weak self] message, failed in self?.showPasteFeedback(message, failed: failed) }
+            let pinnedController = PinnedClipController(
+                store: store,
+                initialSettings: initialSettings,
+                onCopy: { [weak self] id in await self?.copyPinnedClip(id) ?? .failed("应用尚未就绪") },
+                onPaste: { [weak self] id in await self?.pastePinnedClip(id) ?? .failed("应用尚未就绪") },
+                onFeedback: { [weak self] message, failed in self?.showPasteFeedback(message, failed: failed) }
+            )
+            pinnedClips = pinnedController
+            model.pinToScreen = { [weak self] id in self?.pinnedClips?.pin(id) }
             paste.closePanel = model.closePanel
             let copyJournal = location.appendingPathComponent("FinderCopyJournal", isDirectory: true)
             paste.copyJournal = copyJournal
@@ -192,6 +203,7 @@ import LocalClipCore
                     try await model.start(resumeCapture: true)
                     guard !Task.isCancelled else { model.capture.stop(); return }
                     self.model = model
+                    self.pinnedClips?.start(initialSettings: model.settings)
                     observeLifecycle(); installKeyboard()
                     startMaintenance(for: model)
                     // 上次进程崩溃遗留的已登记Finder复制暂存；后台执行，不阻塞回执与采集。
@@ -234,6 +246,7 @@ import LocalClipCore
                 } catch {
                     guard !Task.isCancelled else { return }
                     model.capture.stop()
+                    pinnedClips?.stop(); pinnedClips = nil
                     sourceObserver?.stop(); sourceObserver = nil
                     handleStorageStartupFailure(error)
                 }
@@ -540,6 +553,22 @@ import LocalClipCore
         model.pasteQueueNext(target: target, retry: retry)
     }
     @objc private func stopPasteQueue() { model?.stopPasteQueue() }
+    /// 钉住卡片内复制：沿用统一输出与使用记录管线，by AI.Coding。
+    private func copyPinnedClip(_ id: ClipID) async -> PasteResult {
+        guard let model else { return .failed("应用尚未就绪") }
+        let result = await model.output(.init(ids: [id], format: model.settings.defaultFormat, action: .copy))
+        model.notifyPasteResult(result, includeCopy: true)
+        return result
+    }
+    /// 钉住卡片内粘贴：非激活浮窗不抢前台，粘贴前像队列一样重新记录当前前台应用与焦点，by AI.Coding。
+    private func pastePinnedClip(_ id: ClipID) async -> PasteResult {
+        guard let model else { return .failed("应用尚未就绪") }
+        let target = applications.target()
+        if let target { lastExternal = target; applications.rememberFocus(for: target) }
+        let result = await model.output(.init(ids: [id], format: model.settings.defaultFormat, action: .directPaste, target: target))
+        model.notifyPasteResult(result, includeCopy: true)
+        return result
+    }
     /// 同一快捷键按实际可见状态切换；关闭不刷新历史或重记粘贴目标。
     private func toggleHistory() {
         let began = model?.settings.timingEnabled == true ? ContinuousClock.now : nil
@@ -683,8 +712,9 @@ import LocalClipCore
         status?.isVisible = model.settings.showMenuIcon || !registered
         status?.button?.appearsDisabled = !model.settings.captureEnabled
         if !registered { model.message = "快捷键冲突，菜单栏入口保留" }
-        // 已显示的队列浮窗与历史面板同时生效，不等下一次进度更新，by AI.Coding。
-        Self.applySharing(model.settings.excludeFromSharing, to: [panel, queuePanel, managerWindow])
+        // 已显示的队列浮窗、钉住卡片与历史面板同时生效，不等下一次更新，by AI.Coding。
+        Self.applySharing(model.settings.excludeFromSharing, to: [panel, queuePanel, managerWindow] + (pinnedClips?.windows ?? []))
+        pinnedClips?.applySettings(model.settings)
         model.actualPanelHeight = model.settings.panelHeight; placePanel(to: panel?.screen)
     }
     static func applySharing(_ exclude: Bool, to windows: [NSWindow?]) {
@@ -736,7 +766,8 @@ import LocalClipCore
                 showingDetail: self.model?.showingDetail == true,
                 showingCategoryEditor: self.model?.showingCategoryEditor == true,
                 showingFilters: self.model?.showingFilters == true || self.model?.showingStatusDetail == true,
-                showingContentEditor: self.model?.contentEditorPresented == true, queue: self.queuePanel, manager: self.managerWindow)
+                showingContentEditor: self.model?.contentEditorPresented == true, queue: self.queuePanel, manager: self.managerWindow,
+                pinned: self.pinnedClips?.windows ?? [])
             // 有未提交输入时外部点击只移开焦点，不能绕过显式关闭的保存保护。
             guard self.model?.surfaceEdits.hasChanges(.cards) != true, self.model?.surfaceEdits.resolving != true else { return }
             guard self.focusState.shouldDismiss(panelIsKey: panel.isKeyWindow, ownsKeyWindow: ownsKey,
@@ -757,14 +788,16 @@ import LocalClipCore
         guard generation == current else { return }
         panel.orderOut(nil); panel.alphaValue = 1; panel.ignoresMouseEvents = false
     }
-    /// 父子窗口与自有弹窗共享面板交互，设置和反馈不属于历史，by AI.Coding。
+    /// 父子窗口与自有弹窗共享面板交互，设置、反馈、队列、历史管理与钉住窗口均不属于历史面板，by AI.Coding。
     static func ownsHistoryWindow(_ window: NSWindow?, panel: NSWindow?, settings: NSWindow?,
                                   feedback: NSWindow?, showingDetail: Bool,
                                   showingCategoryEditor: Bool, showingFilters: Bool,
-                                  showingContentEditor: Bool = false, queue: NSWindow? = nil, manager: NSWindow? = nil) -> Bool {
-        guard let window, !ownedBy(window, manager) else { return false }
+                                  showingContentEditor: Bool = false, queue: NSWindow? = nil, manager: NSWindow? = nil,
+                                  pinned: [NSWindow] = []) -> Bool {
+        guard let window, !ownedBy(window, manager), !pinned.contains(where: { ownedBy(window, $0) }) else { return false }
         var owner: NSWindow? = window
         while let value = owner {
+            if value is PinnedClipWindow { return false }
             if value === panel { return true }
             owner = value.sheetParent ?? value.parent
         }
@@ -1160,7 +1193,8 @@ import LocalClipCore
             guard let self, let panel = self.panel, self.panelPresented else { return event }
             if Self.ownsHistoryWindow(event.window, panel: panel, settings: self.settingsWindow, feedback: self.feedbackPanel,
                 showingDetail: self.model?.showingDetail == true, showingCategoryEditor: self.model?.showingCategoryEditor == true,
-                showingFilters: self.model?.showingFilters == true || self.model?.showingStatusDetail == true, showingContentEditor: self.model?.contentEditorPresented == true, queue: self.queuePanel, manager: self.managerWindow) {
+                showingFilters: self.model?.showingFilters == true || self.model?.showingStatusDetail == true, showingContentEditor: self.model?.contentEditorPresented == true, queue: self.queuePanel, manager: self.managerWindow,
+                pinned: self.pinnedClips?.windows ?? []) {
                 // 迟到的旧输入不能取消较新的外部关闭任务，by AI.Coding。
                 if self.focusState.ownedInteraction(at: event.timestamp) { self.focusDismissal?.cancel() }
             } else if event.window != nil {
@@ -1222,7 +1256,7 @@ import LocalClipCore
             }
         }
         wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor in guard let model = self?.model else { return }; model.capture.rebaseline(); model.capture.updatePolicy(model.settings); await model.maintenance() }
+            Task { @MainActor in guard let model = self?.model else { return }; model.capture.rebaseline(); model.capture.updatePolicy(model.settings); self?.pinnedClips?.revalidateExpirations(); await model.maintenance() }
         }
     }
     /// 仅面板本地按键；Esc优先关闭，其余组合输入交给输入法，不使用全局监听。
@@ -1241,6 +1275,8 @@ import LocalClipCore
             if let eventWindow = event.window, eventWindow.ignoresMouseEvents { return nil }
             // 子确认窗自行处理Return/Esc/Tab，不能落入卡片重命名或内容编辑的快捷键分支。
             if event.window is SurfaceConfirmation.Panel { return event }
+            // 钉住的悬浮卡片独立处理原生按键（如⌘W、文字复制），不由历史面板劫持，by AI.Coding。
+            if event.window is PinnedClipWindow { return event }
             let modifiers = event.modifierFlags.intersection([.command, .option, .control, .shift])
             if modifiers == [.command], event.keyCode == 13,
                event.window === self.settingsWindow || event.window === self.managerWindow || event.window === self.panel {
@@ -1287,7 +1323,8 @@ import LocalClipCore
             guard let panel = self.panel, self.panelPresented, let model = self.model,
                   Self.ownsHistoryWindow(event.window, panel: panel, settings: self.settingsWindow, feedback: self.feedbackPanel,
                       showingDetail: model.showingDetail, showingCategoryEditor: model.showingCategoryEditor,
-                      showingFilters: model.showingFilters || model.showingStatusDetail, showingContentEditor: model.contentEditorPresented, queue: self.queuePanel, manager: self.managerWindow) || (event.window == nil && panel.isKeyWindow) else { return event }
+                      showingFilters: model.showingFilters || model.showingStatusDetail, showingContentEditor: model.contentEditorPresented, queue: self.queuePanel, manager: self.managerWindow,
+                      pinned: self.pinnedClips?.windows ?? []) || (event.window == nil && panel.isKeyWindow) else { return event }
             self.focusState.ownedInteraction(at: event.timestamp)
             // 面板内确认期间按键只作答：Return确认、Esc取消，其余不进入搜索或历史操作；输入法组字时先交给候选，by AI.Coding。
             if model.panelConfirmation != nil {
@@ -1389,6 +1426,7 @@ import LocalClipCore
         startup?.cancel(); modelStartup?.cancel()
         model?.capture.stop(); maintenance?.cancel(); hotkeys.stop()
         feedbackTask?.cancel(); feedbackPanel?.orderOut(nil); queueFade?.cancel(); queuePanel?.orderOut(nil)
+        pinnedClips?.stop(); pinnedClips = nil
         focusDismissal?.cancel()
         for observer in focusObservers { NotificationCenter.default.removeObserver(observer) }
         focusObservers.removeAll()

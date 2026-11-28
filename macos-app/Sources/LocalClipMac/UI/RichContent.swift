@@ -120,8 +120,14 @@ enum FilePreviewContent: Equatable, Sendable {
 @MainActor protocol ClipPreviewPresenting: AnyObject {
     var isVisible: Bool { get }
     func show(_ values: [QuickPreview.Item], parent: NSWindow?, excludeFromSharing: Bool)
+    func show(_ values: [QuickPreview.Item], clipID: ClipID?, parent: NSWindow?, excludeFromSharing: Bool)
     func close()
     func setSharing(excluded: Bool)
+}
+extension ClipPreviewPresenting {
+    func show(_ values: [QuickPreview.Item], clipID: ClipID?, parent: NSWindow?, excludeFromSharing: Bool) {
+        show(values, parent: parent, excludeFromSharing: excludeFromSharing)
+    }
 }
 
 // 空格与“预览”菜单共用的类Quick Look窗口：作为历史面板的子窗口，打开时不抢key，面板不会因失焦被收起，by AI.Coding。
@@ -140,6 +146,9 @@ enum FilePreviewContent: Equatable, Sendable {
     }
     /// 正文与编辑器共用的着色范围上限；超出部分保持纯文字，长文件滚动与选择不受影响。
     static let highlightLimit = 200_000
+    /// 预览窗口内点击“钉住”后交由控制器钉在屏幕上，不占用空格键，by AI.Coding。
+    var onPin: ((ClipID) -> Void)?
+    private var currentClipID: ClipID?
     private var items: [Item] = []
     private var index = 0
     private var window: PreviewWindow?
@@ -148,6 +157,7 @@ enum FilePreviewContent: Equatable, Sendable {
     private let info = NSTextField(labelWithString: "")
     private let previous = NSButton(title: "上一项", target: nil, action: nil)
     private let next = NSButton(title: "下一项", target: nil, action: nil)
+    private let pinButton = NSButton(title: "钉住", target: nil, action: nil)
     private let body = NSView()
     private lazy var quickLook: QLPreviewView = QLPreviewView(frame: .zero, style: .normal)!
     private var imageView: ImageScrollView?
@@ -157,9 +167,12 @@ enum FilePreviewContent: Equatable, Sendable {
     func setSharing(excluded: Bool) { window?.sharingType = excluded ? .none : .readOnly }
 
     func show(_ values: [Item], parent: NSWindow?, excludeFromSharing: Bool) {
+        show(values, clipID: nil, parent: parent, excludeFromSharing: excludeFromSharing)
+    }
+    func show(_ values: [Item], clipID: ClipID?, parent: NSWindow?, excludeFromSharing: Bool) {
         guard !values.isEmpty else { return }
         let reopening = !isVisible
-        items = values; index = 0
+        items = values; index = 0; currentClipID = clipID
         let window = self.window ?? makeWindow()
         window.sharingType = excludeFromSharing ? .none : .readOnly
         if let parent, window.parent !== parent {
@@ -173,7 +186,7 @@ enum FilePreviewContent: Equatable, Sendable {
     }
     /// 关闭后若预览曾是key窗口，把键盘交还历史面板，避免焦点落空触发面板收起。
     func close() {
-        loading?.cancel(); loading = nil; appearance = nil
+        loading?.cancel(); loading = nil; appearance = nil; currentClipID = nil
         guard let window else { return }
         let parent = window.parent, wasKey = window.isKeyWindow
         parent?.removeChildWindow(window)
@@ -190,8 +203,12 @@ enum FilePreviewContent: Equatable, Sendable {
         info.lineBreakMode = .byTruncatingMiddle; info.font = .systemFont(ofSize: 11); info.textColor = .secondaryLabelColor
         for label in [caption, info] { label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal) }
         previous.target = self; previous.action = #selector(previousItem); next.target = self; next.action = #selector(nextItem)
+        pinButton.image = NSImage(systemSymbolName: "pin", accessibilityDescription: "钉在屏幕上")
+        pinButton.imagePosition = .imageLeading
+        pinButton.toolTip = "钉在屏幕上"
+        pinButton.target = self; pinButton.action = #selector(pinCurrentItem)
         let titles = NSStackView(views: [caption, info]); titles.orientation = .vertical; titles.alignment = .leading; titles.spacing = 2
-        let controls = NSStackView(views: [previous, titles, next]); controls.orientation = .horizontal; controls.spacing = 12
+        let controls = NSStackView(views: [previous, titles, pinButton, next]); controls.orientation = .horizontal; controls.spacing = 12
         let stack = NSStackView(views: [controls, body]); stack.orientation = .vertical; stack.alignment = .leading; stack.spacing = 8
         stack.edgeInsets = NSEdgeInsets(top: 8, left: 12, bottom: 12, right: 12)
         window.contentView = stack
@@ -221,6 +238,7 @@ enum FilePreviewContent: Equatable, Sendable {
         loading?.cancel(); loading = nil; appearance = nil
         previous.isHidden = items.count < 2; next.isHidden = items.count < 2
         previous.isEnabled = index > 0; next.isEnabled = index < items.count - 1
+        pinButton.isHidden = currentClipID == nil || onPin == nil
         let prefix = items.count > 1 ? "\(index + 1)/\(items.count) · " : ""
         switch items[index] {
         case .image(let image, let bytes):
@@ -269,6 +287,17 @@ enum FilePreviewContent: Equatable, Sendable {
     }
     @objc private func previousItem() { index = max(0, index - 1); displayItem() }
     @objc private func nextItem() { index = min(items.count - 1, index + 1); displayItem() }
+    @objc func pinCurrentItem() {
+        guard let id = currentClipID, let onPin else { return }
+        onPin(id)
+        close()
+    }
+    /// 供静默测试触发钉住按钮逻辑而不弹窗，by AI.Coding。
+    func configureForPinTesting(clipID: ClipID?) {
+        currentClipID = clipID
+        pinButton.isHidden = currentClipID == nil || onPin == nil
+    }
+    var pinButtonHiddenForTesting: Bool { pinButton.isHidden }
     /// Space/Esc/关闭按钮统一走owner的关闭，文本视图获得焦点时也不吞掉Space，by AI.Coding。
     final class PreviewWindow: NSPanel {
         var onDismiss: () -> Void = {}
