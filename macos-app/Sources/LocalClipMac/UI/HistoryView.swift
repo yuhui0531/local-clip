@@ -1249,7 +1249,29 @@ struct ClipCard: View, Equatable {
                         fileText = nil; thumbnailState = .loading
                     }
                     fileVersion = version; checkedFileGeneration = previewGeneration
-                    guard let version, let url = version.references.first else { thumbnailState = .failed; return }
+                    // 原件被删或无权读取（如其他应用沙盒）时改用复制时保存的副本预览，副本不可变无需复查身份，by AI.Coding。
+                    let copyPreview: () async -> FileCardPreview? = { [model, id = item.id] in
+                        guard detail?.savedFileCopyIndexes.contains(0) == true,
+                              let copy = try? await model.store.exportAccess(id: id),
+                              let url = await Task.detached(priority: .utility, operation: { try? copy.savedFileURL(index: 0) }).value else { return nil }
+                        return await FileCardPreview.render(fileAt: url)
+                    }
+                    let applyPreview: (FileCardPreview) -> Void = { result in
+                        switch result {
+                        case .text(let text):
+                            fileText = text
+                            model.fileTexts.setObject(text as NSString, forKey: item.id as NSString)
+                        case .image(let data):
+                            thumbnailState = ThumbnailPreviewState(.image(data))
+                            if let image = thumbnailState.image { model.thumbnails.setObject(image, forKey: item.id as NSString, encodedBytes: data.count) }
+                        case .unavailable: thumbnailState = .failed
+                        }
+                    }
+                    guard let version, let url = version.references.first else {
+                        let fallback = await copyPreview()
+                        guard !Task.isCancelled, model.contains(item.id) else { return }
+                        applyPreview(fallback ?? .unavailable); return
+                    }
                     model.fileCounts.setObject(version.references.count as NSNumber, forKey: item.id as NSString)
                     if displayedFileText != nil || adoptCachedThumbnail() { return }
                     // 图片、文本和常见文档共用内容预览入口，文本解码失败不能提前吞掉图片/文档预览。
@@ -1260,15 +1282,11 @@ struct ClipCard: View, Equatable {
                     let current = await Task.detached(priority: .utility, operation: { version.isCurrent() }).value
                     guard !Task.isCancelled else { return }
                     guard current else { thumbnailState = .failed; return }
-                    switch result {
-                    case .text(let text):
-                        fileText = text
-                        model.fileTexts.setObject(text as NSString, forKey: item.id as NSString)
-                    case .image(let data):
-                        thumbnailState = ThumbnailPreviewState(.image(data))
-                        if let image = thumbnailState.image { model.thumbnails.setObject(image, forKey: item.id as NSString, encodedBytes: data.count) }
-                    case .unavailable: thumbnailState = .failed
+                    if case .unavailable = result, let fallback = await copyPreview() {
+                        guard !Task.isCancelled, model.contains(item.id) else { return }
+                        applyPreview(fallback); return
                     }
+                    applyPreview(result)
                     return
                 }
                 if item.kind == .image, contentSize == .loading {

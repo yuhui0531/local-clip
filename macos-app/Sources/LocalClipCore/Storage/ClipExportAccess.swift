@@ -37,6 +37,16 @@ public final class ClipExportAccess: Sendable {
         let original = try itemPayload(index: index, type: SupportedType.fileURL).data
         return PasteboardItemValue([.init(SupportedType.fileURL, original)]).fileURL?.lastPathComponent
     }
+    /// 卡片预览用：原件被删或无权读取时，按摘要复用输出已保存副本；没有副本返回nil，by AI.Coding。
+    public func savedFileURL(index: Int) throws -> URL? {
+        guard let name = try savedFileName(index: index) else { return nil }
+        let db = try SQLiteConnection(database, readonly: true); defer { try? db.close() }; try validate(db)
+        guard let payload = try CachedFileCopy.read(db, id: id, index: index) else { return nil }
+        let root = database.deletingLastPathComponent().deletingLastPathComponent()
+        let url = try DragFileStorage.write(payload, root: root, fileName: name, isFileCopy: true).url
+        try checkValid()
+        return url
+    }
     /// 另存为直接使用已验证的历史副本，不依赖原路径或生成临时文件。
     public func savedFileData(index: Int) throws -> Data {
         let db = try SQLiteConnection(database, readonly: true); defer { try? db.close() }; try validate(db)
