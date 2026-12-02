@@ -389,7 +389,7 @@ import LocalClipCore
             setBodyView(view)
             view.image = image
 
-        case .file(let url, let hasSavedCopy):
+        case .file(let url, let hasSavedCopy, let imageFallback):
             titleLabel.stringValue = prefix + url.lastPathComponent
             subtitleLabel.stringValue = url.deletingLastPathComponent().path
             contentMode = .loading
@@ -398,7 +398,7 @@ import LocalClipCore
             let allowsSaveAs = items.count == 1
             fileTask = Task { [weak self] in
                 let (classified, size) = await Task.detached(priority: .userInitiated) {
-                    (FilePreviewContent.classify(url, hasSavedCopy: hasSavedCopy, allowsSaveAs: allowsSaveAs),
+                    (FilePreviewContent.classify(url, hasSavedCopy: hasSavedCopy, allowsSaveAs: allowsSaveAs, imageFallback: imageFallback),
                      (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize).map { HistoryViewModel.bytes(Int64($0)) })
                 }.value
                 guard let self, !Task.isCancelled, self.currentItemIndex == targetIndex, self.items.indices.contains(targetIndex) else { return }
@@ -416,6 +416,12 @@ import LocalClipCore
                     }
                 case .failure(let text):
                     self.showMessage(text)
+                case .image(let data, let failure):
+                    guard let image = NSImage(data: data) else { self.showMessage(failure); return }
+                    // 使用图片视图展示剪贴板表示，保留当前文件的标题和操作，by AI.Coding。
+                    let view = self.imageView ?? ImageScrollView(); self.imageView = view
+                    self.contentMode = .image
+                    self.setBodyView(view); view.image = image
                 case .text(let text, let language, let truncated):
                     let scroll = CodeTextView.make(text: text, editable: false)
                     self.displayedText = text

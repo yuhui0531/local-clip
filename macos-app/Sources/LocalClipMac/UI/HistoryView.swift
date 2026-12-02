@@ -1249,12 +1249,11 @@ struct ClipCard: View, Equatable {
                         fileText = nil; thumbnailState = .loading
                     }
                     fileVersion = version; checkedFileGeneration = previewGeneration
-                    // 原件被删或无权读取（如其他应用沙盒）时改用复制时保存的副本预览，副本不可变无需复查身份，by AI.Coding。
-                    let copyPreview: () async -> FileCardPreview? = { [model, id = item.id] in
+                    // 原件无法预览时使用首项的副本或随文件 URL 保存的图片，by AI.Coding。
+                    let savedCopy: () async -> URL? = { [model, id = item.id] in
                         guard detail?.savedFileCopyIndexes.contains(0) == true,
-                              let copy = try? await model.store.exportAccess(id: id),
-                              let url = await Task.detached(priority: .utility, operation: { try? copy.savedFileURL(index: 0) }).value else { return nil }
-                        return await FileCardPreview.render(fileAt: url)
+                              let copy = try? await model.store.exportAccess(id: id) else { return nil }
+                        return await Task.detached(priority: .utility) { try? copy.savedFileURL(index: 0) }.value
                     }
                     let applyPreview: (FileCardPreview) -> Void = { result in
                         switch result {
@@ -1268,9 +1267,9 @@ struct ClipCard: View, Equatable {
                         }
                     }
                     guard let version, let url = version.references.first else {
-                        let fallback = await copyPreview()
+                        let fallback = await FileCardPreview.fallback(item: detail?.payload.items.first, savedCopy: await savedCopy())
                         guard !Task.isCancelled, model.contains(item.id) else { return }
-                        applyPreview(fallback ?? .unavailable); return
+                        applyPreview(fallback); return
                     }
                     model.fileCounts.setObject(version.references.count as NSNumber, forKey: item.id as NSString)
                     if displayedFileText != nil || adoptCachedThumbnail() { return }
@@ -1278,15 +1277,17 @@ struct ClipCard: View, Equatable {
                     let result = await FileCardPreview.render(fileAt: url)
                     guard !Task.isCancelled, model.contains(item.id),
                           (try? await model.previewMetadata(id: item.id)) != nil else { return }
-                    // 离屏取消不是生成失败；只有文件在读取期间变化才退回文件样式。
+                    // 文件读取期间变化时丢弃旧的实时预览，仍可使用采集时持有的内容。
                     let current = await Task.detached(priority: .utility, operation: { version.isCurrent() }).value
                     guard !Task.isCancelled else { return }
-                    guard current else { thumbnailState = .failed; return }
-                    if case .unavailable = result, let fallback = await copyPreview() {
+                    switch (current, result) {
+                    case (false, _), (_, .unavailable):
+                        let fallback = await FileCardPreview.fallback(item: detail?.payload.items.first, savedCopy: await savedCopy())
                         guard !Task.isCancelled, model.contains(item.id) else { return }
-                        applyPreview(fallback); return
+                        applyPreview(fallback)
+                    default:
+                        applyPreview(result)
                     }
-                    applyPreview(result)
                     return
                 }
                 if item.kind == .image, contentSize == .loading {

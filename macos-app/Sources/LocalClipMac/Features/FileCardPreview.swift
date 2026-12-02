@@ -1,11 +1,27 @@
 // 历史文件卡片按内容生成预览，不以文件后缀或截断路径决定能否展示，by AI.Coding。
 import Foundation
 import ImageIO
+import LocalClipCore
 import QuickLookThumbnailing
 import UniformTypeIdentifiers
 
 enum FileCardPreview: Sendable {
     case image(Data), text(String), unavailable
+
+    /// 文件预览失败时先尝试原文件副本，再用同一个剪贴板项携带的图片生成缩略图。
+    static func fallback(item: PasteboardItemValue?, savedCopy: URL?) async -> Self {
+        if let savedCopy {
+            switch await render(fileAt: savedCopy) {
+            case .unavailable: break
+            case let preview: return preview
+            }
+        }
+        // 微信可能同时提供受保护的文件 URL 和可独立解码的 TIFF，旧记录也可直接使用，by AI.Coding。
+        guard !Task.isCancelled, let item else { return .unavailable }
+        let thumbnail = await Task.detached(priority: .utility) { ThumbnailRenderer.render(.init([item])) }.value
+        if case .image(let data) = thumbnail { return .image(data) }
+        return .unavailable
+    }
 
     /// 图片优先按真实内容解码，文本保留原有开头/代码预览，其余交给文档缩略图。
     static func render(fileAt url: URL, document: @Sendable (URL) async -> Self = documentPreview) async -> Self {

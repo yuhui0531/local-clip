@@ -73,7 +73,7 @@ import LocalClipCore
         let items = await QuickPreview.loadItems(detail)
         try #require(items.count == 2)
         for (index, item) in items.enumerated() {
-            guard case .file(let url, let hasSavedCopy) = item,
+            guard case .file(let url, let hasSavedCopy, _) = item,
                   case .failure(let message) = FilePreviewContent.classify(url, hasSavedCopy: hasSavedCopy) else {
                 Issue.record("缺失项应有预览提示")
                 continue
@@ -87,6 +87,52 @@ import LocalClipCore
         let restored = try #require(try await store.loadPayload(id: id, at: now).fileURLs)
         #expect(try Data(contentsOf: restored[0]) == bytes)
         #expect(restored[1] == unsaved)
+    }
+
+    /// 复现微信的文件 URL + TIFF 记录：PNG 无法读取且没有副本，卡片与详细预览仍可显示 TIFF。
+    @Test(arguments: [false, true])
+    func fileImageRepresentationRestoresPreviews(denied: Bool) async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let store = try HistoryStore(location: root.appendingPathComponent("Store"))
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appendingPathComponent("wechat.png")
+        let other = root.appendingPathComponent("missing.png")
+        let tiff = try ImageFixtures.image(width: 1200, height: 600, type: SupportedType.tiff)
+        let payload = ClipboardPayload([
+            .init([.init(SupportedType.fileURL, Data(url.absoluteString.utf8)), .init(SupportedType.tiff, tiff)]),
+            .init([.init(SupportedType.fileURL, Data(other.absoluteString.utf8))])
+        ])
+        let now = SystemClock().now()
+        guard case .inserted(let id) = try await store.ingest(.init(payload: payload), at: now) else {
+            Issue.record("未能保存文件及 TIFF")
+            return
+        }
+        if denied {
+            try ImageFixtures.image(width: 1200, height: 600).write(to: url)
+            try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: url.path)
+        }
+        let detail = try await store.detail(id: id, at: now)
+        #expect(detail.summary.kind == .file && detail.savedFileCopyIndexes.isEmpty)
+        let previews = await QuickPreview.loadItems(detail)
+        try #require(previews.count == 2)
+        guard case .file(let original, _, let imageFallback) = previews[0],
+              case .image(let imageBytes, _) = FilePreviewContent.classify(original, imageFallback: imageFallback),
+              case .image(let thumbnail) = await FileCardPreview.fallback(item: detail.payload.items.first, savedCopy: nil) else {
+            Issue.record("无法读取原件时应使用已保存的 TIFF")
+            return
+        }
+        #expect(imageBytes == tiff)
+        #expect(NSBitmapImageRep(data: thumbnail)?.pixelsWide == 800)
+        #expect(NSBitmapImageRep(data: thumbnail)?.pixelsHigh == 400)
+        guard case .file(let otherURL, _, let otherFallback) = previews[1],
+              case .failure = FilePreviewContent.classify(otherURL, imageFallback: otherFallback) else {
+            Issue.record("同一记录中的其他文件不能借用首项的 TIFF")
+            return
+        }
+        #expect(try await store.loadPayload(id: id, at: now).canonicalData == payload.canonicalData)
+        if denied { try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path) }
+        else { try ImageFixtures.image(width: 1200, height: 600).write(to: url) }
+        #expect(FilePreviewContent.classify(original, imageFallback: imageFallback) == .quickLook)
     }
 
     @Test func fileLanguageHints() {
