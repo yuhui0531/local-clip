@@ -82,11 +82,12 @@ jobs:
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_REF_NAME: ${{ github.ref_name }}
         run: |
           TAG="${{ needs.build-and-package.outputs.full_version }}"
           # tag 必须与 Info.plist 版本一致，防止用旧版本号发布新代码。
-          if [ "${{ github.ref_name }}" != "$TAG" ]; then
-            echo "::error::推送的 tag ${{ github.ref_name }} 与 Info.plist 版本 $TAG 不一致，请先更新版本号"
+          if [ "$RELEASE_REF_NAME" != "$TAG" ]; then
+            printf '::error::推送的 tag %s 与 Info.plist 版本 %s 不一致，请先更新版本号\n' "$RELEASE_REF_NAME" "$TAG"
             exit 1
           fi
           TITLE="LocalClip ${{ needs.build-and-package.outputs.version }} (Build ${{ needs.build-and-package.outputs.build }})"
@@ -108,7 +109,7 @@ jobs:
           ## LocalClip macOS 安装包发布
 
           - **应用版本**: \`${{ needs.build-and-package.outputs.version }}\` (Build \`${{ needs.build-and-package.outputs.build }}\`)
-          - **触发分支 / Tag**: \`${{ github.ref_name }}\`
+          - **触发分支 / Tag**: \`${RELEASE_REF_NAME}\`
           - **触发提交**: \`${{ github.sha }}\`
 
           ### 快速安装指引
