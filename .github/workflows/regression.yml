@@ -1,0 +1,43 @@
+name: LocalClip Regression
+
+on:
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  regression:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (node24); verified 2026-10-14
+      - name: Run Tests
+        timeout-minutes: 30
+        # 3核 runner 上并行执行会让主线程调度延迟数百毫秒，触发粘贴焦点等产品级安全期限；
+        # CI 串行执行以获得确定结果（本地串行约35秒）。
+        run: |
+          bash macos-app/scripts/test.sh --no-parallel
+
+      - name: Run Dedicated Pasteboard Protocols
+        timeout-minutes: 20
+        env:
+          LOCALCLIP_NAMED_TEST: '1'
+        run: bash macos-app/scripts/test.sh --no-parallel --filter 'NamedPasteboardTests|ReviewAsyncPasteboardTests|ImagePreservationTests|ClipFileExportTests'
+
+      - name: Upload Test Evidence
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1 (node24); verified 2026-10-14
+        with:
+          name: swift-test-log
+          path: |
+            macos-app/evidence/automated/**/swift-test.log
+            macos-app/evidence/automated/**/summary.json
+            macos-app/evidence/automated/**/environment.txt
+          if-no-files-found: ignore
+          retention-days: 14

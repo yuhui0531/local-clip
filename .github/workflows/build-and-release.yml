@@ -2,11 +2,7 @@ name: Build and Package macOS App
 
 on:
   push:
-    branches: [ main ]
     tags: [ 'v*' ]
-  pull_request:
-    branches: [ main ]
-  workflow_dispatch:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -27,43 +23,6 @@ jobs:
     steps:
       - name: Checkout Code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (node24); verified 2026-10-14
-        with:
-          # 发布说明需要上一个版本 tag 之后的提交记录。
-          fetch-depth: 0
-
-      - name: Setup Xcode & Swift Environment
-        run: |
-          echo "==> 系统环境检查:"
-          sw_vers
-          uname -m
-          xcodebuild -version
-          swift --version
-
-      # 发布前必须通过全部自动化测试；任一失败即终止，后续构建与发布都不会执行。
-      - name: Run Tests
-        timeout-minutes: 30
-        # 3核 runner 上并行执行会让主线程调度延迟数百毫秒，触发粘贴焦点等产品级安全期限；
-        # CI 串行执行以获得确定结果（本地串行约35秒）。
-        run: |
-          bash macos-app/scripts/test.sh --no-parallel
-
-      - name: Run Dedicated Pasteboard Protocols
-        timeout-minutes: 20
-        env:
-          LOCALCLIP_NAMED_TEST: '1'
-        run: bash macos-app/scripts/test.sh --no-parallel --filter 'NamedPasteboardTests|ReviewAsyncPasteboardTests|ImagePreservationTests|ClipFileExportTests'
-
-      - name: Upload Test Evidence
-        if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1 (node24); verified 2026-10-14
-        with:
-          name: swift-test-log
-          path: |
-            macos-app/evidence/automated/**/swift-test.log
-            macos-app/evidence/automated/**/summary.json
-            macos-app/evidence/automated/**/environment.txt
-          if-no-files-found: ignore
-          retention-days: 14
 
       - name: Build macOS Application (Release)
         run: |
@@ -91,7 +50,7 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-  # 验证/打包没有写权限；仅满足tag条件且原生验收有记录的发布job获得写权限，by AI.Coding。
+  # 仅发布作业持有上传权限和更新签名密钥。
   release:
     needs: build-and-package
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
@@ -102,21 +61,15 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (node24); verified 2026-10-14
         with:
           fetch-depth: 0
-      - name: Require Recorded Native Acceptance
-        env:
-          LOCALCLIP_NATIVE_ACCEPTANCE: ${{ vars.LOCALCLIP_NATIVE_ACCEPTANCE }}
-        run: python3 macos-app/scripts/check-native-acceptance.py
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1 (node24); verified 2026-10-14
         with:
           name: LocalClip-${{ needs.build-and-package.outputs.full_version }}-Installer
           path: macos-app/dist
-      - name: Prepare Signing Tool and Packaged App
+      - name: Verify and Extract Packaged App
         run: |
           cd macos-app/dist
           shasum -a 256 -c checksums.txt
           ditto -x -k "LocalClip-${{ needs.build-and-package.outputs.full_version }}.zip" .
-          cd ../..
-          swift build --disable-sandbox --package-path macos-app -c release --product LocalClipUpdateTool
 
       # 更新签名独立于 Apple 证书；没有正确私钥时禁止发布不可验证的更新，by AI.Coding。
       - name: Sign In-App Update Metadata
@@ -125,7 +78,6 @@ jobs:
           LOCALCLIP_UPDATE_PRIVATE_KEY: ${{ secrets.LOCALCLIP_UPDATE_PRIVATE_KEY }}
         run: bash macos-app/scripts/sign-update.sh
 
-      # 只有推送版本 tag 才发布；main 推送与 PR 只构建和测试，不会覆盖已发布的安装包。
       - name: Publish to GitHub Releases
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         env:

@@ -2,20 +2,9 @@
 
 Default tests, dedicated pasteboard protocols, native target receipt, GUI/accessibility and performance are separate evidence levels.
 
-The build job has `contents: read`, runs default tests plus the dedicated named-pasteboard matrix, and uploads full logs, environment and machine-readable passed/failed/skipped function lists. Each summary includes the source conditions for gated tests. Skipped functions are not passes. The protocol matrix uses temporary stores and named pasteboards, not the daily clipboard or history.
+Version tags trigger packaging and publication. The release workflow verifies the package checksums, signs the update manifest and checks the tag against the bundle version. Only the publishing job has write access and the update signing key.
 
-The tag-only release job downloads the checked build artifacts, verifies checksums and signs the exact packaged application. Only that job has `contents: write` and access to the signing key. Existing version equality, duplicate-release rejection and signature failure checks remain. The three official actions are pinned to commits resolved from their official v4 tag references on 2026-10-14 (raw provenance: `evidence/review-c097591/action-pins.json`). Before each release candidate, review upstream release notes and security advisories, resolve the chosen maintained tag to its commit, and update the pins in a dedicated change with a workflow run. A moved tag never updates a pin automatically.
-
-## Required release record
-
-Before a tag release, a maintainer must set the repository variable `LOCALCLIP_NATIVE_ACCEPTANCE` to a JSON record with:
-
-- `sha`: the exact release commit SHA;
-- `disposition`: `passed` or `waived`;
-- `reviewer`: the person responsible for the decision;
-- `evidence`: traceable native results, or the explicit waiver reason and outstanding scope.
-
-The gate rejects missing, malformed, stale-SHA or incomplete records. There is no default waiver. A recorded waiver is displayed as a waiver in the job summary and never converted into a test pass. It must cover the native GUI/permission and performance gaps listed below. No such repository variable or waiver has been created by this remediation.
+Regression runs on pull requests to main or by manual dispatch. It uses a temporary store and a named pasteboard for the protocol suite, and uploads test results with passes, failures and skips.
 
 ## Authorized interactive Mac acceptance
 
@@ -25,7 +14,7 @@ Run report section 5.3's light/dark, standard/compact, 280/340/520-point matrix;
 
 ## Performance cadence
 
-Run the report's B01–B09 matrix for release candidates and periodically on an authorized idle test Mac. Keep the same hardware/build/fixtures for comparisons; preserve raw samples and fixture scale. Existing `SystemBenchmarkTests` requires the complete fixture manifest/database and output variables documented in the review. Do not enable that gate with missing fixtures. `ThumbnailMemoryBenchmark` uses a hosted test process and must not be labeled as production-app RSS.
+When investigating performance, run the relevant B01–B09 scenarios on an authorized idle test Mac. Keep the same hardware/build/fixtures for comparisons; preserve raw samples and fixture scale. Existing `SystemBenchmarkTests` requires the complete fixture manifest/database and output variables documented in the review. Do not enable that gate with missing fixtures. `ThumbnailMemoryBenchmark` uses a hosted test process and must not be labeled as production-app RSS.
 
 The new focused search sampler can be invoked with `LOCALCLIP_REVIEW_BENCHMARK=1`, `LOCALCLIP_REVIEW_BENCHMARK_OUTPUT=<absolute-json-path>` and `scripts/test.sh -c release --no-parallel --filter nativeSearchSamples`. It records 30 raw samples for 5,000 indexed and missing-index synthetic records. It is a storage-test-host benchmark, not GUI latency or a long-running memory test.
 

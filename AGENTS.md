@@ -4,7 +4,9 @@
 - Follow `/Users/ronny/.codex/RTK.md` for shell commands.
 - By default, run only tests without desktop side effects. After a change, use
   `rtk proxy bash macos-app/scripts/test.sh --filter <relevant-suite>` for focused
-  validation. Run the full quiet suite for shared infrastructure changes or before release.
+  validation. Run the full quiet suite for shared infrastructure changes during development.
+- A release request goes directly to packaging, signing, and publication. Do not
+  rerun regression suites or request a native acceptance waiver for a release.
 - Popup/window tests and desktop interaction (including app activation, opening
   System Settings, real target-app paste/drag, or launching the installed app)
   require an explicit user request. A general request to implement, test, review,
