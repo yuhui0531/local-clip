@@ -53,7 +53,9 @@ struct UpdateQuitCancelled: Error, LocalizedError {
             try await Task.sleep(for: .milliseconds(100))
         }
         guard process.isRunning else { throw UpdateFailure.invalid("安装器提前退出") }
-        NSApp.terminate(nil)
+        await withCheckedContinuation { continuation in
+            AppDelegate.requestAppKitTermination { continuation.resume() }
+        }
         // 终止被用户/系统取消时，仍存活的父进程不能留下等待安装的辅助程序。
         if process.isRunning { process.terminate() }
         // F-01：发送信号不等于已退出；确认退出后父进程仍在，可证明替换未发生，才把包恢复为就绪。

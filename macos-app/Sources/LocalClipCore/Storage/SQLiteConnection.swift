@@ -21,8 +21,8 @@ final class SQLiteConnection {
             let bodyCount = Int(sqlite3_value_bytes(values[0])), needleCount = Int(sqlite3_value_bytes(values[1]))
             let body = sqlite3_value_blob(values[0]), needle = sqlite3_value_blob(values[1])
             let name = sqlite3_value_text(values[2])
-            let source = name.map { String(decoding: UnsafeBufferPointer(start: $0, count: Int(sqlite3_value_bytes(values[2]))), as: UTF8.self) } ?? ""
-            sqlite3_result_int(context, matcher.rank(body: body, count: bodyCount, needle: needle, needleCount: needleCount, source: source))
+            sqlite3_result_int(context, matcher.rank(body: body, count: bodyCount, needle: needle, needleCount: needleCount,
+                                                   source: name, sourceCount: Int(sqlite3_value_bytes(values[2]))))
         }, nil, nil, { pointer in if let pointer { Unmanaged<SQLLiteralMatcher>.fromOpaque(pointer).release() } }) == SQLITE_OK else { throw StoreError.ioFailure }
         // 图片筛选与卡片共用同一判定，文件引用的路径是否为可解码图片，by AI.Coding。
         guard sqlite3_create_function_v2(handle, "clip_image_path", 1, SQLITE_UTF8 | SQLITE_DETERMINISTIC, nil, { context, count, values in
@@ -131,20 +131,40 @@ extension Dictionary where Key == String, Value == SQLValue {
 // 每个只读连接独占匹配器，NFC规范化仅对有限来源名称做一次，by AI.Coding。
 private final class SQLLiteralMatcher {
     private var sources: [String: Data] = [:]
-    /// NUL与中文均按完整UTF-8字节匹配；借用数据只存活于当前SQLite回调。
-    func rank(body: UnsafeRawPointer?, count: Int, needle: UnsafeRawPointer?, needleCount: Int, source: String) -> Int32 {
+    private var lastQuery = Data()
+    private var lastSource = Data()
+    private var lastNormalizedSource = Data()
+
+    /// SQLite 字节仅在本次回调期间有效，跨行复用的查询和来源都持有独立副本。
+    func rank(body: UnsafeRawPointer?, count: Int, needle: UnsafeRawPointer?, needleCount: Int,
+              source: UnsafePointer<UInt8>?, sourceCount: Int) -> Int32 {
         guard let needle, needleCount > 0 else { return 4 }
-        let query = Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: needle), count: needleCount, deallocator: .none)
-        if let body, count > 0 {
+        if let body, count >= needleCount, memcmp(body, needle, needleCount) == 0 {
+            return count == needleCount ? 0 : 1
+        }
+        if !matches(lastQuery, bytes: needle, count: needleCount) {
+            lastQuery = Data(bytes: needle, count: needleCount)
+        }
+        if let body, count > needleCount {
             let text = Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: body), count: count, deallocator: .none)
-            if let range = text.range(of: query) { return range.lowerBound == 0 ? (count == needleCount ? 0 : 1) : 2 }
+            if text.range(of: lastQuery) != nil { return 2 }
         }
-        let name: Data
-        if let cached = sources[source] { name = cached }
-        else {
-            name = Data(SearchNormalizer.normalize(source).utf8)
-            if sources.count < 128 { sources[source] = name }
+        guard let source, sourceCount > 0 else { return 4 }
+        if !matches(lastSource, bytes: source, count: sourceCount) {
+            let name = String(decoding: UnsafeBufferPointer(start: source, count: sourceCount), as: UTF8.self)
+            if let cached = sources[name] { lastNormalizedSource = cached }
+            else {
+                lastNormalizedSource = Data(SearchNormalizer.normalize(name).utf8)
+                if sources.count < 128 { sources[name] = lastNormalizedSource }
+            }
+            lastSource = Data(bytes: source, count: sourceCount)
         }
-        return name.range(of: query) == nil ? 4 : 3
+        guard lastNormalizedSource.count >= needleCount else { return 4 }
+        return lastNormalizedSource.withUnsafeBytes { bytes in
+            memmem(bytes.baseAddress!, bytes.count, needle, needleCount) == nil ? 4 : 3
+        }
+    }
+    private func matches(_ cached: Data, bytes: UnsafeRawPointer, count: Int) -> Bool {
+        cached.count == count && cached.withUnsafeBytes { memcmp($0.baseAddress!, bytes, count) == 0 }
     }
 }

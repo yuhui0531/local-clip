@@ -46,6 +46,32 @@ import LocalClipCore
         #expect(board.string(forType:.string) == "USER-AFTER-RESTORE")
         capture.stop()
     }
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["LOCALCLIP_NAMED_TEST"] == "1"), arguments: [true, false])
+    func gracefulQuitPersistsLatestImage(alreadyRead: Bool) async throws {
+        let board = NSPasteboard(name: .init("local.localclip.test." + UUID().uuidString))
+        defer { board.releaseGlobally() }
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let bytes = try ImageFixtures.image(width: 640, height: 480, type: SupportedType.png)
+        let item = NSPasteboardItem()
+        item.setData(bytes, forType: .png)
+        let store = try HistoryStore(location: root)
+        let capture = CaptureCoordinator(board: MacPasteboardClient(access: NativePasteboardAccess(board)), store: store)
+        try await capture.start()
+        board.clearContents()
+        #expect(board.writeObjects([item]))
+        if alreadyRead { await capture.poll() }
+        await capture.stopAndDrain()
+
+        let reopened = try HistoryStore(location: root)
+        _ = try await reopened.recover()
+        let rows = try await reopened.search(.init()).items
+        #expect(rows.count == 1)
+        let id = try #require(rows.first?.id)
+        let payload = try await reopened.loadPayload(id: id, at: SystemClock().now())
+        #expect(payload.items.first?.representations.first?.data == bytes)
+    }
+
     /// 标记和协作来源经过真实服务器，敏感内容零正文读取、零SQL残留。
     @Test(.enabled(if:ProcessInfo.processInfo.environment["LOCALCLIP_NAMED_TEST"] == "1"))
     func AC10_AC18_AC22_realNamedPrivacy() async throws {

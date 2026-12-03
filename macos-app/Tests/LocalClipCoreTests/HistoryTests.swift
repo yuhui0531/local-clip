@@ -18,6 +18,13 @@ func insertedID(_ result: IngestResult) -> ClipID {
     switch result { case .inserted(let id), .deduplicated(let id): return id; case .skipped: return "" }
 }
 struct HistoryTests {
+    @Test func canonicalFingerprintRemainsCompatibleWithStoredDigests() {
+        let payload = ClipboardPayload([.init([.init("z", Data()), .init("a", Data([1, 0, 2]))]), .init([])])
+        let expected = "9accd538d350428c4f1495ab34cef76f1112ab7ce36a0051aa730028424e61a1"
+        #expect(payload.fingerprint == expected)
+        #expect(ContentFingerprint.hash(payload.canonicalData) == expected)
+    }
+
     /// 真正的生产collector保留收藏共享的正文，最后引用删除才回收；schema允许的NULL孤儿也回收。
     @Test func AC25_productionSharedBlobAndNullOrphan() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

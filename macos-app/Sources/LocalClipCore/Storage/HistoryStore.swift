@@ -65,11 +65,14 @@ public actor HistoryStore: HistoryRepository {
     #if DEBUG
     private(set) var narrowedSearchCount = 0
     #endif
-    /// 高版本检查先于 pragma、恢复与任何写操作。
-    public init(location: URL, clock: any ClipClock = SystemClock(), faults: any StorageFaultInjector = NoStorageFault(), initialSettings: SettingsSnapshot = .init(), extractor: @escaping @Sendable (Representation) -> String? = BasicTextDecoder.extract) throws {
+    /// 高版本检查先于 pragma、恢复与任何写操作；仅应用启动首次开库且尚无 SQLite 连接时才可开启只读预读。
+    public init(location: URL, clock: any ClipClock = SystemClock(), faults: any StorageFaultInjector = NoStorageFault(), initialSettings: SettingsSnapshot = .init(), prefetchForAppLaunch: Bool = false, extractor: @escaping @Sendable (Representation) -> String? = BasicTextDecoder.extract) throws {
         self.clock = clock; self.extractor = extractor
         let strategy = try CommitStrategy(root: location, faults: faults)
         if FileManager.default.fileExists(atPath: strategy.databaseURL.path) {
+            if prefetchForAppLaunch {
+                Self.adviseLaunchReadAhead(strategy.databaseURL)
+            }
             // 读写打开让SQLite回滚崩溃遗留的热日志；只读取版本，高版本库不被修改。
             let db = try SQLiteConnection(strategy.databaseURL)
             // v5只允许已知的原子升级路径；更高或未知版本在任何写入前拒绝，by AI.Coding。
@@ -1191,6 +1194,32 @@ public actor HistoryStore: HistoryRepository {
             markCorrupt()
             throw StoreError.corruptPayload
         }
+    }
+
+    private static let launchReadAheadLimit: off_t = off_t(256 * MiB)
+    private static let sqliteHeaderMagic: [UInt8] = Array("SQLite format 3\0".utf8)
+
+    /// 仅在启动首次开库、进程内尚未打开任何 SQLite 连接前提示内核顺序预读（最多 256 MiB）。
+    /// 切勿在已有 SQLite 连接时对同 inode open/close，避免释放本进程 POSIX 文件锁，by AI.Coding。
+    private static func adviseLaunchReadAhead(_ url: URL) {
+        let fd = url.withUnsafeFileSystemRepresentation { path -> Int32 in
+            guard let path else { return -1 }
+            return Darwin.open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW)
+        }
+        guard fd >= 0 else { return }
+        defer { _ = Darwin.close(fd) }
+        var info = stat()
+        guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG, info.st_size >= 100 else { return }
+        var header = [UInt8](repeating: 0, count: 100)
+        let bytesRead = header.withUnsafeMutableBytes { buffer in
+            Darwin.pread(fd, buffer.baseAddress, buffer.count, 0)
+        }
+        guard bytesRead == 100, header.prefix(16).elementsEqual(sqliteHeaderMagic) else { return }
+        let version = (UInt32(header[60]) << 24) | (UInt32(header[61]) << 16) | (UInt32(header[62]) << 8) | UInt32(header[63])
+        guard version == 5 || version == UInt32(Schema.version) else { return }
+        let count = Int32(min(info.st_size, launchReadAheadLimit))
+        var advisory = radvisory(ra_offset: 0, ra_count: count)
+        _ = Darwin.fcntl(fd, F_RDADVISE, &advisory)
     }
 
     private static func validateDatabase(_ db: SQLiteConnection) throws {

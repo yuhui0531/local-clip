@@ -74,20 +74,36 @@ public struct ClipboardPayload: Codable, Equatable, Sendable {
         return texts.count == items.count && !items.isEmpty ? texts.joined(separator: "\n") : nil
     }
     public var byteCount: Int64 { items.reduce(0) { $0 + $1.representations.reduce(0) { $0 + Int64($1.data.count) } } }
-    /// 带长度编码且只排序表示，不改变项目顺序。
-    public var canonicalData: Data {
-        var result = Data()
-        func integer(_ value: Int) { var v = UInt64(value).bigEndian; withUnsafeBytes(of: &v) { result.append(contentsOf: $0) } }
-        func field(_ value: Data) { integer(value.count); result.append(value) }
-        integer(1); integer(items.count)
+    /// 指纹与恢复数据共用同一套大端长度编码，保留项目顺序，按类型排列各表示。
+    private func visitCanonicalBytes(_ visit: (UnsafeRawBufferPointer) -> Void) {
+        func integer(_ value: Int) {
+            withUnsafeBytes(of: UInt64(value).bigEndian, visit)
+        }
+        func field(_ value: Data) {
+            integer(value.count)
+            value.withUnsafeBytes(visit)
+        }
+        integer(1)
+        integer(items.count)
         for item in items {
             let values = item.representations.sorted { $0.type < $1.type }
             integer(values.count)
-            for value in values { field(Data(value.type.utf8)); field(value.data) }
+            for value in values {
+                field(Data(value.type.utf8))
+                field(value.data)
+            }
         }
+    }
+    public var canonicalData: Data {
+        var result = Data()
+        visitCanonicalBytes { result.append(contentsOf: $0) }
         return result
     }
-    public var fingerprint: String { ContentFingerprint.hash(canonicalData) }
+    public var fingerprint: String {
+        var hasher = SHA256()
+        visitCanonicalBytes { hasher.update(bufferPointer: $0) }
+        return ContentFingerprint.hex(hasher.finalize())
+    }
     /// 保留旧接口，不依据类型删除任何原始表示。
     public var withoutRedundantTIFF: ClipboardPayload { self }
     public var kind: ClipKind {
@@ -130,7 +146,17 @@ public struct ClipboardPayload: Codable, Equatable, Sendable {
 }
 public enum ContentFingerprint {
     /// SHA256 用于内容查找与表示摘要；读取时由存储层核对原始字节，by AI.Coding。
-    public static func hash(_ data: Data) -> String { SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined() }
+    private static let digits = Array("0123456789abcdef".utf8)
+    fileprivate static func hex(_ digest: SHA256.Digest) -> String {
+        var bytes: [UInt8] = []
+        bytes.reserveCapacity(64)
+        for byte in digest {
+            bytes.append(digits[Int(byte >> 4)])
+            bytes.append(digits[Int(byte & 15)])
+        }
+        return String(decoding: bytes, as: UTF8.self)
+    }
+    public static func hash(_ data: Data) -> String { hex(SHA256.hash(data: data)) }
 }
 // 来源依据区分声明与前台推断，只有声明参与应用排除，by AI.Coding。
 public struct SourceAttribution: Codable, Equatable, Sendable {

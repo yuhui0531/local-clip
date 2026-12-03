@@ -7,6 +7,7 @@ import LocalClipCore
 @MainActor private final class SuspendedPasteboardAccess: PasteboardAccess {
     var count = 1
     var value = "old"
+    var holdReads = true
     var continuation: CheckedContinuation<PasteboardBody, Never>?
     var body: PasteboardBody?
     var types: [[String]]? { [[SupportedType.string]] }
@@ -14,6 +15,7 @@ import LocalClipCore
     func write(_ payload: ClipboardPayload, fingerprint: String) -> Bool { false }
     func readBody(types: [[String]], expectedCount: Int) async -> PasteboardBody {
         body = PasteboardBody.readApproved(types: types, expectedCount: expectedCount, currentCount: { count }, currentTypes: { self.types }, data: data)
+        if !holdReads { return body! }
         return await withCheckedContinuation { continuation = $0 }
     }
     func finish() { continuation?.resume(returning: body!); continuation = nil; body = nil }
@@ -88,6 +90,108 @@ private final class CountingBodyProvider: NSObject, NSPasteboardItemDataProvider
         #expect(provider.reads == 0)
         if case .skipped(.sensitive, _) = await MacPasteboardClient(access: access).captureAsync(after: count, policy: .init()) {} else { Issue.record("重试未过滤敏感标记") }
         #expect(provider.reads == 0)
+    }
+    /// 后台抢读结果回到主线程物化时，被后续复制覆盖的旧代不得误标当前窗口来源，声明来源与新策略复核均生效。
+    @Test func preReadMaterializeGuardsSourceAndRevalidatesPolicy() {
+        let raw = RawBoard()
+        raw.count = 2
+        var observedCalls: [Int] = []
+        let client = MacPasteboardClient(access: raw, observedSource: { count in
+            observedCalls.append(count)
+            return .init(bundleID: "com.example.other-window", name: "Other Window", basis: "frontmost")
+        })
+        let payload = ClipboardPayload([.init([.init(SupportedType.string, Data("stale-copy".utf8))], declaredTypes: [SupportedType.string])])
+        let superseded = PreReadEntry(
+            epoch: UUID(),
+            changeCount: 1,
+            capturedAt: 1_000,
+            types: [[SupportedType.string]],
+            declaredSources: [],
+            body: .payload(payload)
+        )
+        if case .snapshot(let snapshot) = client.materialize(superseded, policy: .init()) {
+            #expect(snapshot.source == .unknown)
+            #expect(snapshot.changeCount == 1)
+            #expect(snapshot.capturedAt == 1_000)
+        } else {
+            Issue.record("被覆盖的旧代应保留内容且来源未知")
+        }
+        #expect(observedCalls.isEmpty)
+
+        let declaredStale = PreReadEntry(
+            epoch: UUID(),
+            changeCount: 1,
+            capturedAt: 1_001,
+            types: [[SupportedType.string, "org.nspasteboard.source"]],
+            declaredSources: ["local.test.origin"],
+            body: .payload(payload)
+        )
+        if case .snapshot(let snapshot) = client.materialize(declaredStale, policy: .init()) {
+            #expect(snapshot.source.bundleID == "local.test.origin")
+            #expect(snapshot.source.basis == "declared")
+        } else {
+            Issue.record("已声明来源的旧代应保留声明来源")
+        }
+        #expect(observedCalls.isEmpty)
+
+        let current = PreReadEntry(
+            epoch: UUID(),
+            changeCount: 2,
+            capturedAt: 1_002,
+            types: [[SupportedType.string]],
+            declaredSources: [],
+            body: .payload(payload)
+        )
+        if case .snapshot(let snapshot) = client.materialize(current, policy: .init()) {
+            #expect(snapshot.source.bundleID == "com.example.other-window")
+        } else {
+            Issue.record("当前世代无声明时应使用前台推断")
+        }
+        #expect(observedCalls == [2])
+
+        var excludedPolicy = SettingsSnapshot()
+        excludedPolicy.excludedBundleIDs.insert("local.test.origin")
+        if case .skipped(.excluded, 1) = client.materialize(declaredStale, policy: excludedPolicy) {} else {
+            Issue.record("主线程消费前未按更新后的排除列表复核")
+        }
+
+        var pausedPolicy = SettingsSnapshot()
+        pausedPolicy.captureEnabled = false
+        if case .skipped(.paused, 2) = client.materialize(current, policy: pausedPolicy) {} else {
+            Issue.record("主线程消费前未按暂停策略复核")
+        }
+    }
+    @Test(arguments: [false, true])
+    func completedBodySurvivesNextWrite(isSelfWrite: Bool) async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try HistoryStore(location: root)
+        let access = SuspendedPasteboardAccess()
+        let capture = CaptureCoordinator(board: MacPasteboardClient(access: access), store: store)
+        try await capture.start()
+        capture.stop()
+        access.count += 1
+        let first = Task { await capture.poll() }
+        while access.continuation == nil { await Task.yield() }
+        access.count += 1
+        access.value = "second"
+        if isSelfWrite {
+            capture.recordOwnWrite(.init(count: access.count, fingerprint: access.value, successful: true))
+        }
+        access.finish()
+        access.holdReads = false
+        await first.value
+        if isSelfWrite {
+            // tick 同步检查指纹与世代，不让缺失的收据导致测试挂起。
+            capture.tick()
+        } else {
+            await capture.poll()
+        }
+        await capture.stopAndDrain()
+        let rows = try await store.search(.init()).items.map(\.preview)
+        #expect(rows.count == (isSelfWrite ? 1 : 2))
+        #expect(rows.contains("old"))
+        #expect(rows.contains("second") == !isSelfWrite)
     }
     /// 等待正文期间主线程仍可暂停；恢复也不能提交暂停前的读取结果。
     @Test func pauseInvalidatesSuspendedReadAndResumeAcceptsNewCopy() async throws {

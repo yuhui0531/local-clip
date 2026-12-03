@@ -13,7 +13,8 @@ let package = Package(
         .executableTarget(name: "LocalClipUpdater", dependencies: ["LocalClipUpdateKit"]),
         .executableTarget(name: "LocalClipUpdateTool", dependencies: ["LocalClipUpdateKit"]),
         .target(name: "LocalClipCore", dependencies: ["CSQLite"]),
-        .target(name: "LocalClipMac", dependencies: ["LocalClipCore", "LocalClipUpdateKit"], resources: [.process("Resources")]),
+        .target(name: "LocalClipPasteboardEvents"),
+        .target(name: "LocalClipMac", dependencies: ["LocalClipCore", "LocalClipUpdateKit", "LocalClipPasteboardEvents"], resources: [.process("Resources")]),
         .executableTarget(name: "LocalClip", dependencies: ["LocalClipMac"]),
         .testTarget(name: "LocalClipCoreTests", dependencies: ["LocalClipCore", "CSQLite"]),
         .testTarget(name: "LocalClipIntegrationTests", dependencies: ["LocalClipCore", "LocalClipMac"], resources: [.copy("Fixtures/PasteboardSoakWriter.m")])

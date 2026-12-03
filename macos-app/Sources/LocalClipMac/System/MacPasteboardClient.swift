@@ -5,6 +5,7 @@ import LocalClipCore
     var count: Int { get }
     var types: [[String]]? { get }
     func data(item: Int, type: String) -> Data?
+    /// 成功结果必须是完成全部表示读取后仍通过 expectedCount 校验的独立快照。
     func readBody(types: [[String]], expectedCount: Int) async -> PasteboardBody
     func write(_ payload: ClipboardPayload, fingerprint: String) -> Bool
 }
@@ -60,7 +61,7 @@ extension PasteboardAccess {
 }
 @MainActor public final class NativePasteboardAccess: PasteboardAccess {
     public let board: NSPasteboard
-    public static let ownType = "local.localclip.self-write"
+    public nonisolated static let ownType = "local.localclip.self-write"
     public init(_ board: NSPasteboard = .general) { self.board = board }
     public var count: Int { board.changeCount }
     public var types: [[String]]? { board.pasteboardItems?.map { $0.types.map(\.rawValue) } }
@@ -116,14 +117,27 @@ final class TIFFFromPNGProvider: NSObject, NSPasteboardItemDataProvider, Sendabl
     private let access: any PasteboardAccess
     private let clock: any ClipClock
     private let observedSource: (Int) -> SourceAttribution
-    public init(access: any PasteboardAccess = NativePasteboardAccess(), clock: any ClipClock = SystemClock(), observedSource: @escaping (Int) -> SourceAttribution = { _ in .unknown }) {
+    let inferFrontmostForEvents: Bool
+    public init(access: any PasteboardAccess = NativePasteboardAccess(), clock: any ClipClock = SystemClock(), inferFrontmostForEvents: Bool = false, observedSource: @escaping (Int) -> SourceAttribution = { _ in .unknown }) {
+        self.inferFrontmostForEvents = inferFrontmostForEvents
         self.access = access; self.clock = clock; self.observedSource = observedSource
     }
     public var changeCount: Int { access.count }
+    var nativeEventBoardName: String? { (access as? NativePasteboardAccess)?.board.name.rawValue }
+    var eventClock: any ClipClock { clock }
     private struct ReadPlan {
         let count: Int, types: [[String]], source: SourceAttribution, at: Instant
     }
     private enum Preparation { case outcome(CaptureOutcome), read(ReadPlan) }
+    private static func resolveDeclaredSourceName(_ source: SourceAttribution) -> SourceAttribution {
+        var resolved = source
+        if resolved.basis == "declared", let id = resolved.bundleID,
+           let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) {
+            resolved.name = NSRunningApplication.runningApplications(withBundleIdentifier: id).first?.localizedName
+                ?? FileManager.default.displayName(atPath: url.path).replacingOccurrences(of: ".app", with: "")
+        }
+        return resolved
+    }
     /// 先检查标记及排除来源；只有批准的快照才能读取正文。
     private func prepare(after: Int, policy: SettingsSnapshot) -> Preparation {
         guard access.count != after else { return .outcome(.noChange) }
@@ -150,14 +164,44 @@ final class TIFFFromPNGProvider: NSObject, NSPasteboardItemDataProvider, Sendabl
             source = observedSource(before)
         }
         if before != access.count { return .outcome(.skipped(.changedDuringRead, access.count)) }
-        if let id = source.bundleID, let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) {
-            if source.basis == "declared" {
-                source.name = NSRunningApplication.runningApplications(withBundleIdentifier: id).first?.localizedName
-                ?? FileManager.default.displayName(atPath: url.path).replacingOccurrences(of: ".app", with: "")
-            }
-        }
+        source = Self.resolveDeclaredSourceName(source)
         if let reason = policy.rejection(source: source, types: types, at: clock.now()) { return .outcome(.skipped(reason, before)) }
         return .read(.init(count: before, types: types, source: source, at: clock.now()))
+    }
+    /// 在主线程恢复后按最新策略复核后台抢读条目，并为仍处于当前世代的无声明快照补全前台来源。
+    func materialize(_ entry: PreReadEntry, policy: SettingsSnapshot) -> CaptureOutcome {
+        switch entry.body {
+        case .skipped(let reason):
+            return .skipped(reason, entry.changeCount)
+        case .payload(let payload):
+            let now = clock.now()
+            if let reason = policy.rejection(source: .unknown, types: entry.types, at: now) {
+                return .skipped(reason, entry.changeCount)
+            }
+            if policy.pauseWhenExcludedFrontmost,
+               let id = NSWorkspace.shared.frontmostApplication?.bundleIdentifier,
+               policy.excludedBundleIDs.contains(id) {
+                return .skipped(.excluded, entry.changeCount)
+            }
+            var source = entry.declaredSources.isEmpty ? entry.inferredSource : SourceAttribution.declared(entry.declaredSources)
+            // 仅当剪贴板仍停留在同一世代且无协作声明时才用前台推断，避免把被覆盖的旧代错误标记为当前窗口。
+            if entry.declaredSources.isEmpty,
+               !entry.types.contains(where: { $0.contains(NativePasteboardAccess.ownType) }),
+               entry.changeCount == access.count {
+                source = observedSource(entry.changeCount)
+            }
+            source = Self.resolveDeclaredSourceName(source)
+            if let reason = policy.rejection(source: source, types: entry.types, at: now) {
+                return .skipped(reason, entry.changeCount)
+            }
+            return .snapshot(.init(
+                payload: payload,
+                count: entry.changeCount,
+                at: entry.capturedAt,
+                source: source,
+                revision: policy.revision
+            ))
+        }
     }
     /// 同步入口保留给假系统和独立命名板单元验证；生产轮询使用异步入口。
     public func capture(after: Int, policy: SettingsSnapshot) -> CaptureOutcome {
@@ -174,16 +218,20 @@ final class TIFFFromPNGProvider: NSObject, NSPasteboardItemDataProvider, Sendabl
         }
         return .skipped(.changedDuringRead, access.count)
     }
-    /// 正文在后台完整读取，回到主线程复查计数再排队，保留所有支持格式。
+    /// 工人校验成功即固定该代的全部正文；等待主线程期间系统可能已经进入下一代。
     public func captureAsync(after: Int, policy: SettingsSnapshot) async -> CaptureOutcome {
+        await captureAsync(after: after, policy: policy, only: nil)
+    }
+    func captureAsync(after: Int, policy: SettingsSnapshot, only expected: Int?) async -> CaptureOutcome {
         for _ in 0..<3 {
+            if let expected, access.count != expected { return .noChange }
             switch prepare(after: after, policy: policy) {
             case .outcome(.skipped(.changedDuringRead, _)): continue
-            case .outcome(let outcome): return outcome
+            case .outcome(let outcome): return expected == nil || access.count == expected ? outcome : .noChange
             case .read(let plan):
+                if let expected, plan.count != expected { return .noChange }
                 let body = await access.readBody(types: plan.types, expectedCount: plan.count)
-                guard plan.count == access.count else { continue }
-                if case .failure(.changedDuringRead) = body { continue }
+                if case .failure(let reason) = body, reason == .changedDuringRead || plan.count != access.count { continue }
                 return finish(plan, body: body, policy: policy)
             }
         }

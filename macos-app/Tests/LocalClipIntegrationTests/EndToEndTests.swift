@@ -97,6 +97,24 @@ import Testing
         #expect(try await store.search(.init("MUST-NOT-SAVE")).items.isEmpty)
         #expect(capture.state == "用户暂停")
     }
+    @Test func asynchronousCaptureKeepsReadSnapshotWhenQueueIsFull() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try HistoryStore(location: root)
+        let raw = RawBoard()
+        let capture = CaptureCoordinator(board: MacPasteboardClient(access: raw), store: store)
+        for index in 0..<8 {
+            raw.user("filled-\(index)")
+            capture.tick()
+        }
+        raw.user("next-copy")
+        await capture.poll()
+        await capture.stopAndDrain()
+        let rows = try await store.search(.init()).items
+        #expect(rows.count == 9)
+        #expect(rows.filter { $0.preview == "next-copy" }.count == 1)
+    }
+
     /// 稳态采集、搜索、恢复，自写A不新增且紧接用户B不漏。
     @Test func AC01_AC06_AC09_captureRestoreAndImmediateUserCopy() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

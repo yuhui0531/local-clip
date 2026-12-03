@@ -1826,7 +1826,16 @@ struct LiveTextImage: NSViewRepresentable {
         return view
     }
     func updateNSView(_ view: NSImageView, context: Context) { update(view, context.coordinator) }
-    static func dismantleNSView(_ view: NSImageView, coordinator: Coordinator) { coordinator.task?.cancel() }
+    static func dismantleNSView(_ view: NSImageView, coordinator: Coordinator) {
+        coordinator.task?.cancel()
+        coordinator.task = nil
+        coordinator.analyzed = nil
+        coordinator.overlay?.analysis = nil
+        coordinator.overlay?.trackingImageView = nil
+        coordinator.overlay?.removeFromSuperview()
+        coordinator.overlay = nil
+        view.image = nil
+    }
     private func update(_ view: NSImageView, _ coordinator: Coordinator) {
         if view.image !== image { view.image = image }
         guard let overlay = coordinator.overlay else { return }
@@ -1834,11 +1843,11 @@ struct LiveTextImage: NSViewRepresentable {
         guard interactive, coordinator.analyzed !== image else { return }
         coordinator.task?.cancel(); coordinator.analyzed = image; overlay.analysis = nil
         let image = self.image
-        coordinator.task = Task { @MainActor in
+        coordinator.task = Task { @MainActor [weak overlay] in
             var configuration = ImageAnalyzer.Configuration([.text, .machineReadableCode])
             configuration.locales = ["zh-Hans", "zh-Hant", "en-US"]
             guard let analysis = try? await ImageAnalyzer().analyze(image, orientation: .up, configuration: configuration), !Task.isCancelled else { return }
-            overlay.analysis = analysis
+            overlay?.analysis = analysis
         }
     }
 }

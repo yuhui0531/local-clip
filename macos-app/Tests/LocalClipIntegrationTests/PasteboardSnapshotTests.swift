@@ -72,6 +72,24 @@ import LocalClipCore
         raw.items = [[SupportedType.string: Data("a".utf8)], ["local.private": Data()]]
         if case .skipped(.unsupported, _) = board.capture(after: 0, policy: .init()) {} else { Issue.record("不支持项目被丢弃") }
     }
+    @Test func stableGenerationAfterRepeatedReadRacesIsSaved() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try HistoryStore(location: root)
+        let raw = RawBoard()
+        let capture = CaptureCoordinator(board: MacPasteboardClient(access: raw), store: store)
+        raw.user("changing")
+        raw.onRead = { _, _ in raw.user("generation-\(raw.count + 1)") }
+        await capture.poll()
+        #expect(capture.lastIgnored?.0 == .changedDuringRead)
+        raw.onRead = nil
+        let expected = "generation-\(raw.count)"
+        await capture.poll()
+        await capture.stopAndDrain()
+        let rows = try await store.search(.init()).items
+        #expect(rows.map(\.preview) == [expected])
+    }
+
     /// 第2次表示读取时改变计数，不存混合快照；有界重试。
     @Test func stableRetry() {
         let raw = RawBoard(); raw.items = [[SupportedType.string: Data("a".utf8), SupportedType.html: Data("<b>a</b>".utf8)]]

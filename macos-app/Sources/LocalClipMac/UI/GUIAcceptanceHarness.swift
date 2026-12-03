@@ -110,6 +110,8 @@ import LocalClipCore
     static var quiet = false
     static func attach(model: HistoryViewModel, board: NativePasteboardAccess, show: @escaping () -> Void, hide: @escaping () -> Void) {
         guard configuration != nil else { return }
+        write(["eventDriven":model.capture.usesChangeEvents], "source-mode.json")
+        if configuration?["quietMenu"] == "1" { return }
         monitorMainThread()
         self.show = show; self.hide = hide
         // 验收包独立激活，避免自动化工具在非激活面板刚出现时把它立即切走。
@@ -119,7 +121,7 @@ import LocalClipCore
         task = Task {
             while !Task.isCancelled {
                 let window = NSApp.windows.first { $0.title == "LocalClip" }
-                if !quiet { write(["visible":window?.isVisible ?? false,"key":window?.isKeyWindow ?? false,"loading":model.loading,"query":model.query,"selectedID":model.selectedID ?? "", "selectedIDs":model.selectedIDs.sorted(), "draggedIDs":model.draggedIDs.sorted(),"dragActive":model.dragActive,"items":model.items.prefix(50).map { ["id":$0.id,"preview":$0.preview] },"frame":NSStringFromRect(window?.frame ?? .zero),"message":model.message], "state.json") }
+                if !quiet { write(["eventDriven":model.capture.usesChangeEvents,"visible":window?.isVisible ?? false,"key":window?.isKeyWindow ?? false,"loading":model.loading,"query":model.query,"selectedID":model.selectedID ?? "", "selectedIDs":model.selectedIDs.sorted(), "draggedIDs":model.draggedIDs.sorted(),"dragActive":model.dragActive,"items":model.items.prefix(50).map { ["id":$0.id,"preview":$0.preview] },"frame":NSStringFromRect(window?.frame ?? .zero),"message":model.message], "state.json") }
                 // 明确的隔离验收命令，仅向私有命名剪贴板写合成文本，by AI.Coding。
                 if !usesExternalPasteboard, let output, FileManager.default.fileExists(atPath: output.appendingPathComponent("run-seed" ).path) {
                     try? FileManager.default.removeItem(at: output.appendingPathComponent("run-seed"))

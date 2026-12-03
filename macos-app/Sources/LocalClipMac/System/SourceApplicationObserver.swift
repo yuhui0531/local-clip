@@ -7,6 +7,8 @@ import LocalClipCore
     private var sampledCount: Int
     private var sampledSource = SourceAttribution.unknown
     private var observer: NSObjectProtocol?
+    private var lastIconApplication: NSRunningApplication?
+    private var pendingIcons: [String: NSRunningApplication] = [:]
     /// 前台区间结束只用于推进暂停采集基线，不改变来源归因的可信度。
     public var onDeactivate: ((String?) -> Void)?
     private static let icons = NSCache<NSString, NSImage>()
@@ -28,7 +30,7 @@ import LocalClipCore
                 let count = self.changeCount()
                 guard count != self.sampledCount else { return }
                 self.sampledCount = count
-                self.sampledSource = Self.attribution(application)
+                self.sampledSource = self.attribution(application)
             }
         }
     }
@@ -38,7 +40,7 @@ import LocalClipCore
         guard count == changeCount() else { return .unknown }
         if sampledCount != count {
             sampledCount = count
-            sampledSource = Self.attribution(NSWorkspace.shared.frontmostApplication)
+            sampledSource = attribution(NSWorkspace.shared.frontmostApplication, deferIcon: true)
         }
         return sampledSource
     }
@@ -47,14 +49,50 @@ import LocalClipCore
     public func stop() {
         if let observer { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
         observer = nil
+        lastIconApplication = nil
+        pendingIcons.removeAll()
     }
 
-    private static func attribution(_ application: NSRunningApplication?) -> SourceAttribution {
+    private func attribution(_ application: NSRunningApplication?, deferIcon: Bool = false) -> SourceAttribution {
         guard let application, !application.isTerminated,
               application.processIdentifier != ProcessInfo.processInfo.processIdentifier,
               let id = application.bundleIdentifier, id != Bundle.main.bundleIdentifier else { return .unknown }
-        if let icon = application.icon { icons.setObject(icon, forKey: id as NSString) }
+        let key = id as NSString
+        if let pending = pendingIcons[id], pending != application { pendingIcons[id] = nil }
+        if lastIconApplication != application || Self.icons.object(forKey: key) == nil {
+            if deferIcon, let bundleURL = application.bundleURL, bundleURL.isFileURL, !bundleURL.path.isEmpty {
+                scheduleIconLoad(for: application, id: id, bundleURL: bundleURL)
+            } else {
+                pendingIcons.removeValue(forKey: id)
+                if let icon = application.icon {
+                    Self.icons.setObject(icon, forKey: key)
+                    lastIconApplication = application
+                } else {
+                    lastIconApplication = nil
+                }
+            }
+        }
         return .init(bundleID: id, name: application.localizedName ?? id, basis: "frontmost")
+    }
+
+    /// 让当前世代先开始读取正文；同一来源的新进程可以替换尚未执行的图标请求。
+    private func scheduleIconLoad(for application: NSRunningApplication, id: String, bundleURL: URL) {
+        guard pendingIcons[id] != application else { return }
+        pendingIcons[id] = application
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.pendingIcons[id] == application else { return }
+            let icon = application.icon ?? (
+                FileManager.default.fileExists(atPath: bundleURL.path)
+                    ? NSWorkspace.shared.icon(forFile: bundleURL.path)
+                    : nil
+            )
+            guard self.pendingIcons[id] == application else { return }
+            self.pendingIcons.removeValue(forKey: id)
+            if let icon {
+                Self.icons.setObject(icon, forKey: id as NSString)
+                self.lastIconApplication = application
+            }
+        }
     }
 
     /// 缓存应用图标，运行中的未注册应用也能展示；不读用户剪贴板或其他应用历史。

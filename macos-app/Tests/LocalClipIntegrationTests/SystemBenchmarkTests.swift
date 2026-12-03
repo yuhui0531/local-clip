@@ -43,7 +43,7 @@ import LocalClipCore
             let skipped=ignores.reduce(into:[String:Int]()) { result,pair in let value=pair.value-(before[pair.key] ?? 0); if value>0 { result[pair.key]=value } }
             let explicit = skipped.values.reduce(0,+)
             phases.append(["intervalMs":interval,"inputCount":100,"savedCount":saved,"deduplicatedCount":0,"explicitSkips":skipped,"unobservedChanges":max(0,100-saved-explicit),"sourceWriteCompletionMs":writeTimes,"elapsedMs":Self.milliseconds(phaseBegan.duration(to:.now))])
-            try Self.write(["layer":"real named NSPasteboard + production capture/store, no UI", "pollMs":200,"phases":phases],to:output.appendingPathComponent("stress.json"))
+            try Self.write(["layer":"real named NSPasteboard + production capture/store, no UI", "polling":"adaptive burst and idle cadence","phases":phases],to:output.appendingPathComponent("stress.json"))
             print("stress interval=\(interval) inputs=100 saved=\(saved) explicit=\(explicit) unobserved=\(max(0,100-saved-explicit))")
         }
         // 新的GUI进程单独测空闲；此开关只重跑压力，不把测试宿主空闲冒充GUI资源，by AI.Coding。

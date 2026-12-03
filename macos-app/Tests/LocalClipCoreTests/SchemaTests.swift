@@ -83,4 +83,21 @@ struct SchemaTests {
         #expect(throws: StoreError.ioFailure) { try strategy.read { try $0.exec("INSERT INTO items VALUES('missing',0,'[]')") } }
         #expect(throws: StoreError.ioFailure) { try strategy.read { try $0.exec("INSERT INTO blobs VALUES('bad',10,zeroblob(2))") } }
     }
+    @Test func launchPrefetchPreservesIncompatibleAndCorruptBytes() throws {
+        let highRoot = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: highRoot) }
+        let strategy = try CommitStrategy(root: highRoot)
+        try strategy.initialize { try $0.exec("PRAGMA user_version=99; CREATE TABLE future(value TEXT)") }
+        let highBytes = try Data(contentsOf: strategy.databaseURL)
+        #expect(throws: StoreError.incompatibleSchema) { _ = try HistoryStore(location: highRoot, prefetchForAppLaunch: true) }
+        #expect(try Data(contentsOf: strategy.databaseURL) == highBytes)
+
+        let corruptRoot = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: corruptRoot) }
+        let corruptStrategy = try CommitStrategy(root: corruptRoot)
+        let corruptBytes = Data(repeating: 0x58, count: 4096)
+        try corruptBytes.write(to: corruptStrategy.databaseURL)
+        #expect(throws: StoreError.corruptPayload) { _ = try HistoryStore(location: corruptRoot, prefetchForAppLaunch: true) }
+        #expect(try Data(contentsOf: corruptStrategy.databaseURL) == corruptBytes)
+    }
 }

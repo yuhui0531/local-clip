@@ -102,10 +102,22 @@ import LocalClipCore
     /// 每次显示或关闭递增；旧淡出结束时代次已变则不隐藏重新打开的面板，by AI.Coding。
     private var panelAnimationGeneration = 0
     private var panelFade: Task<Void, Never>?
-    var requestTermination: () -> Void = { NSApp.terminate(nil) }
+    var requestTermination: () -> Void = { AppDelegate.requestAppKitTermination() }
+    /// AppKit 可能在 terminate 内运行嵌套事件循环，不能占着主队列等待其异步退出回执。
+    static func requestAppKitTermination(onReturn: (@MainActor @Sendable () -> Void)? = nil) {
+        RunLoop.main.perform(inModes: [.common]) {
+            MainActor.assumeIsolated {
+                NSApp.terminate(nil)
+                onReturn?()
+            }
+        }
+    }
     private let instances = SingleInstanceService()
+    private weak var captureCoordinator: CaptureCoordinator?
+    private var terminationTask: Task<Void, Never>?
     private var startup: Task<Void, Never>?
     private var modelStartup: Task<Void, Never>?
+    private var launchDatabasePrefetched = false
     private var relaunchRequested = false
     private var sourceObserver: SourceApplicationObserver?
     /// Release始终使用自有Application Support，忽略测试环境覆盖。
@@ -142,7 +154,9 @@ import LocalClipCore
         let location = Self.storageLocation()
         do {
             let initialSettings = SettingsSnapshot()
-            let store = try HistoryStore(location: location, initialSettings: initialSettings, extractor: ContentDecoder.extract)
+            let prefetch = !launchDatabasePrefetched
+            launchDatabasePrefetched = true
+            let store = try HistoryStore(location: location, initialSettings: initialSettings, prefetchForAppLaunch: prefetch, extractor: ContentDecoder.extract)
             let access: NativePasteboardAccess
             #if DEBUG
             if GUIAcceptanceProbe.usesExternalPasteboard { access = NativePasteboardAccess() }
@@ -153,8 +167,11 @@ import LocalClipCore
             #endif
             let sources = SourceApplicationObserver(changeCount: { access.count })
             sourceObserver = sources
-            let board = MacPasteboardClient(access: access, observedSource: { sources.source(for: $0) })
-            let capture = CaptureCoordinator(board: board, store: store)
+            let board = MacPasteboardClient(access: access, inferFrontmostForEvents: true, observedSource: { sources.source(for: $0) })
+            let useLocalEvents = CFPreferencesCopyValue("UsePasteboardChangeEvents" as CFString,
+                kCFPreferencesCurrentApplication, kCFPreferencesCurrentUser, kCFPreferencesCurrentHost) as? Bool ?? false
+            let capture = CaptureCoordinator(board: board, store: store, preferChangeEvents: useLocalEvents)
+            captureCoordinator = capture
             // 前台暂停按实际区间收尾，不把展示用的来源推断当作可靠排除标记。
             sources.onDeactivate = { [weak capture] in capture?.applicationDidDeactivate($0) }
             let paste = PasteCoordinator(board: board, applications: applications, store: store, capture: capture)
@@ -379,7 +396,7 @@ import LocalClipCore
             Task { @MainActor in
                 guard let self else { return }
                 if error == nil, let application, application.processIdentifier != ProcessInfo.processInfo.processIdentifier {
-                    NSApp.terminate(nil)
+                    self.requestTermination()
                 } else {
                     self.relaunchRequested = false
                     let alert = NSAlert(); alert.messageText = "LocalClip新实例启动失败"
@@ -1465,6 +1482,18 @@ import LocalClipCore
             }
         }
     }
+    public func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if terminationTask != nil { return .terminateLater }
+        guard let capture = captureCoordinator, capture.hasPendingWork else { return .terminateNow }
+        terminationTask = Task {
+            await capture.drainForTermination {
+                terminationTask = nil
+                sender.reply(toApplicationShouldTerminate: true)
+            }
+        }
+        return .terminateLater
+    }
+
     /// 退出释放系统注册；未完成写入靠原子提交协议恢复。
     public func applicationWillTerminate(_ notification: Notification) {
         surfaceConfirmation?.cancelImmediately()
@@ -1472,7 +1501,7 @@ import LocalClipCore
         manager?.stop(); model?.surfaceEdits.removeAll(.cards); model?.surfaceEdits.removeAll(.manager); model?.surfaceEdits.removeAll(.settings)
         sourceObserver?.stop(); sourceObserver = nil
         startup?.cancel(); modelStartup?.cancel()
-        model?.capture.stop(); maintenance?.cancel(); hotkeys.stop()
+        captureCoordinator?.stop(); maintenance?.cancel(); hotkeys.stop()
         feedbackTask?.cancel(); feedbackPanel?.orderOut(nil); queueFade?.cancel(); queuePanel?.orderOut(nil)
         pinnedClips?.stop(); pinnedClips = nil
         quickSwitcher?.stop(); quickSwitcher = nil
