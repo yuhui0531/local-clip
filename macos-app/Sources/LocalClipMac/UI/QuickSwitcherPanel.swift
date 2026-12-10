@@ -158,9 +158,14 @@ struct QuickSwitcherView: View {
 
     @ObservedObject var state: QuickSwitcherState
     @ObservedObject var listState: HistoryListState
+    @ObservedObject var images: QuickSwitcherImages
+    let onHover: (ClipID, Bool) -> Void
     var onRowClick: (ClipID, NSEvent.ModifierFlags, Int) -> Void = { _, _, _ in }
 
-    init(state: QuickSwitcherState, onRowClick: @escaping (ClipID, NSEvent.ModifierFlags, Int) -> Void = { _, _, _ in }) {
+    init(state: QuickSwitcherState, images: QuickSwitcherImages, onHover: @escaping (ClipID, Bool) -> Void,
+         onRowClick: @escaping (ClipID, NSEvent.ModifierFlags, Int) -> Void = { _, _, _ in }) {
+        self.images = images
+        self.onHover = onHover
         self.state = state
         self.listState = state.listState
         self.onRowClick = onRowClick
@@ -200,6 +205,7 @@ struct QuickSwitcherView: View {
                         index: index,
                         highlighted: isHighlighted,
                         pickOrder: pickOrder,
+                        thumbnail: state.hideContents ? nil : images.thumbnails[item.id],
                         hidden: state.hideContents
                     ) {
                         let event = NSApp.currentEvent
@@ -207,6 +213,7 @@ struct QuickSwitcherView: View {
                         let clickCount = event?.clickCount ?? 1
                         onRowClick(item.id, flags, clickCount)
                     }
+                    .onHover { onHover(item.id, $0) }
                 }
             }
 
@@ -250,6 +257,7 @@ private struct QuickSwitcherRow: View {
     let index: Int
     let highlighted: Bool
     let pickOrder: Int?
+    let thumbnail: NSImage?
     let hidden: Bool
     let onAction: () -> Void
 
@@ -264,13 +272,19 @@ private struct QuickSwitcherRow: View {
 
     private var primaryTitle: String {
         if hidden { return item.title ?? HistoryView.kindName(item.kind) }
+        if let title = item.title { return title }
+        if item.kind == .file, let first = item.preview.split(whereSeparator: \.isNewline).first {
+            return (String(first) as NSString).lastPathComponent
+        }
+        if item.kind == .image || thumbnail != nil { return "图片" }
         return HistoryView.displayTitle(item)
     }
 
     private var secondaryLine: String {
         let source = HistoryView.sourceName(item.source)
         if hidden { return "内容已隐藏 · \(source)" }
-        if item.title != nil {
+        if item.kind == .image || thumbnail != nil { return source }
+        if item.title != nil, item.kind != .file {
             let firstLine = item.preview.split(whereSeparator: \.isNewline).first.map(String.init) ?? ""
             if !firstLine.isEmpty { return "\(firstLine) · \(source)" }
         }
@@ -299,7 +313,11 @@ private struct QuickSwitcherRow: View {
                     .frame(width: 3, height: 22)
 
                 Group {
-                    if let appIcon {
+                    if let thumbnail {
+                        Image(nsImage: thumbnail).resizable().scaledToFit()
+                    } else if item.kind == .image && !hidden {
+                        Image(systemName: "photo").foregroundStyle(.secondary)
+                    } else if let appIcon {
                         Image(nsImage: appIcon)
                             .resizable()
                             .interpolation(.high)
@@ -312,7 +330,7 @@ private struct QuickSwitcherRow: View {
                             .background(Color(nsColor: headerColor), in: RoundedRectangle(cornerRadius: LCStyle.Radius.control - 1, style: .continuous))
                     }
                 }
-                .frame(width: 20, height: 20)
+                .frame(width: thumbnail != nil || (item.kind == .image && !hidden) ? 48 : 20, height: 26)
 
                 VStack(alignment: .leading, spacing: 1) {
                     Text(primaryTitle)

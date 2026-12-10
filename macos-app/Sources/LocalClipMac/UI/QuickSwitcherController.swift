@@ -9,6 +9,8 @@ import LocalClipCore
     static let digitKeyCodes: [UInt16] = [18, 19, 20, 21, 23, 22, 26, 28, 25]
 
     let state = QuickSwitcherState()
+    let images: QuickSwitcherImages
+    private var hoveredID: ClipID?
 
     private let store: any HistoryRepository
     private let clock: any ClipClock
@@ -55,7 +57,8 @@ import LocalClipCore
     private var resignKeyObserver: NSObjectProtocol?
     private var activateAppObserver: NSObjectProtocol?
 
-    init(store: any HistoryRepository,
+    init(store: HistoryStore,
+         derived: DerivedContentService? = nil,
          clock: any ClipClock = SystemClock(),
          initialSettings: SettingsSnapshot = SettingsSnapshot(),
          preview: any ClipPreviewPresenting = QuickPreview(),
@@ -69,6 +72,7 @@ import LocalClipCore
          onBeforePresent: @escaping () -> Void = {},
          onPaste: @escaping ([ClipID], TargetToken?, OutputFormat?) async -> PasteResult,
          onFeedback: @escaping (String, Bool) -> Void = { _, _ in }) {
+        self.images = QuickSwitcherImages(derived: derived ?? DerivedContentService(store: store, clock: clock))
         self.store = store
         self.clock = clock
         self.settings = initialSettings
@@ -141,11 +145,15 @@ import LocalClipCore
     }
 
     func applySettings(_ newSettings: SettingsSnapshot) {
+        let wasHidden = settings.hideContents
         settings = newSettings
         state.hideContents = newSettings.hideContents
         setSharing(excluded: newSettings.excludeFromSharing)
         if newSettings.hideContents {
             cancelPreview()
+            images.reset()
+        } else if wasHidden, isPresented {
+            startImagePreviews()
         }
         if newSettings.quickSwitcherShortcut == nil, isPresented {
             cancel()
@@ -153,7 +161,7 @@ import LocalClipCore
     }
 
     func setSharing(excluded: Bool) {
-        AppDelegate.applySharing(excluded, to: [window])
+        AppDelegate.applySharing(excluded, to: [window, images.panel])
         preview.setSharing(excluded: excluded)
     }
 
@@ -264,6 +272,7 @@ import LocalClipCore
         guard currentItems.indices.contains(index) else { return }
         let id = currentItems[index].id
         state.listState[\.selectedID] = id
+        followSelection()
         if preview.isVisible {
             openPreview(for: id)
         }
@@ -286,10 +295,12 @@ import LocalClipCore
                 _ = state.listState.toggle(id)
                 state.listState[\.selectedID] = id
             }
+            followSelection()
             if preview.isVisible { openPreview(for: id) }
             return
         }
         state.listState[\.selectedID] = id
+        followSelection()
         if clickCount >= 2 {
             confirmPaste(ids: [id])
         } else if preview.isVisible {
@@ -451,13 +462,39 @@ import LocalClipCore
             panel.orderFrontRegardless()
             CATransaction.flush()
         }
+        startImagePreviews()
+    }
+
+    private func startImagePreviews() {
+        guard !settings.hideContents else { return }
+        images.load(items: items, parent: window, presentsWindows: presentsWindows)
+        followSelection()
+    }
+
+    private func followSelection() {
+        hoveredID = nil
+        updateDwellPreview()
+    }
+
+    func hover(_ id: ClipID, entered: Bool) {
+        guard isPresented else { return }
+        if entered { hoveredID = id }
+        else if hoveredID == id { hoveredID = nil }
+        updateDwellPreview()
+    }
+
+    private func updateDwellPreview() {
+        let enabled = isPresented && !settings.hideContents && !preview.isVisible && previewTask == nil
+        images.focus(enabled ? hoveredID ?? selectedID : nil)
     }
 
     private func ensurePanel() -> QuickSwitcherPanel {
         if let existing = window { return existing }
         let panel = QuickSwitcherPanel()
         panel.onCancel = { [weak self] in self?.cancel() }
-        let view = QuickSwitcherView(state: state) { [weak self] id, flags, clickCount in
+        let view = QuickSwitcherView(state: state, images: images, onHover: { [weak self] id, entered in
+            self?.hover(id, entered: entered)
+        }) { [weak self] id, flags, clickCount in
             self?.choose(id, modifiers: flags, clickCount: clickCount)
         }
         let host = NSHostingView(rootView: AnyView(view))
@@ -468,6 +505,8 @@ import LocalClipCore
     }
 
     private func dismiss() {
+        hoveredID = nil
+        images.reset()
         cancelPreview()
         removeMonitors()
         isPresented = false
@@ -484,6 +523,7 @@ import LocalClipCore
 
     private func openPreview(for id: ClipID) {
         guard !settings.hideContents else { cancelPreview(); return }
+        images.focus(nil)
         previewTask?.cancel()
         let generation = UUID()
         previewGeneration = generation

@@ -209,6 +209,7 @@ import LocalClipCore
             model.pinToScreen = { [weak self] id in self?.pinnedClips?.pin(id) }
             let switcher = QuickSwitcherController(
                 store: store,
+                derived: model.derived,
                 initialSettings: initialSettings,
                 peekTarget: { [weak self] in self?.applications.target() },
                 captureTarget: { [weak self] in

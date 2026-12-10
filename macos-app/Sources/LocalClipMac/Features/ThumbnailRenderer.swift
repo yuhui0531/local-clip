@@ -26,6 +26,24 @@ public enum ThumbnailRenderer {
         guard let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary) else { return .unavailable }
         return render(source)
     }
+    /// ImageIO 也可读取 PDF 等文档。自动放大只处理实际的图片内容。
+    static func imageFileThumbnail(at url: URL, savedCopy: ClipExportAccess?) -> ThumbnailResult {
+        let options = [kCGImageSourceShouldCache: false] as CFDictionary
+        func imageThumbnail(_ source: CGImageSource?) -> ThumbnailResult {
+            guard let source, let identifier = CGImageSourceGetType(source),
+                  UTType(identifier as String)?.conforms(to: .image) == true else { return .unavailable }
+            return render(source)
+        }
+        if FileReferencePreviewVersion.read([url]) != nil {
+            let result = imageThumbnail(CGImageSourceCreateWithURL(url as CFURL, options))
+            switch result {
+            case .image, .tooManyPixels: return result
+            case .unavailable: break
+            }
+        }
+        guard let data = try? savedCopy?.savedFileData(index: 0) else { return .unavailable }
+        return imageThumbnail(CGImageSourceCreateWithData(data as CFData, options))
+    }
     /// 只解析图片头部前缀取像素尺寸，不解码像素；TIFF尾部IFD等解析不到时返回nil，by AI.Coding。
     static func pixelSize(header: Data) -> PixelSize? {
         let source = CGImageSourceCreateIncremental(nil)
@@ -107,6 +125,26 @@ public actor DerivedContentService {
         if case .unavailable = value, task.isCancelled, !Task.isCancelled { return await thumbnail(id: id) }
         return value
     }
+    /// 文件摘要可能截断路径。用原始引用读取首张图，原件不可用时尝试采集时保存的副本和图片表示。
+    func switcherThumbnail(for item: ClipSummary) async -> ThumbnailResult {
+        if item.kind == .image { return await thumbnail(id: item.id) }
+        guard item.kind == .file || item.kind == .mixed,
+              let detail = try? await store.detail(id: item.id, at: clock.now()),
+              !Task.isCancelled, let first = detail.payload.items.first else { return .unavailable }
+        let access = detail.savedFileCopyIndexes.contains(0) ? try? await store.exportAccess(id: item.id) : nil
+        let result = await Task.detached(priority: .utility) {
+            if let url = first.fileURL,
+               case let .image(data) = ThumbnailRenderer.imageFileThumbnail(at: url, savedCopy: access) {
+                return ThumbnailResult.image(data)
+            }
+            return ThumbnailRenderer.render(.init([first]))
+        }.value
+        guard !Task.isCancelled, case .image = result,
+              let current = try? await store.metadata(id: item.id, at: clock.now()),
+              current.summary.contentFingerprint == detail.summary.contentFingerprint else { return .unavailable }
+        return result
+    }
+
     /// 不可见/删除时取消派生；提交端仍有独立版本验证。
     public func cancel(id: ClipID) { requests[id]?.1.cancel(); requests[id] = nil }
 }

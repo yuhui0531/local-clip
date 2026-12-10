@@ -555,6 +555,59 @@ import Testing
         #expect(!fakePreview.isVisible)
     }
 
+    @Test func imageRowsAndDwellFollowFocusWithoutChangingPasteSelection() async throws {
+        _ = NSApplication.shared
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (store, textIDs) = try await makeStoreWithItems(count: 1, root: root)
+        let fixture = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("../../Fixtures/manual/sample.png")
+        let png = try Data(contentsOf: fixture)
+        let file = root.appendingPathComponent("preview.png")
+        try png.write(to: file)
+        let rawImage = ClipboardPayload([.init([.init(SupportedType.png, png)])])
+        let imageFile = ClipboardPayload([.init([.init(SupportedType.fileURL, Data(file.absoluteString.utf8))])])
+        let now = SystemClock().now()
+        guard case .inserted(let rawID) = try await store.ingest(.init(payload: rawImage), at: now - 1),
+              case .inserted(let fileID) = try await store.ingest(.init(payload: imageFile), at: now) else {
+            throw StoreError.ioFailure
+        }
+        let controller = QuickSwitcherController(store: store, preview: FakeQuickSwitcherPreview(),
+            captureTarget: { nil }, onPaste: { _, _, _ in .commandSent })
+        controller.presentsWindows = false
+        defer { controller.stop() }
+        controller.invoke()
+        try await wait { controller.isPresented }
+        #expect(controller.selectedID == fileID)
+        #expect(controller.images.enlargedID == nil)
+        try await wait { controller.images.thumbnails.count == 2 }
+        try await wait { controller.images.enlargedID == fileID }
+        #expect((controller.images.panel?.contentView as? NSImageView)?.image === controller.images.thumbnails[fileID])
+        #expect(controller.images.panel?.isVisible == false)
+
+        controller.selectNumber(3)
+        #expect(controller.selectedID == textIDs[0])
+        #expect(controller.images.enlargedID == nil)
+        controller.hover(rawID, entered: true)
+        controller.hover(rawID, entered: false)
+        controller.hover(fileID, entered: true)
+        try await wait { controller.images.enlargedID == fileID }
+        #expect(controller.selectedID == textIDs[0])
+
+        controller.selectNumber(2)
+        #expect(controller.images.enlargedID == nil)
+        try await wait { controller.images.enlargedID == rawID }
+        controller.togglePreview()
+        try await wait { controller.isPreviewVisible }
+        #expect(controller.images.enlargedID == nil)
+        var settings = try await store.settings()
+        settings.hideContents = true
+        controller.applySettings(settings)
+        #expect(controller.images.thumbnails.isEmpty)
+        #expect(controller.images.panel == nil)
+        #expect(!controller.isPreviewVisible)
+    }
+
     /// 定位降级链：AX 光标矩形（含翻转与坐标转换）→ 鼠标位置 → 屏幕中心，by AI.Coding。
     @Test func positioningFallsBackFromCaretToMouseToScreenCenter() {
         let primary = QuickSwitcherScreen(frame: NSRect(x: 0, y: 0, width: 1440, height: 900),
