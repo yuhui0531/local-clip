@@ -563,9 +563,10 @@ import LocalClipCore
             show("查询已变化，请重新选择", failed: true); return
         }
         Task {
-            @MainActor func isCurrent() -> Bool {
-                history.canDisplayContents && !loading && publishedSearch?.request.queryID == queryID
-                    && (identity == nil || identity == selectAllID)
+            // 显式标注主线程闭包，供异步复制前后复核查询和全选状态，by AI.Coding。
+            let isCurrent: @MainActor @Sendable () -> Bool = {
+                self.history.canDisplayContents && !self.loading && self.publishedSearch?.request.queryID == queryID
+                    && (identity == nil || identity == self.selectAllID)
             }
             guard isCurrent() else { return }
             let request = PasteRequest(ids: ids, format: plain ? .plainText : history.settings.defaultFormat, action: .copy)

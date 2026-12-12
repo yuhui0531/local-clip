@@ -1077,8 +1077,10 @@ import LocalClipCore
         panelPasteInProgress = true
         Task {
             defer { panelPasteInProgress = false }
-            @MainActor func isCurrent() -> Bool {
-                canActOnResults && input == currentInput && (publishedSearch == nil || ids.allSatisfy { contains($0) })
+            // 显式标注主线程闭包，供异步输出前后复核输入和所选记录，by AI.Coding。
+            let isCurrent: @MainActor @Sendable () -> Bool = {
+                self.canActOnResults && input == self.currentInput
+                    && (self.publishedSearch == nil || ids.allSatisfy { self.contains($0) })
             }
             guard isCurrent() else { return }
             let request = PasteRequest(ids: ids, format: format ?? settings.defaultFormat, action: action ?? settings.defaultAction,
