@@ -36,7 +36,7 @@ import LocalClipCore
     }
     private func run(since: Instant, generation id: UUID) async {
         // skipped只含本轮未写入、仍可能待识别的项；写入成功的项不再出现在待识别结果中。
-        var done = 0, skipped = Set<ImageTextJob>()
+        var done = 0, skipped = Set<ImageTextJob>(), retryable = 0
         func finish(_ status: String?) {
             guard id == generation else { return }
             let visible = backfilling || status != nil
@@ -61,20 +61,28 @@ import LocalClipCore
                 do { source = try await store.imageTextSource(job, at: clock.now()) }
                 catch is CancellationError { return }
                 catch { skipped.insert(job); continue }
-                guard let result = await Self.recognizeItem(source, recognize: recognize) else { skipped.insert(job); continue }
+                guard let result = await Self.recognizeItem(source, recognize: recognize) else {
+                    try Task.checkCancellation()
+                    skipped.insert(job)
+                    retryable += 1
+                    continue
+                }
                 try Task.checkCancellation(); guard id == generation else { return }
                 if try await store.saveImageText(job, digest: result.digest, text: result.text) { done += 1 } else { skipped.insert(job) }
             }
-            finish(backfilling ? "已有图片文字索引完成，本次处理 \(done) 项" : nil)
+            let summary = retryable == 0 ? "已有图片文字索引完成，本次处理 \(done) 项"
+                : "已处理 \(done) 项，\(retryable) 项识别失败，可稍后重试"
+            finish(backfilling ? summary : nil)
         } catch is CancellationError { return }
         catch StoreError.quotaExceeded { halted = true; finish("存储空间不足，已停止图片文字索引；历史未受影响") }
         catch StoreError.diskFull { finish("磁盘空间不足，已停止图片文字索引；历史未受影响") }
         catch { finish("图片文字索引未完成，可稍后继续") }
     }
     /// 同一图片项的PNG/TIFF/JPEG只取第一个可解码表示；无文字、损坏或超限记为空结果，不再重试。
-    /// 返回nil表示该项没有内嵌图片或识别被取消，不写入任何结果。
+    /// 系统识别服务临时失败时不写空结果。下一轮仍可重试，本轮跳过此项。
     nonisolated static func recognizeItem(_ candidates: [Representation], recognize: @Sendable (ClipboardPayload) async throws -> [String]) async -> (digest: String, text: String)? {
         guard let first = candidates.first else { return nil }
+        var serviceFailed = false
         for representation in candidates {
             if Task.isCancelled { return nil }
             do {
@@ -82,8 +90,10 @@ import LocalClipCore
                 return (ContentFingerprint.hash(representation.data), lines.joined(separator: "\n"))
             } catch let failure as ImageTextRecognizer.Failure where failure.message == "未识别到文字" {
                 return (ContentFingerprint.hash(representation.data), "")
-            } catch { continue }
+            } catch is CancellationError { return nil }
+            catch is ImageTextRecognizer.Failure { continue }
+            catch { serviceFailed = true }
         }
-        return Task.isCancelled ? nil : (ContentFingerprint.hash(first.data), "")
+        return Task.isCancelled || serviceFailed ? nil : (ContentFingerprint.hash(first.data), "")
     }
 }

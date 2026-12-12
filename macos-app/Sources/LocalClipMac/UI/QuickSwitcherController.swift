@@ -10,9 +10,13 @@ import LocalClipCore
 
     let state = QuickSwitcherState()
     let images: QuickSwitcherImages
-    private var hoveredID: ClipID?
+    private var pendingHoverID: ClipID?
+    private var previewTarget: ClipID? { didSet { state.previewID = previewTarget } }
+    private var manualPreview = false
+    private var dwellTask: Task<Void, Never>?
+    static let dwellDelay: Duration = .milliseconds(500)
 
-    private let store: any HistoryRepository
+    private let store: HistoryStore
     private let clock: any ClipClock
     private let preview: any ClipPreviewPresenting
     private let peekTarget: () -> TargetToken?
@@ -23,7 +27,7 @@ import LocalClipCore
     private let screensProvider: () -> ([QuickSwitcherScreen], Int)
     private let modifierFlagsProvider: () -> NSEvent.ModifierFlags
     private let onBeforePresent: () -> Void
-    private let onPaste: ([ClipID], TargetToken?, OutputFormat?) async -> PasteResult
+    private let onPaste: ([ClipSummary], TargetToken?, OutputFormat?) async -> PasteResult
     private let onFeedback: (String, Bool) -> Void
 
     /// 测试设为 false 使窗口保持隐藏，不置前、不注册本地全局监视，无桌面副作用，by AI.Coding。
@@ -70,7 +74,7 @@ import LocalClipCore
          screensProvider: @escaping () -> ([QuickSwitcherScreen], Int) = { QuickSwitcherController.systemScreens() },
          modifierFlagsProvider: @escaping () -> NSEvent.ModifierFlags = { NSEvent.modifierFlags },
          onBeforePresent: @escaping () -> Void = {},
-         onPaste: @escaping ([ClipID], TargetToken?, OutputFormat?) async -> PasteResult,
+         onPaste: @escaping ([ClipSummary], TargetToken?, OutputFormat?) async -> PasteResult,
          onFeedback: @escaping (String, Bool) -> Void = { _, _ in }) {
         self.images = QuickSwitcherImages(derived: derived ?? DerivedContentService(store: store, clock: clock))
         self.store = store
@@ -153,7 +157,7 @@ import LocalClipCore
             cancelPreview()
             images.reset()
         } else if wasHidden, isPresented {
-            startImagePreviews()
+            startPreviews()
         }
         if newSettings.quickSwitcherShortcut == nil, isPresented {
             cancel()
@@ -161,7 +165,7 @@ import LocalClipCore
     }
 
     func setSharing(excluded: Bool) {
-        AppDelegate.applySharing(excluded, to: [window, images.panel])
+        AppDelegate.applySharing(excluded, to: [window])
         preview.setSharing(excluded: excluded)
     }
 
@@ -273,9 +277,6 @@ import LocalClipCore
         let id = currentItems[index].id
         state.listState[\.selectedID] = id
         followSelection()
-        if preview.isVisible {
-            openPreview(for: id)
-        }
     }
 
     /// 浮层可见期间，按住热键修饰键或 ⌘ 单击均判定为点选，by AI.Coding。
@@ -296,15 +297,13 @@ import LocalClipCore
                 state.listState[\.selectedID] = id
             }
             followSelection()
-            if preview.isVisible { openPreview(for: id) }
             return
         }
         state.listState[\.selectedID] = id
-        followSelection()
         if clickCount >= 2 {
             confirmPaste(ids: [id])
-        } else if preview.isVisible {
-            openPreview(for: id)
+        } else {
+            followSelection()
         }
     }
 
@@ -316,6 +315,9 @@ import LocalClipCore
             return
         }
         guard !settings.hideContents, let id = state.selectedID else { return }
+        cancelPreview()
+        previewTarget = id
+        manualPreview = true
         openPreview(for: id)
     }
 
@@ -327,13 +329,16 @@ import LocalClipCore
             cancel()
             return
         }
+        // 在关闭浮层清空列表之前，冻结每条记录实际显示的版本与点击顺序。
+        let clips = ids.compactMap { id in items.first { $0.id == id } }
+        guard clips.count == ids.count else { cancel(); return }
         let target = sessionTarget
         pasting = true
         dismiss()
         pasteTask = Task { [weak self] in
             guard let self else { return }
             defer { self.pasting = false }
-            _ = await self.onPaste(ids, target, format)
+            _ = await self.onPaste(clips, target, format)
         }
     }
 
@@ -455,6 +460,7 @@ import LocalClipCore
 
         onBeforePresent()
         isPresented = true
+        startPreviews()
 
         if presentsWindows {
             installMonitors(for: panel)
@@ -462,30 +468,64 @@ import LocalClipCore
             panel.orderFrontRegardless()
             CATransaction.flush()
         }
-        startImagePreviews()
     }
 
-    private func startImagePreviews() {
+    private func startPreviews() {
         guard !settings.hideContents else { return }
-        images.load(items: items, parent: window, presentsWindows: presentsWindows)
+        images.load(items: items)
         followSelection()
     }
 
     private func followSelection() {
-        hoveredID = nil
-        updateDwellPreview()
+        cancelDwell()
+        guard !settings.hideContents, let id = selectedID else { return }
+        if manualPreview && (preview.isVisible || previewTask != nil) {
+            previewTarget = id
+            openPreview(for: id)
+        } else if previewTarget != id || (!preview.isVisible && previewTask == nil) {
+            cancelPreview()
+            previewTarget = id
+            schedulePreview(for: id)
+        }
     }
 
     func hover(_ id: ClipID, entered: Bool) {
-        guard isPresented else { return }
-        if entered { hoveredID = id }
-        else if hoveredID == id { hoveredID = nil }
-        updateDwellPreview()
+        guard isPresented, !settings.hideContents else { return }
+        if entered {
+            guard pendingHoverID != id else { return }
+            if previewTarget == id, pendingHoverID == nil, dwellTask != nil { return }
+            // 鼠标只是候选。停留满时才替换已显示或正在读取的预览，包括空格手动打开的预览。
+            cancelDwell()
+            if previewTarget == id, previewTask != nil || preview.isVisible { return }
+            pendingHoverID = id
+            schedulePreview(for: id)
+        } else if pendingHoverID == id {
+            cancelDwell()
+            // 键盘停留尚未到期就被鼠标打断时，继续为高亮项计时。已打开的预览可移入滚动。
+            if let selectedID, previewTarget == selectedID, !preview.isVisible, previewTask == nil {
+                schedulePreview(for: selectedID)
+            }
+        }
     }
 
-    private func updateDwellPreview() {
-        let enabled = isPresented && !settings.hideContents && !preview.isVisible && previewTask == nil
-        images.focus(enabled ? hoveredID ?? selectedID : nil)
+    private func cancelDwell() {
+        dwellTask?.cancel()
+        dwellTask = nil
+        pendingHoverID = nil
+    }
+
+    private func schedulePreview(for id: ClipID) {
+        dwellTask = Task { [weak self] in
+            do { try await Task.sleep(for: Self.dwellDelay) } catch { return }
+            guard !Task.isCancelled, let self, isPresented, !settings.hideContents else { return }
+            dwellTask = nil
+            if pendingHoverID == id {
+                pendingHoverID = nil
+                manualPreview = false
+                previewTarget = id
+            }
+            openPreview(for: id)
+        }
     }
 
     private func ensurePanel() -> QuickSwitcherPanel {
@@ -505,7 +545,6 @@ import LocalClipCore
     }
 
     private func dismiss() {
-        hoveredID = nil
         images.reset()
         cancelPreview()
         removeMonitors()
@@ -522,8 +561,7 @@ import LocalClipCore
     }
 
     private func openPreview(for id: ClipID) {
-        guard !settings.hideContents else { cancelPreview(); return }
-        images.focus(nil)
+        guard !settings.hideContents, let selected = items.first(where: { $0.id == id }) else { cancelPreview(); return }
         previewTask?.cancel()
         let generation = UUID()
         previewGeneration = generation
@@ -533,13 +571,32 @@ import LocalClipCore
                 if self.previewGeneration == generation { self.previewTask = nil }
             }
             do {
+                if [.image, .file, .mixed].contains(selected.kind) {
+                    let source = try await QuickSwitcherPreview(store: self.store, clock: self.clock, id: id)
+                    guard source.index.metadata.summary.outputFingerprint == selected.outputFingerprint else {
+                        throw StoreError.stalePreview
+                    }
+                    let first = try await source.load(0, maxPixelSize: self.preview.previewPixelSize(parent: self.window))
+                    let current = try await source.validate()
+                    guard !Task.isCancelled, self.previewGeneration == generation else { return }
+                    guard self.isPresented, !self.settings.hideContents, self.previewTarget == id else {
+                        self.preview.close(); return
+                    }
+                    self.preview.show(first, source: source, parent: self.window,
+                                      excludeFromSharing: self.settings.excludeFromSharing || current.excludeFromSharing)
+                    return
+                }
                 let detail = try await self.store.detail(id: id, at: self.clock.now())
+                try Task.checkCancellation()
+                guard detail.summary.outputFingerprint == selected.outputFingerprint else { throw StoreError.stalePreview }
+                let previewItems = await QuickPreview.loadPreviewItems(detail)
+                try Task.checkCancellation()
                 let latest = try await self.store.metadata(id: id, at: self.clock.now())
                 let currentSettings = try await self.store.settings()
-                let previewItems = await QuickPreview.loadPreviewItems(detail)
                 guard !Task.isCancelled, self.previewGeneration == generation else { return }
                 guard self.isPresented, !self.settings.hideContents, !currentSettings.hideContents,
-                      self.state.selectedID == id,
+                      self.previewTarget == id,
+                      latest.summary.outputFingerprint == detail.summary.outputFingerprint,
                       PinnedClipController.isVisible(latest.summary, retentionDays: currentSettings.retentionDays, at: self.clock.now()) else {
                     self.preview.close()
                     return
@@ -548,7 +605,8 @@ import LocalClipCore
                     self.preview.close()
                     return
                 }
-                self.preview.show(previewItems, clipID: id, parent: self.window, excludeFromSharing: currentSettings.excludeFromSharing)
+                self.preview.show(previewItems, clipID: id, parent: self.window,
+                                  excludeFromSharing: self.settings.excludeFromSharing || currentSettings.excludeFromSharing)
             } catch is CancellationError {
             } catch {
                 guard self.previewGeneration == generation else { return }
@@ -558,6 +616,9 @@ import LocalClipCore
     }
 
     private func cancelPreview() {
+        cancelDwell()
+        previewTarget = nil
+        manualPreview = false
         previewGeneration = UUID()
         previewTask?.cancel()
         previewTask = nil

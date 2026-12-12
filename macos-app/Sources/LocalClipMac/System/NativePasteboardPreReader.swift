@@ -1,7 +1,30 @@
-// 外部复制事件的串行读取与有界原字节队列。
+// 外部复制事件的串行读取与有界原字节队列，by AI.Coding。
 import AppKit
 import LocalClipCore
 import os
+
+/// 已声明的数据可能晚于变化计数就绪。仅在原世代内短暂保留补读机会，by AI.Coding。
+struct PasteboardReadRetries {
+    private var generation: Int?
+    private var failures = 0
+    private static let delays = [2, 6, 16, 40]
+
+    /// 系统询问或拒绝授权时不自动重复请求。私有命名板无需访问通用剪贴板。
+    static func permitted(on board: NSPasteboard) -> Bool {
+        if #available(macOS 15.4, *), board.name == .general {
+            return board.accessBehavior == .alwaysAllow
+        }
+        return true
+    }
+
+    /// 返回首次失败后的补读延迟；持续不可用时照常报告，不反复请求提供者。
+    mutating func nextDelay(for count: Int) -> DispatchTimeInterval? {
+        if generation != count { generation = count; failures = 0 }
+        guard failures < Self.delays.count else { return nil }
+        defer { failures += 1 }
+        return .milliseconds(Self.delays[failures])
+    }
+}
 
 struct PreReadEntry: Sendable {
     enum Body: Sendable {
@@ -11,13 +34,74 @@ struct PreReadEntry: Sendable {
     let epoch: UUID
     let changeCount: Int
     let capturedAt: Instant
-    let types: [[String]]
-    let declaredSources: [String]
+    var types: [[String]] = []
+    // nil 表示没有声明。冲突或非法声明保留 unknown，禁止误用前台推断。
+    var declaredSource: SourceAttribution?
     var inferredSource: SourceAttribution = .unknown
     let body: Body
+    let captureID = UUID().uuidString
+    var beforeWake = false
     var byteCount: Int64 {
         if case .payload(let payload) = body { return payload.byteCount }
         return 0
+    }
+    var isCompactText: Bool {
+        if case .payload(let payload) = body { return payload.isCompactCaptureText }
+        return false
+    }
+}
+
+/// 预读队列和异步入库队列共用短文本判定，不把多格式、富文本或文件计入扩容。
+extension ClipboardPayload {
+    var isCompactCaptureText: Bool {
+        guard items.count == 1, let item = items.first,
+              item.representations.count == 1, let value = item.representations.first else { return false }
+        return value.type == SupportedType.string && value.data.count <= 4096
+            && (item.declaredTypes.isEmpty || item.declaredTypes == [SupportedType.string])
+    }
+}
+
+/// 只记住装不下的那一代所需的字节数，不在队列外另存一份大图。
+struct PreReadBuffer: Sendable {
+    static let limit = 8
+    static let textLimit = 32
+    private static let byteLimit: Int64 = 64 * MiB
+    private(set) var entries: [PreReadEntry] = []
+    private(set) var bytes: Int64 = 0
+    private var blocked: (count: Int, required: Int64, limit: Int)?
+
+    /// 只有整个缓冲区都是短文本时才能继续读取第九条，正文仍须在 append 时复核。
+    func canRead(_ count: Int) -> Bool {
+        guard bytes < Self.byteLimit else { return false }
+        if let blocked, blocked.count == count {
+            return entries.count < blocked.limit && bytes + blocked.required <= Self.byteLimit
+        }
+        return entries.count < Self.limit || (entries.count < Self.textLimit && entries.allSatisfy(\.isCompactText))
+    }
+
+    /// 短文本最多 32 × 4 KiB；大图、文件和混合内容仍限 8 条、64 MiB。
+    mutating func append(_ entry: PreReadEntry) -> Bool {
+        let required = entry.byteCount
+        let limit = entries.count >= Self.limit && entry.isCompactText && entries.allSatisfy(\.isCompactText)
+            ? Self.textLimit : Self.limit
+        guard entries.count < limit, bytes + required <= Self.byteLimit else {
+            blocked = (entry.changeCount, required, limit)
+            return false
+        }
+        entries.append(entry)
+        bytes += required
+        blocked = nil
+        return true
+    }
+
+    mutating func consume(_ entry: PreReadEntry) {
+        guard entries.first?.changeCount == entry.changeCount else { return }
+        bytes -= entries.removeFirst().byteCount
+    }
+
+    mutating func markBeforeWake() {
+        for index in entries.indices { entries[index].beforeWake = true }
+        blocked = nil
     }
 }
 
@@ -27,23 +111,33 @@ final class NativePasteboardPreReader: @unchecked Sendable {
     private struct State: Sendable {
         var active = false
         var epoch = UUID()
+        var readSession: UInt64 = 0
         var policy = SettingsSnapshot()
         var allowPreRead = false
         var baseline = 0
         var ownReceiptCount: Int?
         var lastObservedEventCount: Int?
         var lastProcessedCount: Int?
-        var fifo: [PreReadEntry] = []
-        var fifoBytes: Int64 = 0
+        var reading: Int?
+        var blockedGeneration: Int?
+        var unhintedGeneration: Int?
+        var deliveryVerified = false
+        var unavailable = PasteboardReadRetries()
+        var fifo = PreReadBuffer()
         var mainWakePending = false
         var emptyRetryCount: Int?
         var emptyRetryStarted: ContinuousClock.Instant?
     }
 
     // These fields belong exclusively to the serial worker, including the exit fence.
+    private var acceptingHints = true
     private var sealed = false
     private var deferredGeneration: Int?
     private var waitingForSpace = false
+    // 只在串行队列上调度。空闲时仅读计数，短时加密仅由实际的新世代触发。
+    private var recoveryTimer: DispatchSourceTimer?
+    private var monitoringStarted = ContinuousClock.now
+    private var lastActivity: ContinuousClock.Instant?
 
     struct ReadStatus: Sendable {
         let fallback: Int?
@@ -55,13 +149,21 @@ final class NativePasteboardPreReader: @unchecked Sendable {
         queue.async { [weak self] in self?.handleEventOnWorkerQueue(systemHint: false) }
     }
 
+    /// 在主线程等待消费者前排入屏障。已有读取可完成，此后只允许退出流程显式核对最后一代。
+    func beginTermination() {
+        queue.async { [self] in
+            acceptingHints = false
+            cancelRecovery()
+        }
+    }
+
     /// 等串行读取和已经封存的正文就绪，主线程可在此期间继续处理界面。
     func reconcile(readLatest: Bool, seal: Bool) async -> ReadStatus {
         await withCheckedContinuation { reply in
             queue.async { [self] in
-                if readLatest && !sealed { handleEventOnWorkerQueue(systemHint: false) }
+                if readLatest && !sealed { readOnWorkerQueue(systemHint: false) }
                 if !readLatest { waitingForSpace = false }
-                if seal && !waitingForSpace { sealed = true; emptyRetryWork?.cancel() }
+                if seal && !waitingForSpace { sealed = true; cancelRecovery() }
                 reply.resume(returning: ReadStatus(fallback: deferredGeneration, needsSpace: waitingForSpace))
             }
         }
@@ -76,9 +178,6 @@ final class NativePasteboardPreReader: @unchecked Sendable {
         case entry(PreReadEntry)
     }
 
-    private static let maxBufferedEntries = 8
-    private static let maxBufferedBytes: Int64 = 64 * MiB
-
     let queue: DispatchQueue
     private let inferFrontmost: Bool
     private let boardName: String
@@ -86,7 +185,8 @@ final class NativePasteboardPreReader: @unchecked Sendable {
     private let onMainWake: @Sendable () -> Void
     private let lock = OSAllocatedUnfairLock(initialState: State())
     // 仅在 queue 上访问。
-    private var emptyRetryWork: DispatchWorkItem?
+    private var retryWork: DispatchWorkItem?
+    private var pendingUnavailable: (generation: Int, session: UInt64)?
 
     init(boardName: String, clock: any ClipClock, inferFrontmost: Bool, onMainWake: @escaping @Sendable () -> Void) {
         self.inferFrontmost = inferFrontmost
@@ -96,6 +196,7 @@ final class NativePasteboardPreReader: @unchecked Sendable {
         self.queue = DispatchQueue(label: "local.localclip.pasteboard-events", qos: .userInitiated)
     }
 
+    /// 交接策略并撤销旧会话。来源规则调整时即使仍可后台读取，也不能沿用旧授权。
     func sync(
         active: Bool,
         epoch: UUID,
@@ -103,19 +204,32 @@ final class NativePasteboardPreReader: @unchecked Sendable {
         allowPreRead: Bool,
         baseline: Int,
         ownReceiptCount: Int?,
-        discardFIFO: Bool = false
+        discardFIFO: Bool = false,
+        skipToWakeBaseline: Bool = false
     ) {
-        lock.withLock { state in
+        let changed = lock.withLock { state in
+            let wasEnabled = state.active && state.allowPreRead
+            if !wasEnabled { state.deliveryVerified = false }
             let epochChanged = state.epoch != epoch
+            if epochChanged || discardFIFO || skipToWakeBaseline || state.allowPreRead != allowPreRead
+                || state.policy.excludedBundleIDs != policy.excludedBundleIDs
+                || state.policy.pauseWhenExcludedFrontmost != policy.pauseWhenExcludedFrontmost {
+                state.readSession &+= 1
+                state.blockedGeneration = nil
+                state.unhintedGeneration = nil
+                state.unavailable = PasteboardReadRetries()
+            }
             state.active = active
             state.epoch = epoch
             state.policy = policy
             state.allowPreRead = allowPreRead
             state.baseline = baseline
             state.ownReceiptCount = ownReceiptCount
-            if epochChanged || discardFIFO || !active {
-                state.fifo.removeAll()
-                state.fifoBytes = 0
+            if epochChanged || discardFIFO || !active || skipToWakeBaseline {
+                state.reading = nil
+                if skipToWakeBaseline && !epochChanged && !discardFIFO && active {
+                    state.fifo.markBeforeWake()
+                } else { state.fifo = PreReadBuffer() }
                 state.lastProcessedCount = baseline
                 state.emptyRetryCount = nil
                 state.emptyRetryStarted = nil
@@ -126,80 +240,206 @@ final class NativePasteboardPreReader: @unchecked Sendable {
             } else if state.lastProcessedCount == nil {
                 state.lastProcessedCount = baseline
             }
+            return wasEnabled != (active && allowPreRead)
+        }
+        if changed {
+            queue.async { [weak self] in self?.updateRecoveryTimer() }
         }
     }
 
     func invalidate() {
         lock.withLock { state in
             state.active = false
+            state.reading = nil
             state.allowPreRead = false
-            state.fifo.removeAll()
-            state.fifoBytes = 0
+            state.fifo = PreReadBuffer()
             state.lastObservedEventCount = nil
             state.lastProcessedCount = nil
             state.emptyRetryCount = nil
             state.emptyRetryStarted = nil
             state.mainWakePending = false
         }
+        queue.async { [weak self] in self?.cancelRecovery() }
     }
 
     func firstEntry(matching epoch: UUID) -> PreReadEntry? {
-        lock.withLock { state in state.epoch == epoch ? state.fifo.first : nil }
+        lock.withLock { state in state.epoch == epoch ? state.fifo.entries.first : nil }
     }
 
-    func consume(_ entry: PreReadEntry) {
+    var pendingPayloads: [(id: String, payload: ClipboardPayload)] {
         lock.withLock { state in
-            guard state.epoch == entry.epoch, state.fifo.first?.changeCount == entry.changeCount else { return }
-            state.fifoBytes -= state.fifo.removeFirst().byteCount
+            state.fifo.entries.compactMap { entry in
+                guard case .payload(let payload) = entry.body else { return nil }
+                return (entry.captureID, payload)
+            }
         }
     }
 
+    /// 读取世代和缓冲区必须在同一把锁下取出，避免恰好错过正文交接。
+    var pendingGenerations: Set<Int> {
+        lock.withLock { state in
+            var counts = Set(state.fifo.entries.map(\.changeCount))
+            if let count = state.reading { counts.insert(count) }
+            return counts
+        }
+    }
+
+    /// 在请求正文前登记。若同一代因类型变动或队列满而重试，保留已有删除标记。
+    private func beginReading(_ count: Int, session: UInt64) -> Bool {
+        lock.withLock { state in
+            guard state.active, state.allowPreRead, state.readSession == session else { return false }
+            state.reading = count
+            return true
+        }
+    }
+
+    #if DEBUG
+    /// 专项测试可以阻塞或返回 false，模拟外部提供者尚未归还正文。
+    let beforeReadingBody = OSAllocatedUnfairLock<(@Sendable () -> Bool)?>(initialState: nil)
+
+    func bufferForTesting(_ snapshots: [ClipboardSnapshot]) {
+        lock.withLock { state in
+            for snapshot in snapshots {
+                let entry = PreReadEntry(epoch: state.epoch, changeCount: snapshot.changeCount,
+                                         capturedAt: snapshot.capturedAt, types: snapshot.payload.items.map(\.declaredTypes),
+                                         body: .payload(snapshot.payload))
+                precondition(state.fifo.append(entry))
+                state.lastProcessedCount = entry.changeCount
+            }
+        }
+    }
+    #endif
+
+    func consume(_ entry: PreReadEntry) {
+        let resume = lock.withLock { state -> Bool in
+            guard state.epoch == entry.epoch else { return false }
+            state.fifo.consume(entry)
+            // 慢写入可能一直占着准备队列。首个可用空位就补读，不能等所有旧条目排空。
+            guard let blocked = state.blockedGeneration, state.fifo.canRead(blocked) else { return false }
+            state.blockedGeneration = nil
+            return true
+        }
+        if resume { queue.async { [weak self] in self?.handleEventOnWorkerQueue(systemHint: false) } }
+    }
+
     var hasEntries: Bool {
-        lock.withLock { !$0.fifo.isEmpty }
+        lock.withLock { !$0.fifo.entries.isEmpty }
     }
 
     var lastObservedEventCount: Int? {
         lock.withLock { $0.lastObservedEventCount }
     }
 
+    /// 补读先于提示入队时仍可检测订阅失效，不把自行取得的计数当成真实回调。
+    var unhintedGeneration: Int? { lock.withLock { $0.unhintedGeneration } }
+
+    /// 没有前台排除检查、暂停或退出限制时才在工作队列核对计数，避免占用主线程。
+    private func updateRecoveryTimer() {
+        dispatchPrecondition(condition: .onQueue(queue))
+        guard acceptingHints, !sealed, !boardName.isEmpty, lock.withLock({ $0.active && $0.allowPreRead })
+        else { cancelRecovery(); return }
+        guard recoveryTimer == nil else { return }
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.setEventHandler { [weak self] in self?.recoverMissedChange() }
+        recoveryTimer = timer
+        monitoringStarted = .now
+        armRecoveryTimer()
+        timer.activate()
+    }
+
+    /// 重复通知、空板和无关剪贴板不延长加密窗口。
+    private func armRecoveryTimer() {
+        let now = ContinuousClock.now
+        let age = lastActivity?.duration(to: now) ?? .seconds(1)
+        let delay: Int
+        if age < .milliseconds(48) { delay = 5 }
+        else if age < .milliseconds(200) { delay = 15 }
+        // 注册成功不等于能收到通知。启动和恢复时先保护首批写入，仅在实际变化与提示吻合后放宽。
+        else if lock.withLock({ $0.deliveryVerified }) { delay = 80 }
+        else { delay = monitoringStarted.duration(to: now) < .milliseconds(500) ? 8 : 24 }
+        recoveryTimer?.schedule(deadline: .now() + .milliseconds(delay), leeway: .milliseconds(delay == 80 ? 5 : 1))
+    }
+
+    /// 定时核对只弥补系统提示空洞。没有变化时不打开项目、不发主线程任务。
+    private func recoverMissedChange() {
+        guard acceptingHints, !sealed, lock.withLock({ $0.active && $0.allowPreRead })
+        else { cancelRecovery(); return }
+        let count = NSPasteboard(name: .init(boardName)).changeCount
+        let unread = lock.withLock { state in
+            count != state.baseline && count != state.lastProcessedCount && count != state.blockedGeneration
+                && count != state.ownReceiptCount && count != state.emptyRetryCount
+        }
+        if unread { handleEventOnWorkerQueue(systemHint: false) }
+        armRecoveryTimer()
+    }
+
+    private func cancelRecovery() {
+        recoveryTimer?.cancel()
+        recoveryTimer = nil
+        lastActivity = nil
+        retryWork?.cancel()
+        retryWork = nil
+        pendingUnavailable = nil
+    }
+
     func markMainWakeHandled() {
         lock.withLock { $0.mainWakePending = false }
     }
 
+    /// 系统提示、延迟补读和策略刷新均受退出屏障控制。
     func handleEventOnWorkerQueue(systemHint: Bool = true) {
+        dispatchPrecondition(condition: .onQueue(queue))
+        guard acceptingHints else { return }
+        readOnWorkerQueue(systemHint: systemHint)
+    }
+
+    /// 只在串行队列调用。退出收尾不再追逐持续到达的新世代。
+    private func readOnWorkerQueue(systemHint: Bool) {
         guard !sealed else { return }
         waitingForSpace = false
         dispatchPrecondition(condition: .onQueue(queue))
-        emptyRetryWork?.cancel()
-        emptyRetryWork = nil
 
         let board = NSPasteboard(name: .init(boardName))
         var processedInWave = 0
 
-        while processedInWave < Self.maxBufferedEntries {
+        while processedInWave < (acceptingHints ? PreReadBuffer.limit : 1) {
+            let currentCount = board.changeCount
+            let observedHint = systemHint && processedInWave == 0
             let snapshot = lock.withLock { state in
-                (
+                if state.active && observedHint {
+                    state.lastObservedEventCount = currentCount
+                    if state.unhintedGeneration == currentCount {
+                        state.deliveryVerified = true
+                        state.unhintedGeneration = nil
+                    }
+                }
+                let canRead = state.fifo.canRead(currentCount)
+                // 记录阻塞和判断容量必须与消费共用临界区，避免释放空位后才登记等待。
+                state.blockedGeneration = canRead ? nil : currentCount
+                return (
                     active: state.active,
                     epoch: state.epoch,
+                    readSession: state.readSession,
                     policy: state.policy,
                     allowPreRead: state.allowPreRead,
                     baseline: state.baseline,
                     ownReceiptCount: state.ownReceiptCount,
                     lastProcessedCount: state.lastProcessedCount,
-                    fifoCount: state.fifo.count,
-                    fifoBytes: state.fifoBytes
+                    hasEntries: !state.fifo.entries.isEmpty,
+                    canRead: canRead
                 )
             }
             guard snapshot.active else { return }
 
-            let currentCount = board.changeCount
-            lock.withLock { state in
-                guard state.active, state.epoch == snapshot.epoch else { return }
-                if systemHint { state.lastObservedEventCount = currentCount }
-            }
+            // 保底核对、重复提示、主线程对账都不能提前耗尽同一代提供者的重试预算。
+            if acceptingHints, let pendingUnavailable, pendingUnavailable.generation == currentCount,
+               pendingUnavailable.session == snapshot.readSession { return }
+            retryWork?.cancel()
+            retryWork = nil
+            pendingUnavailable = nil
 
             if currentCount == snapshot.baseline || currentCount == snapshot.lastProcessedCount {
-                if systemHint && snapshot.fifoCount > 0 { scheduleMainWake() }
+                if systemHint && snapshot.hasEntries { scheduleMainWake() }
                 return
             }
             // 未满足后台抢读前提（暂停、容量满、或开启排除应用前台暂停）时绝不读正文，交回主线程原通路。
@@ -217,13 +457,13 @@ final class NativePasteboardPreReader: @unchecked Sendable {
                 return
             }
 
-            guard snapshot.fifoCount < Self.maxBufferedEntries, snapshot.fifoBytes < Self.maxBufferedBytes else {
+            guard snapshot.canRead else {
                 waitingForSpace = true
                 scheduleMainWake()
                 return
             }
 
-            switch readOneGeneration(board: board, epoch: snapshot.epoch) {
+            switch readOneGeneration(board: board, epoch: snapshot.epoch, readSession: snapshot.readSession) {
             case .noChange, .invalidated:
                 return
             case .changedDuringRead:
@@ -232,7 +472,7 @@ final class NativePasteboardPreReader: @unchecked Sendable {
             case .deferToMain(let count):
                 deferredGeneration = count
                 lock.withLock { state in
-                    guard state.active, state.epoch == snapshot.epoch else { return }
+                    guard state.active, state.readSession == snapshot.readSession else { return }
                     state.lastProcessedCount = count
                     state.emptyRetryCount = nil
                     state.emptyRetryStarted = nil
@@ -243,36 +483,49 @@ final class NativePasteboardPreReader: @unchecked Sendable {
                 scheduleEmptyRetry(for: count, epoch: snapshot.epoch)
                 return
             case .entry(let entry):
+                if case .skipped(.accessUnavailable) = entry.body, acceptingHints, PasteboardReadRetries.permitted(on: board),
+                   let delay = lock.withLock({ state -> DispatchTimeInterval? in
+                       guard state.readSession == snapshot.readSession else { return nil }
+                       return state.unavailable.nextDelay(for: entry.changeCount)
+                   }) {
+                    pendingUnavailable = (entry.changeCount, snapshot.readSession)
+                    scheduleRetry(after: delay)
+                    return
+                }
                 let stored = lock.withLock { state -> Bool in
-                    guard state.active, state.epoch == snapshot.epoch else { return false }
+                    guard state.active, state.allowPreRead, state.readSession == snapshot.readSession else { return true }
                     if entry.changeCount == state.baseline || entry.changeCount == state.lastProcessedCount {
                         return true
                     }
-                    guard state.fifo.count < Self.maxBufferedEntries,
-                          state.fifoBytes + entry.byteCount <= Self.maxBufferedBytes else {
+                    guard state.fifo.append(entry) else {
+                        state.blockedGeneration = entry.changeCount
                         return false
                     }
-                    state.fifo.append(entry)
-                    state.fifoBytes += entry.byteCount
+                    state.reading = nil
                     state.lastProcessedCount = entry.changeCount
+                    state.deliveryVerified = state.lastObservedEventCount == entry.changeCount
+                    state.unhintedGeneration = state.deliveryVerified ? nil : entry.changeCount
                     state.emptyRetryCount = nil
                     state.emptyRetryStarted = nil
                     return true
                 }
                 scheduleMainWake()
                 guard stored else { waitingForSpace = true; return }
+                lastActivity = .now
+                armRecoveryTimer()
                 processedInWave += 1
                 if board.changeCount == entry.changeCount { return }
             }
         }
     }
 
-    private func readOneGeneration(board: NSPasteboard, epoch: UUID) -> WorkerReadResult {
+    /// 读取每一代时按最新会话复核来源和类型，并在正文 IPC 前登记删除凭据。
+    private func readOneGeneration(board: NSPasteboard, epoch: UUID, readSession: UInt64) -> WorkerReadResult {
         for _ in 0..<3 {
             let control = lock.withLock { state in
                 (
                     active: state.active,
-                    epoch: state.epoch,
+                    readSession: state.readSession,
                     policy: state.policy,
                     allowPreRead: state.allowPreRead,
                     baseline: state.baseline,
@@ -282,7 +535,7 @@ final class NativePasteboardPreReader: @unchecked Sendable {
             }
             let now = clock.now()
             guard control.active,
-                  control.epoch == epoch,
+                  control.readSession == readSession,
                   control.allowPreRead,
                   control.policy.captureEnabled,
                   (control.policy.pauseUntil ?? 0) <= now else {
@@ -298,7 +551,8 @@ final class NativePasteboardPreReader: @unchecked Sendable {
             }
 
             guard let items = board.pasteboardItems else {
-                return .deferToMain(before)
+                guard board.changeCount == before else { continue }
+                return .entry(.init(epoch: epoch, changeCount: before, capturedAt: now, body: .skipped(.accessUnavailable)))
             }
             let actualTypes = items.map { $0.types.map(\.rawValue) }
             guard board.changeCount == before else { continue }
@@ -314,27 +568,27 @@ final class NativePasteboardPreReader: @unchecked Sendable {
                 guard board.changeCount == before else { continue }
                 if reason == .paused { return .invalidated }
                 return .entry(.init(epoch: epoch, changeCount: before, capturedAt: clock.now(),
-                                    types: actualTypes, declaredSources: [], body: .skipped(reason)))
+                                    body: .skipped(reason)))
             }
 
             // 2. 项目数量上限与主通路保持一致。
             guard actualTypes.count <= 32 else {
                 guard board.changeCount == before else { continue }
                 return .entry(.init(epoch: epoch, changeCount: before, capturedAt: clock.now(),
-                                    types: actualTypes, declaredSources: [], body: .skipped(.tooLarge)))
+                                    body: .skipped(.tooLarge)))
             }
 
             // 3. 仅读取协作来源标记，再执行来源排除判定（仍零正文读取）。
             var sources: [String] = []
             for (index, list) in actualTypes.enumerated() where list.contains("org.nspasteboard.source") {
-                guard isStillValid(epoch: epoch, at: clock.now()) else { return .invalidated }
+                guard isStillValid(readSession: readSession, at: clock.now()) else { return .invalidated }
                 guard board.changeCount == before else { break }
-                if let data = items[index].data(forType: .init("org.nspasteboard.source")),
-                   let text = String(data: data, encoding: .utf8) {
-                    sources.append(text)
-                } else {
-                    sources.append("")
+                let data = items[index].data(forType: .init("org.nspasteboard.source"))
+                guard board.changeCount == before else { break }
+                guard let declaration = PasteboardBody.sourceDeclaration(data) else {
+                    return .entry(.init(epoch: epoch, changeCount: before, capturedAt: clock.now(), body: .skipped(.tooLarge)))
                 }
+                sources.append(declaration)
             }
             guard board.changeCount == before else { continue }
             let declaredSource = SourceAttribution.declared(sources)
@@ -342,19 +596,14 @@ final class NativePasteboardPreReader: @unchecked Sendable {
                 guard board.changeCount == before else { continue }
                 if reason == .paused { return .invalidated }
                 return .entry(.init(epoch: epoch, changeCount: before, capturedAt: clock.now(),
-                                    types: actualTypes, declaredSources: sources, body: .skipped(reason)))
+                                    body: .skipped(reason)))
             }
 
-            let app = inferFrontmost && sources.isEmpty ? NSWorkspace.shared.frontmostApplication : nil
-            let inferred: SourceAttribution
-            if let app, !app.isTerminated, app.processIdentifier != ProcessInfo.processInfo.processIdentifier,
-               let id = app.bundleIdentifier, id != Bundle.main.bundleIdentifier {
-                inferred = .init(bundleID: id, name: app.localizedName ?? id, basis: "frontmost")
-            } else {
-                inferred = .unknown
-            }
             // 4. 全部预检通过后复用 readApproved 校验全部类型、世代并读取所有支持表示原字节。
-            guard isStillValid(epoch: epoch, at: clock.now()) else { return .invalidated }
+            guard beginReading(before, session: readSession) else { return .invalidated }
+            #if DEBUG
+            let available = beforeReadingBody.withLock { $0 }?() ?? true
+            #endif
             var currentItems = items
             let body = PasteboardBody.readApproved(
                 types: actualTypes,
@@ -366,29 +615,42 @@ final class NativePasteboardPreReader: @unchecked Sendable {
                     return refreshed.map { $0.types.map(\.rawValue) }
                 },
                 data: { [weak self] index, type in
-                    guard let self, self.isStillValid(epoch: epoch, at: self.clock.now()) else { return nil }
+                    guard let self, self.isStillValid(readSession: readSession, at: self.clock.now()) else { return nil }
+                    #if DEBUG
+                    if !available { return nil }
+                    #endif
                     guard currentItems.indices.contains(index) else { return nil }
                     return currentItems[index].data(forType: .init(type))
                 }
             )
-            guard isStillValid(epoch: epoch, at: clock.now()) else { return .invalidated }
+            guard isStillValid(readSession: readSession, at: clock.now()) else { return .invalidated }
             switch body {
             case .failure(let reason):
                 if reason == .changedDuringRead || board.changeCount != before { continue }
                 return .entry(.init(epoch: epoch, changeCount: before, capturedAt: clock.now(),
-                                    types: actualTypes, declaredSources: sources, body: .skipped(reason)))
+                                    body: .skipped(reason)))
             case .payload(let payload):
-                return .entry(.init(epoch: epoch, changeCount: before, capturedAt: clock.now(),
-                                    types: actualTypes, declaredSources: sources, inferredSource: inferred, body: .payload(payload)))
+                // 展示用身份查询不阻塞本代正文的固定。期间若被覆盖则放弃推断，保留已完成的内容。
+                let captured = clock.now()
+                var inferred = SourceAttribution.unknown
+                if inferFrontmost, sources.isEmpty, board.changeCount == before,
+                   let app = NSWorkspace.shared.frontmostApplication, !app.isTerminated,
+                   app.processIdentifier != ProcessInfo.processInfo.processIdentifier,
+                   let id = app.bundleIdentifier, id != Bundle.main.bundleIdentifier, board.changeCount == before {
+                    inferred = .init(bundleID: id, name: app.localizedName ?? id, basis: "frontmost")
+                }
+                return .entry(.init(epoch: epoch, changeCount: before, capturedAt: captured,
+                                    types: actualTypes, declaredSource: sources.isEmpty ? nil : declaredSource,
+                                    inferredSource: inferred, body: .payload(payload)))
             }
         }
         return .changedDuringRead
     }
 
-    private func isStillValid(epoch: UUID, at now: Instant) -> Bool {
+    private func isStillValid(readSession: UInt64, at now: Instant) -> Bool {
         lock.withLock { state in
             state.active
-                && state.epoch == epoch
+                && state.readSession == readSession
                 && state.allowPreRead
                 && state.policy.captureEnabled
                 && (state.policy.pauseUntil ?? 0) <= now
@@ -397,6 +659,7 @@ final class NativePasteboardPreReader: @unchecked Sendable {
 
     private func scheduleEmptyRetry(for count: Int, epoch: UUID) {
         dispatchPrecondition(condition: .onQueue(queue))
+        guard acceptingHints else { return }
         let delay: DispatchTimeInterval? = lock.withLock { state in
             guard state.active, state.epoch == epoch, state.allowPreRead else { return nil }
             let now = ContinuousClock.now
@@ -408,15 +671,25 @@ final class NativePasteboardPreReader: @unchecked Sendable {
             let age = started.duration(to: now)
             // clearContents 先于 writeObjects 到达时在后台短窗口补读，持续空板 1 秒后停止，不提高空闲轮询。
             guard age < .seconds(1) else { return nil }
+            // 初次唤醒常落在 clear 与 write 之间。优先抢回首条，避免下一次快速复制覆盖。
+            if age < .milliseconds(3) { return .milliseconds(1) }
             if age < .milliseconds(20) { return .milliseconds(4) }
             if age < .milliseconds(100) { return .milliseconds(10) }
             return .milliseconds(24)
         }
         guard let delay else { return }
+        scheduleRetry(after: delay)
+    }
+
+    /// 每次从计数、类型、隐私与来源预检重新开始，不沿用读取许可或部分正文。
+    private func scheduleRetry(after delay: DispatchTimeInterval) {
         let work = DispatchWorkItem { [weak self] in
-            self?.handleEventOnWorkerQueue(systemHint: false)
+            guard let self else { return }
+            self.pendingUnavailable = nil
+            self.retryWork = nil
+            self.handleEventOnWorkerQueue(systemHint: false)
         }
-        emptyRetryWork = work
+        retryWork = work
         queue.asyncAfter(deadline: .now() + delay, execute: work)
     }
 

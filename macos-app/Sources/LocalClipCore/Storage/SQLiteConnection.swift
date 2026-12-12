@@ -36,8 +36,13 @@ final class SQLiteConnection {
     func close() throws {
         if let handle { guard sqlite3_close(handle) == SQLITE_OK else { throw StoreError.ioFailure }; self.handle = nil }
     }
+    /// 仅在搜索专用连接启用。同步 SQLite 回调沿用当前 Swift 任务，写事务不安装中断器。
+    func enableSearchCancellation() {
+        sqlite3_progress_handler(handle, 2048, { _ in Task.isCancelled ? 1 : 0 }, nil)
+    }
     /// 查询不输出 SQL 或正文，错误仅用类别表示。
     private func check(_ result: Int32) throws {
+        if result == SQLITE_INTERRUPT && Task.isCancelled { throw CancellationError() }
         if result == SQLITE_FULL { throw StoreError.diskFull }
         // 无效数据库文件也属于完整性失败；权限和读写错误保留各自类别，by AI.Coding。
         if result == SQLITE_CORRUPT || result == SQLITE_NOTADB { throw StoreError.corruptPayload }
@@ -69,14 +74,19 @@ final class SQLiteConnection {
     func run(_ sql: String, _ values: [SQLValue] = []) throws { try statement(sql, values) { try check(sqlite3_step($0)) } }
     /// 读取轻量行；调用方选择是否包含 BLOB。
     func rows(_ sql: String, _ values: [SQLValue] = []) throws -> [[String: SQLValue]] {
+        try mapRows(sql, values) { $0 }
+    }
+    /// 批量查询边读取边映射，避免先常驻一份全表行字典再转换成值对象。
+    func mapRows<T>(_ sql: String, _ values: [SQLValue], transform: ([String: SQLValue]) throws -> T) throws -> [T] {
         try statement(sql, values) { stmt in
-            var rows: [[String: SQLValue]] = []
+            var rows: [T] = []
+            let names = (0..<sqlite3_column_count(stmt)).map { String(cString: sqlite3_column_name(stmt, $0)) }
             while true {
                 let code = sqlite3_step(stmt); try check(code)
                 if code == SQLITE_DONE { break }
                 var row: [String: SQLValue] = [:]
                 for column in 0..<sqlite3_column_count(stmt) {
-                    let name = String(cString: sqlite3_column_name(stmt, column))
+                    let name = names[Int(column)]
                     switch sqlite3_column_type(stmt, column) {
                     case SQLITE_INTEGER: row[name] = .integer(sqlite3_column_int64(stmt, column))
                     case SQLITE_BLOB:
@@ -88,7 +98,7 @@ final class SQLiteConnection {
                     default: row[name] = .null
                     }
                 }
-                rows.append(row)
+                rows.append(try transform(row))
             }
             return rows
         }

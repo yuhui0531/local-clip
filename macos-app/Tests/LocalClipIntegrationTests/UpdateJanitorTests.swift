@@ -1,6 +1,7 @@
 // 更新会话补偿清理：全部使用临时目录与合成应用，不触碰真实安装、缓存或历史，by AI.Coding。
 import Foundation
 import Testing
+import LocalClipCore
 @testable import LocalClipUpdateKit
 @testable import LocalClipMac
 
@@ -379,6 +380,121 @@ struct UpdateJanitorTests {
         await checker.maintain()
         #expect(await cleanupGate.entered)
     }
+
+    @MainActor @Test(.timeLimit(.minutes(1))) func disablingAutomaticUpdatesDuringMaintenanceSuppressesRequest() async throws {
+        let fixture = try Fixture(); defer { fixture.cleanUp() }
+        let suite = "LocalClip.UpdateTests." + UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let gate = UpdateMaintenanceGate()
+        var requests = 0
+        let checker = UpdateChecker(defaults: defaults, fetch: { _ in
+            requests += 1; throw URLError(.notConnectedToInternet)
+        }, locations: fixture.locations, cleanup: { _, _ in await gate.pause() })
+        let maintenance = Task { await checker.maintain() }
+        await gate.waitForEntry()
+        let checking = Task { await checker.check(manual: false) }
+        while !checker.checking { await Task.yield() }
+        checker.automaticUpdatesChanged(enabled: false)
+        await gate.release(); await maintenance.value; await checking.value
+        #expect(requests == 0 && !checker.checking)
+        #expect(defaults.object(forKey: "lastUpdateCheck") == nil)
+    }
+
+    #if DEBUG
+    /// 安装器已经输出成功结果却来不及保存终态。补记只针对本次更新，双构建证据不符时仍拒绝启动。
+    @MainActor @Test(arguments: [100, 99])
+    func abandonedHelperRequiresVerifiedBothGenerations(_ backupBuild: Int) async throws {
+        let root = URL(fileURLWithPath: "/private/tmp/localclip-abandoned-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let env = ["LOCALCLIP_UPDATER_TEST_ROOT": root.path]
+        let locations = try UpdateLocations.current(environment: env)
+        let download = locations.updatesCache.appendingPathComponent(UUID().uuidString)
+        let target = root.appendingPathComponent("Applications/LocalClip.app")
+        let session = UpdateSessionRecord(id: ".LocalClip-update-" + UUID().uuidString, sourceBuild: 100,
+            targetBuild: 101, target: target, download: download, phase: .awaitingReceipt)
+        let workspace = try #require(session.workspace)
+        try Fixture.app(target, build: 101)
+        try Fixture.app(workspace.appendingPathComponent("candidate/LocalClip.app"), build: backupBuild)
+        try FileManager.default.createDirectory(at: download, withIntermediateDirectories: true)
+        try UpdateSessionStore.save(session, in: locations)
+        let receipt = download.appendingPathComponent("startup-ok")
+        let work = Task {
+            try await UpdateInstaller.confirmStartup(arguments: ["app", "--localclip-update-receipt", receipt.path],
+                environment: env, build: "101", timeout: .seconds(2))
+        }
+        defer { work.cancel() }
+        let deadline = ContinuousClock.now + .seconds(5)
+        while !FileManager.default.fileExists(atPath: receipt.path), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(try String(contentsOf: receipt, encoding: .utf8) == "101")
+        try Data("更新成功".utf8).write(to: download.appendingPathComponent("result.txt"), options: .atomic)
+        if backupBuild == 100 {
+            try await work.value
+            #expect(UpdateSessionStore.load(session.id, in: locations)?.phase == .succeeded)
+        } else {
+            do { try await work.value; Issue.record("旧构建不符时不能补记成功") } catch is UpdateFailure {}
+            #expect(UpdateSessionStore.load(session.id, in: locations)?.phase == .awaitingReceipt)
+        }
+        #expect(FileManager.default.fileExists(atPath: workspace.path))
+        #expect(FileManager.default.fileExists(atPath: receipt.path))
+    }
+
+    /// 仅操作合成会话和假剪贴板，写出回执后仍需等待本次安装器对构建号的确认。
+    @MainActor @Test(arguments: ["ordinary", "unwritable", "timeout", "rollback", "success"])
+    func monitoringRequiresConfirmedUpdate(_ scenario: String) async throws {
+        let root = URL(fileURLWithPath: "/private/tmp/localclip-receipt-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let env = ["LOCALCLIP_UPDATER_TEST_ROOT": root.path]
+        let locations = try UpdateLocations.current(environment: env)
+        let download = locations.updatesCache.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: download, withIntermediateDirectories: true)
+        let receipt = download.appendingPathComponent("startup-ok")
+        let arguments = scenario == "ordinary" ? ["app"] : ["app", "--localclip-update-receipt", receipt.path]
+        var session = UpdateSessionRecord(id: ".LocalClip-update-" + UUID().uuidString, sourceBuild: 100, targetBuild: 101,
+                                          target: nil, download: download, phase: .awaitingReceipt)
+        try UpdateSessionStore.save(session, in: locations)
+        if scenario == "unwritable" { try FileManager.default.createDirectory(at: receipt, withIntermediateDirectories: false) }
+        let store = try HistoryStore(location: locations.data), raw = RawBoard()
+        let capture = CaptureCoordinator(board: MacPasteboardClient(access: raw), store: store)
+        defer { capture.stop() }
+        capture.beforeMonitoring = {
+            try await UpdateInstaller.confirmStartup(arguments: arguments, environment: env, build: "101",
+                timeout: scenario == "timeout" ? .zero : .seconds(10))
+        }
+        let work = Task { try await capture.start() }
+        if scenario == "rollback" || scenario == "success" {
+            let deadline = ContinuousClock.now + .seconds(10)
+            while !FileManager.default.fileExists(atPath: receipt.path), ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            #expect(try String(contentsOf: receipt, encoding: .utf8) == "101")
+            raw.user("waiting")
+            try await Task.sleep(for: .milliseconds(120))
+            #expect(raw.reads.isEmpty)
+            session.phase = scenario == "success" ? .succeeded : .rollingBack
+            session.download = nil
+            try UpdateSessionStore.save(session, in: locations)
+        }
+        if scenario == "ordinary" || scenario == "success" {
+            try await work.value
+            raw.user("ready")
+            let deadline = ContinuousClock.now + .seconds(5)
+            while raw.reads.isEmpty, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+            #expect(!raw.reads.isEmpty)
+            if scenario == "ordinary" { #expect(!FileManager.default.fileExists(atPath: receipt.path)) }
+        } else {
+            do { try await work.value; Issue.record("未确认成功时启动了采集") } catch is UpdateFailure {}
+            raw.user("failed")
+            try await Task.sleep(for: .milliseconds(120))
+            #expect(raw.reads.isEmpty)
+            #expect(try await store.search(.init()).items.isEmpty)
+        }
+    }
+    #endif
 
     /// 设置页也显示手动检查状态；读过该状态不能覆盖成旧安装结果或误标旧结果已读。
     @MainActor @Test func markingCheckStatusPreservesManualResult() async throws {

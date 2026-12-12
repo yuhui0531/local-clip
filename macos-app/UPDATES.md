@@ -1,6 +1,6 @@
 # LocalClip updates
 
-LocalClip downloads new releases when the existing automatic-update preference is enabled. Manual checks also download available updates. Downloaded archives survive restart and are reverified before use. Only **安装并重启** starts the installer; ordinary quit never installs.
+LocalClip downloads new releases when automatic updates are enabled. A manual check can find a newer version even when an update is ready to install. The ready package remains available until a newer download passes verification. Downloaded archives survive restart and are reverified before use. Only **安装并重启** starts the installer. Ordinary quit never installs.
 
 The updater uses an Ed25519-signed `update.json` plus a raw 64-byte `update.sig`, with a SHA-256 digest and byte count for the versioned ZIP. This signing key is independent of Apple Developer ID. The installed app pins the public key in `LocalClipUpdatePublicKey`. Ad-hoc code signatures are supported; Gatekeeper and Accessibility permissions are not bypassed.
 
@@ -14,7 +14,7 @@ gh secret set LOCALCLIP_UPDATE_PRIVATE_KEY --repo yuhui0531/local-clip < macos-a
 
 Do not regenerate the key after distributing an update-enabled app. Losing the key prevents signing future updates for those installations. Key rotation is not implemented.
 
-The release workflow builds and signs the helper, packages the final ZIP, then generates `update.json` and `update.sig`. Missing or mismatched keys stop publication. Version and build numbers must both increase. The first updater-enabled version still requires one manual installation by existing users.
+The release workflow builds and signs the helper, packages the final ZIP, then generates `update.json` and `update.sig`. Missing or mismatched keys stop publication. Before marking a release as latest, the workflow compares its version and build number with the latest stable update manifest. Both must increase. Missing or unreadable metadata for an existing stable release blocks publication. The first updater-enabled version still requires one manual installation by existing users.
 
 For a local package:
 
@@ -29,7 +29,7 @@ LOCALCLIP_UPDATE_PRIVATE_KEY="$(cat macos-app/.update-signing/private-key)" bash
 - Invalid signatures, checksums, versions, architectures, or bundle identities stop before replacement.
 - The helper preflights the destination before the running app exits. Read-only volumes, unwritable directories, and insufficient space fail without privilege escalation.
 - After exit, the helper takes the same storage lock as the app, snapshots the full local data directory, and atomically exchanges the app bundles. No fallback deletes the old app first.
-- The new app acknowledges readiness only after store recovery succeeds. Launch failure or missing readiness within 45 seconds stops the new process before restoring the snapshot and old app. If another instance holds the storage lock or a process cannot be stopped, recovery stops and retains both generations rather than overwriting live data.
+- After store recovery, the new app writes a startup receipt and waits for the helper to confirm that build before it starts monitoring clipboard changes or accepts user edits. Ordinary launches skip this handshake. A launch failure or a missing receipt after 45 seconds causes the helper to stop the new process before restoring the snapshot and old app. If another instance holds the storage lock or a process cannot be stopped, recovery stops and retains both generations.
 - Each attempt writes a session record to `~/Library/Application Support/LocalClip-UpdateSessions/<id>.json` before creating any workspace, and holds a per-session lock for the helper's lifetime. Phases (`preparing`, `ready`, `snapshotting`, `swapping`, `awaitingReceipt`, `succeeded`, `rollingBack`, `rolledBack`, `rescueRequired`, `abortedBeforeSwap`) are persisted atomically; `swapping` is written before the bundle exchange.
 - Cleanup runs only for an unlocked session whose terminal state is confirmed by disk evidence (installed and candidate bundle build numbers), never from names, age, PIDs, or missing markers. Items are first renamed exclusively inside their own parent and their inode re-checked before removal. Cleanup failures only add warnings ("部分临时文件未清理"); they never change a success into a failure or trigger rollback.
   - Success: the session is marked `succeeded` first; then the download and the workspace holding the old app are removed.

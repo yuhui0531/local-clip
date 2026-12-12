@@ -231,6 +231,7 @@ import LocalClipCore
             if settings.hideContents && !oldValue.hideContents {
                 showingDetail = false; invalidateDetail(); cancelImageText()
             }
+            if settings.hideContents != oldValue.hideContents || settings.retentionDays != oldValue.retentionDays { refreshQueuePreview() }
             if settings.imageTextSearchSince != oldValue.imageTextSearchSince || settings.hideContents != oldValue.hideContents { syncImageTextIndex() }
         }
     }
@@ -258,6 +259,7 @@ import LocalClipCore
         else if showingFilters { showingFilters = false }
         else if showingStatusDetail { showingStatusDetail = false }
         else if showingDetail { showingDetail = false }
+        else if listState.queryStatus.collecting { cancelBulkSelection() }
         else if !queryState.literal.isEmpty { queryState.literal = ""; searchChanged(); focusResults?() }
         else { return true }
         return false
@@ -343,9 +345,36 @@ import LocalClipCore
     #if DEBUG
     /// 静默测试在结果产生后控制回写时机，发布版本不包含此钩子，by AI.Coding。
     var queryResultForTesting: (() async -> Void)?
+    var bulkRequestForTesting: (() async -> Void)?
     #endif
     private var queryPending = false
-    private var activeSearchSignature: String?
+    /// 输入身份不随时钟推进。已发布请求保留解析后的绝对日期，所有续页只换游标和页长。
+    private struct SearchInput: Equatable {
+        let literal: String
+        let favorites: Bool
+        let kind: ClipKind?
+        let categories: Set<String>
+        let source: String?
+        let from: Date?
+        let until: Date?
+    }
+    private var currentInput: SearchInput {
+        .init(literal: query, favorites: favorites, kind: kind, categories: activeCategories, source: sourceFilter,
+              from: dateFilterEnabled ? dateFrom : nil, until: dateFilterEnabled ? dateUntil : nil)
+    }
+    private var activeInput: SearchInput?
+    private var locatedInput: SearchInput?
+    private var publishedSearch: (input: SearchInput, request: SearchRequest)?
+    private var resultsMatchInput: Bool {
+        guard !listState.queryStatus.switching, !listState.queryStatus.failed else { return false }
+        guard let publishedSearch else {
+            // 尚未打开历史时允许调用方直接指定记录，界面没有可用的旧选择。
+            return !started && !queryPending && items.isEmpty && query.isEmpty
+        }
+        return publishedSearch.input == currentInput
+    }
+    /// 同一查询的普通预取不阻塞现有卡片。换范围与跨页收集期间不提交旧选择。
+    var canActOnResults: Bool { resultsMatchInput && !listState.queryStatus.collecting && (publishedSearch == nil || !items.isEmpty) }
     private var delayedLoading: Task<Void, Never>?
     var historyBusy: Bool { queryPending || paging != nil || loading }
     private var detailing: Task<Void, Never>?
@@ -365,6 +394,8 @@ import LocalClipCore
     @Published public private(set) var canUndoDeletion = false
     public var canUndoFromSearch: Bool { recordUndoQuery != nil && recordUndoQuery == query }
     private var pendingSettingsEdits: [(inout SettingsSnapshot) -> Void] = []
+    // 随下一批设置保存一起消费，连续点击清除只需一次事务。
+    private var pendingImageTextClear = false
     // 编辑sheet跟随父面板显示，隐藏期间仅保留草稿，不留下独立可见窗口，by AI.Coding。
     @Published public private(set) var panelVisible = true
     private(set) var hiddenChanges = false
@@ -436,7 +467,12 @@ import LocalClipCore
             for await event in stream {
                 guard let self, !Task.isCancelled else { return }
                 // 新图片提交后在后台识别，不阻塞采集与查询；索引自身的写入只会命中运行中的任务而不重启。
-                if case .changed = event { self.syncImageTextIndex() }
+                if case .changed = event {
+                    self.syncImageTextIndex(); self.refreshQueuePreview()
+                    if self.listState.queryStatus.collecting {
+                        self.cancelBulkSelection(); self.message = "历史已变化，请重新选择"
+                    }
+                }
                 if case .derived = event {
                     if self.settingsVisible { await self.refreshUsage() }
                     continue
@@ -462,7 +498,7 @@ import LocalClipCore
                 self.refresh()
                 let metadata = self.prepareEventMetadata()
                 do {
-                    try await metadata.value; self.reconcileSelection()
+                    try await metadata.value
                     if self.showingFilters { self.requestSourceSuggestions() }
                     if self.settingsVisible { await self.searching?.value; await self.refreshUsage() }
                 }
@@ -539,6 +575,7 @@ import LocalClipCore
         thumbnailCleanup?.cancel(); thumbnailCleanup = nil
         hiddenRefresh?.cancel()
         if !visible {
+            cancelBulkSelection()
             if !forPaste { cancelPanelImageText() }
             // 尚未打开的编辑请求与Space预览不在隐藏面板上弹出；已经输入的草稿保留到下次打开。
             contentEditRequest = UUID(); if quickLookTask != nil { endQuickLook() }
@@ -645,20 +682,18 @@ import LocalClipCore
     /// 输入防抖；点击筛选是一次性动作，不等防抖直接查询，by AI.Coding。
     public func searchChanged(debounce: Bool = true) {
         // 同一在途请求合并分类行的多个属性观察，不打断定位或重复查询，by AI.Coding。
-        if locatedSearchSignature == currentSearchSignature { return }
-        if queryPending, activeSearchSignature == currentSearchSignature { return }
+        if locatedInput == currentInput { return }
+        if queryPending, activeInput == currentInput { return }
         if let recordUndoQuery, recordUndoQuery != query { self.recordUndoQuery = nil }
         search(debounce: debounce)
     }
     /// 捕获/删除/到期刷新不额外防抖。
     public func refresh() { search(debounce: false, preserveWindow: true) }
-    private var locatedSearchSignature: String?
-    private var currentSearchSignature: String { searchRequest(sources: querySources).signature }
     /// 搜索框前缀条件与筛选面板合成一份请求；同一维度前缀优先，前缀不写回面板，清空搜索框即失效，by AI.Coding。
-    private func searchRequest(sources: [SourceAttribution], cursor: SearchCursor? = nil, queryID: UUID = UUID(), pageSize: Int = 50) -> SearchRequest {
-        let parsed = SearchQueryParser.parse(query, sources: sources, categories: categories, now: clock.now())
+    private func searchRequest(sources: [SourceAttribution], queryID: UUID = UUID(), pageSize: Int = 50, now: Instant? = nil) -> SearchRequest {
+        let parsed = SearchQueryParser.parse(query, sources: sources, categories: categories, now: now ?? clock.now())
         let bounds = dateBounds
-        return SearchRequest(parsed.literal, favorites: favorites || parsed.favorites, kind: parsed.kind ?? kind, cursor: cursor, queryID: queryID, pageSize: pageSize,
+        return SearchRequest(parsed.literal, favorites: favorites || parsed.favorites, kind: parsed.kind ?? kind, queryID: queryID, pageSize: pageSize,
                              categoryIDs: parsed.categoryIDs.isEmpty ? activeCategories : parsed.categoryIDs, sourceBundleID: parsed.sourceBundleID ?? sourceFilter,
                              from: parsed.from ?? (parsed.until == nil ? bounds?.0 : nil), until: parsed.until ?? (parsed.from == nil ? bounds?.1 : nil), sort: .manual)
     }
@@ -678,10 +713,12 @@ import LocalClipCore
         }
     }
     /// 查询乱序保护与清晰加载/失败状态。
-    private func search(debounce: Bool, preserveWindow: Bool = false) {
-        locatedSearchSignature = nil
+    private func search(debounce: Bool, preserveWindow requested: Bool = false) {
+        locatedInput = nil
+        cancelBulkSelection()
+        let preserveWindow = requested && (publishedSearch == nil || resultsMatchInput)
         #if DEBUG
-        if preserveWindow { historyWindowRefreshCount += 1 }
+        if requested { historyWindowRefreshCount += 1 }
         #endif
         // 隐藏期间有新增的重开总回到首卡：只查首屏，不逐页读到旧窗口尾部，by AI.Coding。
         let keepsWindow = preserveWindow && !firstCardPending
@@ -692,8 +729,12 @@ import LocalClipCore
         let previousSelections = keepsWindow ? selectedIDs.union(Set(previousSelection.map { [$0] } ?? [])) : []
         searching?.cancel(); paging?.cancel(); paging = nil; pendingPageNavigation = nil; queryID = UUID(); let id = queryID
         if !preserveWindow { scrollAnchor = nil; historyOffset = 0 }
-        activeSearchSignature = currentSearchSignature; beginQueryLoading(id)
-        if !preserveWindow { listState.queryStatus.update(switching: true) }
+        activeInput = currentInput; beginQueryLoading(id)
+        if !preserveWindow {
+            listState.queryStatus.update(switching: true)
+            contentEditRequest = UUID(); transformMenuRequest = UUID(); transformMenu?.close()
+            cancelPanelImageText()
+        }
         searching = Task { [weak self] in
             guard let self else { return }
             defer {
@@ -710,10 +751,11 @@ import LocalClipCore
                 // 廉价元数据裁剪完成后才固定请求，避免已删分类发布旧空结果，by AI.Coding。
                 if querySources.isEmpty, query.range(of: "(^|\\s)app:", options: [.regularExpression, .caseInsensitive]) != nil { prefixSources = (try? await store.sources()) ?? [] }
                 guard id == queryID else { return }
-                let request = searchRequest(sources: querySources, queryID: id, pageSize: keepsWindow ? min(50, max(viewportPageSize, windowSize)) : viewportPageSize)
-                let parsed = SearchQueryParser.parse(query, sources: querySources, categories: categories, now: clock.now())
+                let input = currentInput, now = clock.now()
+                let request = searchRequest(sources: querySources, queryID: id, pageSize: keepsWindow ? min(50, max(viewportPageSize, windowSize)) : viewportPageSize, now: now)
+                let parsed = SearchQueryParser.parse(query, sources: querySources, categories: categories, now: now)
                 assignIfChanged(\.queryConditions, parsed.labels); assignIfChanged(\.queryProblems, parsed.problems)
-                activeSearchSignature = request.signature
+                activeInput = input
                 let started = ContinuousClock.now
                 let matching = keepsWindow ? try await store.matchingIDs(Set(tailCandidates).union(previousSelections), in: request) : nil
                 var anchors = previousSelections.intersection(matching?.ids ?? [])
@@ -724,8 +766,9 @@ import LocalClipCore
                 #endif
                 var page = try await store.search(request)
                 #if DEBUG
-                if let queryResultForTesting { await queryResultForTesting() }
+                await queryResultForTesting?()
                 #endif
+                try Task.checkCancellation()
                 if let matching, matching.revision != page.revision { throw StoreError.invalidCursor }
                 var values = page.items
                 var pages = [page]
@@ -740,10 +783,10 @@ import LocalClipCore
                     try Task.checkCancellation()
                 }
                 if settings.timingEnabled { StageTiming.record("history_query", since: started, count: page.items.count) }
-                guard !Task.isCancelled, queryID == page.queryID else { return }
+                guard !Task.isCancelled, queryID == page.queryID, input == currentInput else { return }
                 // 只发布原窗口及锚点需要的精确范围；下一页从截断位置续读，不跳过超取行。
                 let window = planHistoryWindow(pages: pages, windowSize: max(windowSize, viewportPageSize), anchors: anchors)
-                // 图片文字是派生数据、写入不改修订号，翻页之间新命中会把后续结果后移一位；按ID去重避免重复卡片。
+                // 存储按修订和图片文字代次拒绝旧游标；发布前仍防御重复记录。
                 var seen = Set<ClipID>()
                 let visible = window.items.filter { isVisible($0) && seen.insert($0.id).inserted }
                 // 新记录插入头部时保留正在浏览的卡片与卡内偏移，不用旧像素位置显示别的记录，by AI.Coding。
@@ -752,6 +795,7 @@ import LocalClipCore
                     let offset = max(0, HistoryView.cardInset + CGFloat(index) * historyStride + anchor.relative)
                     if abs(offset - historyOffset) > 0.5 { scrollRestoration = .init(offset: offset) }
                 }
+                publishedSearch = (input, request)
                 listState.update {
                     if !preserveWindow {
                         listState.replace(nil)
@@ -765,6 +809,7 @@ import LocalClipCore
                     }
                     items = visible; cursor = window.cursor; loading = false; listState.queryStatus.update(failed: false)
                     if preserveWindow {
+                        // matchingIDs 已批量定位原选择；用本轮实际可见行裁剪最新选择，不再逐项查询元数据。
                         listState.retain(itemIDs)
                         if firstCardPending { firstCardPending = false; select(items.first?.id) }
                         else { selectAfterPruning(fallback: items.isEmpty ? nil : items[min(previousIndex, items.count - 1)].id) }
@@ -780,6 +825,7 @@ import LocalClipCore
             catch is CancellationError { /* 旧输入取消无需报错。 */ }
             catch {
                 guard id == queryID else { return }
+                publishedSearch = nil
                 listState.update { loading = false; items = []; cursor = nil; select(nil) }; listState.queryStatus.update(failed: true); message = "历史查询失败，请重试"
             }
         }
@@ -814,7 +860,7 @@ import LocalClipCore
     public func loadMore() { loadMore(advanceSelection:false) }
     /// 键盘到达页尾时延续选择，不能把第50条当成历史终点。
     private func loadMore(advanceSelection:Bool, extend: Bool = false, pageSize: Int? = nil) {
-        guard let cursor else { return }
+        guard let cursor, let publishedSearch, publishedSearch.input == currentInput else { return }
         if historyBusy {
             // 预读正在进行时记住页尾方向键，页面返回后继续选择，不要求用户再按一次，by AI.Coding。
             if advanceSelection, paging != nil { pendingPageNavigation = (selectedID, extend) }
@@ -822,7 +868,8 @@ import LocalClipCore
         }
         let id = queryID; loading = true; loadMoreFailed = false
         let previousCount = items.count, previousSelection = selectedID
-        let request = pageRequest(cursor: cursor, queryID: id, pageSize: pageSize ?? min(50, max(8, viewportPageSize * 2)))
+        var request = publishedSearch.request
+        request.cursor = cursor; request.pageSize = pageSize ?? min(50, max(8, viewportPageSize * 2))
         // 一个在途分页任务合并连续滚动；查询切换立即取消，旧页不能混入新筛选，by AI.Coding。
         paging = Task {
             do {
@@ -830,20 +877,30 @@ import LocalClipCore
                 let page = try await store.search(request)
                 if settings.timingEnabled { StageTiming.record("history_query", since: started, count: page.items.count) }
                 guard !Task.isCancelled, id == queryID else { return }
+                guard publishedSearch.input == currentInput else { paging = nil; loading = false; return }
                 var seen = Set(items.map(\.id))
-                items += page.items.filter { isVisible($0) && seen.insert($0.id).inserted }; self.cursor = page.next; loading = false
-                let queued = pendingPageNavigation; pendingPageNavigation = nil; paging = nil
-                let advance = (advanceSelection && selectedID == previousSelection) || (queued != nil && queued?.selection == selectedID)
-                if advance, items.count > previousCount { if queued?.extend ?? extend { choose(items[previousCount].id, modifiers: .shift) } else { select(items[previousCount].id, keepDetail: previewFollowsSelection) } }
+                listState.update {
+                    items += page.items.filter { isVisible($0) && seen.insert($0.id).inserted }; self.cursor = page.next; loading = false
+                    let queued = pendingPageNavigation; pendingPageNavigation = nil; paging = nil
+                    let advance = (advanceSelection && selectedID == previousSelection) || (queued != nil && queued?.selection == selectedID)
+                    if advance, items.count > previousCount { if queued?.extend ?? extend { choose(items[previousCount].id, modifiers: .shift) } else { select(items[previousCount].id, keepDetail: previewFollowsSelection) } }
+                }
                 scheduleVisibilityDeadline()
                 fillHistoryViewport()
             } catch is CancellationError { }
-            catch { if id == queryID { loading = false; loadMoreFailed = true; refresh() } }
+            catch {
+                guard !Task.isCancelled, id == queryID else { return }
+                loading = false
+                // 游标失效会自动重查当前窗口，成功后仍能正常续页。
+                if (error as? StoreError) != .invalidCursor { loadMoreFailed = true }
+                refresh()
+            }
         }
     }
     /// 高亮立即更新；快速连续选择取消旧元数据请求，完整正文仅在详情打开时读取。
     public func select(_ id: ClipID?, preserveSelection: Bool = false, keepDetail: Bool = false) {
         guard !dragActive else { return }
+        cancelBulkSelection()
         if !preserveSelection { listState.replace(id); anchorID = id }
         if selectedID == id {
             guard let id else { return }
@@ -885,7 +942,7 @@ import LocalClipCore
     }
     /// 明确打开指定卡片详情；不依赖主队列与 SwiftUI onChange 的先后顺序，by AI.Coding。
     func showDetail(id: ClipID) {
-        guard canDisplayContents, contains(id), !dragActive else { return }
+        guard canActOnResults, canDisplayContents, contains(id), !dragActive else { return }
         select(id); previewFollowsSelection = false; showingDetail = true
         detailVisibilityChanged()
     }
@@ -959,7 +1016,7 @@ import LocalClipCore
     }
     /// 已发布卡片与详情也必须在到期边界消失，不能等待每分钟物理清理。
     private func isVisible(_ item: ClipSummary) -> Bool {
-        !pendingDeletion.contains(item.id) && (settings.retentionDays == 0 || item.isProtected || item.lastCopiedAt > clock.now() - Int64(settings.retentionDays) * dayMS)
+        !pendingDeletion.contains(item.id) && (settings.retentionDays == 0 || item.isProtected || item.retentionAnchor > clock.now() - Int64(settings.retentionDays) * dayMS)
     }
     /// 主选项失效时先聚焦仍选中的卡片，整组选项都消失才选相邻卡片，by AI.Coding。
     private func selectAfterPruning(fallback: ClipID?) {
@@ -971,6 +1028,7 @@ import LocalClipCore
     }
     /// 唤醒和精确截止任务复查内存状态；所有异步发布同时调用相同规则。
     func revalidateVisibleContent() {
+        refreshQueuePreview()
         let previousIDs = itemIDs
         items.removeAll { !isVisible($0) }
         listState.remove(previousIDs.subtracting(itemIDs).union(pendingDeletion))
@@ -985,7 +1043,7 @@ import LocalClipCore
         visibilityDeadline?.cancel(); visibilityDeadline = nil
         guard settings.retentionDays > 0 else { return }
         let ordinary = items.filter { !$0.isProtected }
-        guard let deadline = ordinary.map({ $0.lastCopiedAt + Int64(settings.retentionDays) * dayMS }).min() else { return }
+        guard let deadline = ordinary.map({ $0.retentionAnchor + Int64(settings.retentionDays) * dayMS }).min() else { return }
         let delay = deadline - clock.now()
         if delay <= 0 { revalidateVisibleContent(); return }
         visibilityDeadline = Task { [weak self] in
@@ -996,48 +1054,50 @@ import LocalClipCore
     }
     /// 搜索上下键选择记录后进入结果，下一次Return可直接执行；空结果或查询中保留输入焦点，by AI.Coding。
     func navigateFromSearch(_ delta: Int) {
-        guard !historyBusy, !items.isEmpty, !dragActive else { return }
+        guard resultsMatchInput, !queryPending, !items.isEmpty, !dragActive else { return }
         navigate(delta)
         focusResults?()
     }
     /// 搜索焦点中的方向键导航与默认Enter操作。
     public func navigate(_ delta: Int) {
-        guard !items.isEmpty else { return }
+        guard resultsMatchInput, !items.isEmpty else { return }
+        cancelBulkSelection()
         let current = items.firstIndex { $0.id == selectedID } ?? 0
         if delta > 0, current == items.count - 1, hasMore { loadMore(advanceSelection:true); return }
         select(items[min(items.count - 1, max(0, current + delta))].id, keepDetail: previewFollowsSelection)
     }
     // 在创建任务前占用入口，连续按键与双击共享同一个状态，by AI.Coding。
-    private var panelPasteInProgress = false
+    private(set) var panelPasteInProgress = false
     /// 按配置动作执行；输出状态不会写成目标已接收。
     public func perform(_ format: OutputFormat? = nil, action: PasteAction? = nil, transform: TextTransform? = nil, join: JoinStyle = .newline, ids: [ClipID]? = nil) {
         let ids = ids ?? pickedSelection
-        guard !panelPasteInProgress, !ids.isEmpty else { return }
+        guard canActOnResults, !panelPasteInProgress, !ids.isEmpty,
+              publishedSearch == nil || ids.allSatisfy({ contains($0) }) else { return }
+        let input = currentInput, fingerprints = outputFingerprints(for: ids)
         panelPasteInProgress = true
         Task {
             defer { panelPasteInProgress = false }
-            let result = await output(.init(ids: ids, format: format ?? settings.defaultFormat, action: action ?? settings.defaultAction, target: pasteTarget(), transform: transform, join: join))
+            @MainActor func isCurrent() -> Bool {
+                canActOnResults && input == currentInput && (publishedSearch == nil || ids.allSatisfy { contains($0) })
+            }
+            guard isCurrent() else { return }
+            let request = PasteRequest(ids: ids, format: format ?? settings.defaultFormat, action: action ?? settings.defaultAction,
+                                       target: pasteTarget(), transform: transform, join: join)
+            let result = await output(request, expectedFingerprints: fingerprints, isCurrent: isCurrent)
             showPasteResult(result)
             notifyPasteResult(result)
         }
     }
     /// 输出并记录使用；面板与历史管理窗口共用，结果提示由调用方决定，by AI.Coding。
-    func output(_ request: PasteRequest) async -> PasteResult {
-        let result = await paste.perform(request)
+    func output(_ request: PasteRequest, expectedFingerprints: [ClipID: String] = [:],
+                isCurrent: @MainActor () -> Bool = { true }) async -> PasteResult {
+        let result = await paste.perform(request, expectedFingerprints: expectedFingerprints, isCurrent: isCurrent)
         await recordUse(request.ids, result)
         return result
     }
     /// 按完整选择检查，不能由当前主卡片代表其它所选项目，by AI.Coding。
     func canCopyAsText(_ ids: Set<ClipID>) async -> Bool {
-        guard !ids.isEmpty else { return false }
-        do {
-            for id in ids {
-                try Task.checkCancellation()
-                guard try await store.metadata(id: id, at: clock.now()).hasTextRepresentations else { return false }
-            }
-            try Task.checkCancellation()
-            return true
-        } catch { return false }
+        (try? await store.canCopyAsText(ids, at: clock.now())) == true
     }
     private var renameGeneration = UUID()
     private var renameTask: Task<Void, Never>?
@@ -1053,6 +1113,7 @@ import LocalClipCore
     }
     /// 读取完整载荷后再显示编辑器，原卡片双击粘贴和标题重命名保持原样，by AI.Coding。
     func beginContentEdit(_ id: ClipID) {
+        guard canActOnResults else { return }
         if let existing = contentEditor {
             if existing.id == id { return }
             if !existing.hasChanges && !existing.saving { discardContentEdit() }
@@ -1098,7 +1159,7 @@ import LocalClipCore
     static let renameFailure = "重命名失败：名称需为单行且不超过1024字节，记录和容量仍须有效"
     /// 只编辑指定卡片的名称，不改变单选/多选与当前滚动窗口，by AI.Coding。
     public func beginRename(_ id: ClipID) {
-        guard !dragActive, contains(id), contentEditor == nil else { return }
+        guard canActOnResults, !dragActive, contains(id), contentEditor == nil else { return }
         renameGeneration = UUID(); renamingID = id
     }
     /// 取消仅移除编辑状态，不写库，by AI.Coding。
@@ -1135,18 +1196,32 @@ import LocalClipCore
         await renameTask?.value
         return renamingID == nil
     }
+    /// 只绑定操作发起时显示的版本；重复行不会导致字典初始化失败。
+    func outputFingerprints(for ids: [ClipID]) -> [ClipID: String] {
+        let requested = Set(ids)
+        var fingerprints: [ClipID: String] = [:]
+        for item in items where requested.contains(item.id) {
+            fingerprints[item.id] = item.outputFingerprint
+        }
+        return fingerprints
+    }
     /// 双击恢复原格式后向原应用焦点粘贴；Finder文件对象仍复制到其当前实际目录。
     public func doubleClick(_ id: ClipID) {
-        guard !panelPasteInProgress, contains(id) else { return }
+        guard canActOnResults, !panelPasteInProgress, !paste.isPerforming, contains(id) else { return }
         panelPasteInProgress = true
         if !selectedIDs.contains(id) { select(id) }
         focusResults?()
-        let ids = orderedSelection
+        let ids = orderedSelection, input = currentInput
+        let fingerprints = outputFingerprints(for: ids)
         let rememberedTarget = pasteTarget()
-        let copyFiles = ids.allSatisfy { id in items.first(where: { $0.id == id })?.kind == .file } && rememberedTarget?.bundleID == "com.apple.finder"
+        let copyFiles = rememberedTarget?.bundleID == "com.apple.finder"
+            && items.allSatisfy { fingerprints[$0.id] == nil || $0.kind == .file }
         Task {
             defer { panelPasteInProgress = false }
-            let result = await paste.perform(.init(ids: ids, format: settings.defaultFormat, action: copyFiles ? .copy : .directPaste, target: rememberedTarget), copyFilesToFinder: copyFiles)
+            guard input == currentInput, canActOnResults, ids.allSatisfy({ fingerprints[$0] != nil && contains($0) }) else { return }
+            let result = await paste.perform(.init(ids: ids, format: .original, action: copyFiles ? .copy : .directPaste, target: rememberedTarget),
+                                             copyFilesToFinder: copyFiles, expectedFingerprints: fingerprints,
+                                             isCurrent: { self.canActOnResults && self.currentInput == input })
             showPasteResult(result)
             notifyPasteResult(result)
             await recordUse(ids, result)
@@ -1176,18 +1251,33 @@ import LocalClipCore
     /// 破坏性操作只能经预览和用户确认；过期token要求再次预览。
     /// 确认位置按调用来源在发起时确定，不在预览返回后读取当时的key窗口，by AI.Coding。
     public func change(_ change: HistoryChange, fromSettings: Bool = false, completion: ((Bool) -> Void)? = nil) {
+        let targets: [ClipID]?
+        switch change {
+        case .favorite(let id, _): targets = [id]
+        case .favorites(let ids, _), .category(let ids, _, _), .delete(let ids): targets = ids
+        default: targets = nil
+        }
+        if targets != nil, !canActOnResults { completion?(false); return }
+        let input = currentInput, selection = selectedIDs
+        let versions = targets.map { outputFingerprints(for: $0) }
+        @MainActor func stillCurrent() -> Bool {
+            guard let targets else { return true }
+            return input == currentInput && canActOnResults && selection == selectedIDs &&
+                   versions == outputFingerprints(for: targets)
+        }
         guard !changingHistory else { completion?(false); return }
         changingHistory = true
         Task {
             var succeeded = false
             defer { changingHistory = false; completion?(succeeded) }
             do {
-                let result = try await commit(change, confirm: { preview in
+                let result = try await commit(change, matching: versions ?? [:], isCurrent: { _ in stillCurrent() }, confirm: { preview in
                     confirmingChange = true; panelInteractionChanged?()
                     let accepted = fromSettings ? await ChangeConfirmation.confirm(preview) : await confirmInPanel(preview)
                     confirmingChange = false; panelInteractionChanged?()
                     return accepted
                 }, willApply: {
+                    cancelBulkSelection(); paging?.cancel(); paging = nil; pendingPageNavigation = nil
                     searching?.cancel(); delayedLoading?.cancel(); queryPending = false; queryID = UUID(); cursor = nil; loading = false
                     invalidateSelection()
                     if case .delete(let ids) = change {
@@ -1204,24 +1294,32 @@ import LocalClipCore
                 guard let result else { return }
                 if case .delete = change { recordUndoQuery = canUndoDeletion ? query : nil }
                 notice(changeMessage(change, result: result)); succeeded = true
-            } catch StoreError.stalePreview { pendingDeletion.removeAll(); message = "历史已变化，请重新预览并确认"; refresh() }
+            } catch StoreError.stalePreview {
+                pendingDeletion.removeAll()
+                message = "历史已变化，请重新预览并确认"
+                if input == currentInput { refresh() }
+            }
             catch { pendingDeletion.removeAll(); message = "变更未完成，旧内容保持或存储不可用，请检查状态"; refresh() }
         }
     }
     /// 预览→确认→提交→容量/计量/撤销收尾；面板与历史管理窗口共用，确认方式与界面反馈由调用方决定。
     /// 用户取消返回nil；willApply在提交前、didApply在提交成功后立即执行，by AI.Coding。
-    func commit(_ change: HistoryChange, isCurrent: (ChangePreview) -> Bool = { _ in true }, confirm: (ChangePreview) async -> Bool,
+    func commit(_ change: HistoryChange, matching fingerprints: [ClipID: String] = [:],
+                isCurrent: (ChangePreview) -> Bool = { _ in true }, confirm: (ChangePreview) async -> Bool,
                 willApply: () -> Void = {}, didApply: () -> Void = {}) async throws -> ChangeResult? {
-        let preview = try await store.preview(change)
+        let preview = try await store.preview(change, matching: fingerprints)
         // 调用方的目标集合基于旧版本时不提交，by AI.Coding。
         guard isCurrent(preview) else { throw StoreError.stalePreview }
-        if preview.requiresConfirmation, !(await confirm(preview)) { return nil }
+        if preview.requiresConfirmation {
+            guard await confirm(preview) else { return nil }
+            guard isCurrent(preview) else { throw StoreError.stalePreview }
+        }
         willApply()
-        let result = try await store.apply(preview.token)
+        // 删除与磁盘补存的交接在协调器中完成，提交失败不丢弃原任务。
+        let result = try await capture.applyHistoryChange(preview)
         // 新删除替换全局撤销包，旧的搜索框撤销资格随之失效；面板删除在返回后重新绑定，by AI.Coding。
         if case .delete = change { recordUndoQuery = nil }
         didApply()
-        switch change { case .delete, .clearOrdinary: capture.discardPendingRetries(); default: break }
         await capture.refreshCapacity()
         // 删除和容量/期限操作后更新计量，其他变更只在设置窗口可见时读取，by AI.Coding。
         switch change {
@@ -1370,7 +1468,7 @@ import LocalClipCore
     /// 准备原生拖动时冻结选择和查询身份，后续内部投放必须属于同一浏览范围，by AI.Coding。
     public func prepareDrag(_ clipID: ClipID) -> String {
         internalCategoryDrop = false
-        dragQuerySignature = currentSearchSignature
+        dragQuerySignature = currentInput
         if !selectedIDs.contains(clipID) { select(clipID) }
         dragSelection = (items.map(\.id), items.firstIndex { $0.id == selectedID } ?? 0)
         let token = UUID().uuidString
@@ -1383,7 +1481,7 @@ import LocalClipCore
         return token
     }
     /// 冻结来源范围，避免拖动期间切换分类后把同一批记录排入其他范围，by AI.Coding。
-    private var dragQuerySignature: String?
+    private var dragQuerySignature: SearchInput?
     private(set) var reorderingCards = false
     private var cardReorderAnimationPending = false
     /// 仅当前内部会话可调整卡片；正文检索有匹配排名，不提供与排名冲突的插入反馈。
@@ -1391,7 +1489,7 @@ import LocalClipCore
         let request = searchRequest(sources: querySources)
         guard dragActive, !changingHistory, !historyBusy, !reorderingCards,
               let drag = categoryDrag, drag.token == token, clock.now() <= drag.expiresAt,
-              dragQuerySignature == currentSearchSignature,
+              dragQuerySignature == currentInput,
               SearchNormalizer.normalize(request.literal).isEmpty else { return false }
         if let anchor, !contains(anchor) || drag.ids.contains(anchor) || pendingDeletion.contains(anchor) { return false }
         return !drag.ids.isEmpty && drag.ids.allSatisfy { contains($0) && !pendingDeletion.contains($0) }
@@ -1460,6 +1558,7 @@ import LocalClipCore
     }
     /// 关闭整个浏览会话后作废旧查询并准备完整历史首屏；不影响队列和持久化数据，by AI.Coding。
     func resetHistorySession() {
+        cancelBulkSelection(); publishedSearch = nil; locatedInput = nil
         hiddenRefresh?.cancel(); searching?.cancel(); paging?.cancel(); delayedLoading?.cancel()
         queryID = UUID(); pendingPageNavigation = nil; paging = nil; searching = nil
         queryState.literal = ""; clearHistoryFilters(); queryConditions = []; queryProblems = []
@@ -1505,11 +1604,18 @@ import LocalClipCore
         // 保存期间累计编辑，下一次合并到最新事实，最终滑块值不会被丢弃。
         guard !savingSettings else { pendingSettingsEdits.append(edit); return }
         var next = settings; edit(&next)
-        if !next.showMenuIcon, registerShortcut?(next.shortcut) != true { message = "快捷键注册失败，不能隐藏菜单栏入口"; return }
+        let clearIndex = pendingImageTextClear
+        pendingImageTextClear = false
+        if !next.showMenuIcon, registerShortcut?(next.shortcut) != true {
+            if clearIndex { imageTextStatus = "图片文字索引清除未完成" }
+            message = "快捷键注册失败，不能隐藏菜单栏入口"; return
+        }
         savingSettings = true
         if settings.captureEnabled && !next.captureEnabled { capture.requestPause() }
         Task {
+            var saved = false
             defer {
+                if clearIndex { imageTextStatus = saved ? "已清除图片文字索引" : "图片文字索引清除未完成" }
                 savingSettings = false
                 if !pendingSettingsEdits.isEmpty {
                     let edits = pendingSettingsEdits; pendingSettingsEdits.removeAll()
@@ -1542,7 +1648,9 @@ import LocalClipCore
                 }
             }
             do {
-                settings = try await store.updateCaptureSettings(next); capture.updatePolicy(settings); settingsChanged?()
+                settings = try await store.updateCaptureSettings(next, clearImageText: clearIndex)
+                saved = true
+                capture.updatePolicy(settings); settingsChanged?()
                 notice("设置已保存")
             } catch {
                 if changingQuickSwitch {
@@ -1576,14 +1684,22 @@ import LocalClipCore
         }
         catch { message = "清理失败，未报告已释放" }
         // 启动只做快速检查；完整页级校验在面板隐藏时每天后台执行一次，不阻塞采集与界面，by AI.Coding。
-        if !panelVisible, lastIntegrityCheck.map({ ContinuousClock.now - $0 > .seconds(86_400) }) ?? true {
-            lastIntegrityCheck = ContinuousClock.now
-            // 读取失败（如磁盘忙）不当作损坏，次日再查；确认损坏才暂停采集。
-            if (try? await store.integrityCheck()) == false {
-                capture.requestPause(); message = "数据库完整性检查失败，已暂停采集，请备份后重启"
+        if !panelVisible, !checkingIntegrity, lastIntegrityCheck.map({ ContinuousClock.now - $0 > .seconds(86_400) }) ?? true {
+            checkingIntegrity = true
+            defer { checkingIntegrity = false }
+            do {
+                let healthy = try await store.integrityCheck()
+                lastIntegrityCheck = ContinuousClock.now
+                if !healthy {
+                    capture.requestPause(); message = "数据库完整性检查失败，已暂停采集，请备份后重启"
+                }
+            } catch {
+                // 暂时的 I/O 失败不视为损坏，也不把下一次尝试推迟一天。
+                message = "数据库完整性检查未完成，将在下次维护时重试"
             }
         }
     }
+    private var checkingIntegrity = false
     private var lastIntegrityCheck: ContinuousClock.Instant?
     /// 二进制容量单位与真实计量一致；零值显示数字而非“Zero KB”，by AI.Coding。
     nonisolated public static func bytes(_ value: Int64) -> String {
@@ -1595,17 +1711,6 @@ import LocalClipCore
         let reason = captureNotice.reason, time = captureNotice.at
         let names: [SkipReason: String] = [.sensitive:"敏感/临时标记", .unsupported:"无支持格式、无效文件引用或文件promise", .tooLarge:"超过32项或50MiB", .paused:"采集暂停或配置变化", .excluded:"声明来源被排除", .changedDuringRead:"读取期间内容持续变化", .accessUnavailable:"剪贴板访问或表示读取失败", .busy:"处理繁忙，未记录", .selfWrite:"自身恢复，未新增历史"]
         return "最近忽略：\(names[reason] ?? reason.rawValue) · \(Date(timeIntervalSince1970: Double(time)/1000).formatted(date: .omitted, time: .shortened))"
-    }
-    /// 变更事件按ID复查跨分页选择，不保留已删除或到期的幽灵选择。
-    private func reconcileSelection() {
-        let generation = queryID, ids = selectedIDs
-        Task {
-            var valid = Set<ClipID>()
-            for id in ids { if (try? await store.metadata(id: id, at: clock.now())) != nil { valid.insert(id) } }
-            guard generation == queryID else { return }
-            // 只移除已失效的快照ID；校验期间同一查询发布的新选择不能被旧快照清掉，by AI.Coding。
-            listState.remove(ids.subtracting(valid))
-        }
     }
     /// 分类被删除后清理筛选身份，不能困在已经不存在的空分类中。
     private func pruneCategoryFilters() {
@@ -1628,7 +1733,8 @@ import LocalClipCore
     }
     /// Command切换单条，Shift基于稳定ID锚点扩选；原生文字编辑不进入此路径。
     public func choose(_ id: ClipID, modifiers: NSEvent.ModifierFlags = NSEvent.modifierFlags) {
-        guard !dragActive else { return }
+        guard resultsMatchInput, contains(id), !dragActive else { return }
+        cancelBulkSelection()
         focusResults?()
         if modifiers.contains(.shift), let anchorID, let start = items.firstIndex(where: { $0.id == anchorID }), let end = items.firstIndex(where: { $0.id == id }) {
             listState.append(contentsOf: items[min(start,end)...max(start,end)].map(\.id))
@@ -1639,45 +1745,65 @@ import LocalClipCore
         } else { select(id) }
     }
     public func extendNavigation(_ delta: Int) {
-        guard let index = items.firstIndex(where: { $0.id == selectedID }), !items.isEmpty else { return }
+        guard resultsMatchInput, let index = items.firstIndex(where: { $0.id == selectedID }), !items.isEmpty else { return }
+        cancelBulkSelection()
         if index + delta >= items.count, hasMore { loadMore(advanceSelection: true, extend: true); return }
         choose(items[max(0,min(items.count-1,index+delta))].id, modifiers: .shift)
     }
     public func selectAllResults() {
-        guard !queryPending else { return }
-        listState.append(contentsOf: items.map(\.id)); select(items.first?.id, preserveSelection: true)
-        guard cursor != nil else { return }
-        loadRemainingPages(failure: "结果已变化，请重新全选", onPage: { [weak self] in self?.listState.append(contentsOf: $0.map(\.id)) })
+        guard !queryPending, resultsMatchInput, !dragActive, !items.isEmpty else { return }
+        if hasMore { loadRemainingPages(selectAll: true, extend: false) }
+        else { listState.update { selectLoadedResults() } }
+    }
+    private func selectLoadedResults() {
+        listState.append(contentsOf: items.map(\.id))
+        select(items.first?.id, preserveSelection: true)
     }
     public func edgeSelection(_ last: Bool, extend: Bool) {
-        guard !queryPending else { return }
+        guard !queryPending, resultsMatchInput, !dragActive else { return }
         if last && hasMore {
-            let anchor = anchorID
-            loadRemainingPages(failure: "结果已变化，请重试", completion: { [weak self] in
-                guard let self, let id = self.items.last?.id else { return }
-                self.anchorID = anchor; self.choose(id, modifiers: extend ? .shift : [])
-            }); return
+            loadRemainingPages(selectAll: false, extend: extend); return
         }
         if let id = (last ? items.last : items.first)?.id { choose(id, modifiers: extend ? .shift : []) }
     }
-    /// 当前筛选条件下的分页请求；所有续页入口共用，避免各处重复拼装条件，by AI.Coding。
-    private func pageRequest(cursor: SearchCursor?, queryID: UUID, pageSize: Int = 50) -> SearchRequest {
-        searchRequest(sources: querySources, cursor: cursor, queryID: queryID, pageSize: pageSize)
+    /// 改选、换词、关闭和 Esc 均撤销收集，保留原窗口与选择。
+    func cancelBulkSelection() {
+        guard listState.queryStatus.collecting else { return }
+        paging?.cancel(); paging = nil; pendingPageNavigation = nil
+        listState.queryStatus.collecting = false; loading = false
     }
-    /// 全选与End共用的读完剩余分页：接管在途查询与预读，新代次使旧页只能被取消、不能重复追加，by AI.Coding。
-    private func loadRemainingPages(failure: String, onPage: @escaping ([ClipSummary]) -> Void = { _ in }, completion: @escaping () -> Void = {}) {
-        searching?.cancel(); paging?.cancel(); pendingPageNavigation = nil; queryID = UUID(); let generation = queryID; loading = true
+    /// 全选与 End 接管预取，完整收集、核验后一次性发布；旧任务没有权利清除新任务的状态。
+    private func loadRemainingPages(selectAll: Bool, extend: Bool) {
+        guard let publishedSearch, let next = cursor else { return }
+        var request = publishedSearch.request; request.cursor = next
+        paging?.cancel(); pendingPageNavigation = nil
+        listState.queryStatus.collecting = true; loading = true
         paging = Task {
-            defer { if generation == queryID { loading = false; paging = nil } }
             do {
-                while let next = cursor {
-                    let page = try await store.search(pageRequest(cursor: next, queryID: generation))
-                    guard !Task.isCancelled, generation == queryID else { return }
-                    let values = page.items.filter(isVisible); items += values; cursor = page.next; onPage(values)
+                #if DEBUG
+                await bulkRequestForTesting?()
+                #endif
+                try Task.checkCancellation()
+                let remaining = try await store.remainingSummaries(request)
+                try Task.checkCancellation()
+                var seen = itemIDs
+                guard publishedSearch.input == currentInput, cursor == next,
+                      remaining.revision == next.revision, remaining.derivedGeneration == next.derivedGeneration,
+                      remaining.next == nil, items.allSatisfy({ isVisible($0) }),
+                      remaining.items.allSatisfy({ isVisible($0) && seen.insert($0.id).inserted }) else { throw StoreError.invalidCursor }
+                paging = nil; listState.queryStatus.collecting = false
+                listState.update {
+                    items += remaining.items; cursor = nil; loading = false
+                    if selectAll { selectLoadedResults() }
+                    else if let id = items.last?.id { choose(id, modifiers: extend ? .shift : []) }
                 }
-                completion()
-            } catch is CancellationError { }
-            catch { if generation == queryID { message = failure; refresh() } }
+                scheduleVisibilityDeadline()
+            } catch {
+                guard !Task.isCancelled else { return }
+                cancelBulkSelection()
+                message = selectAll ? "结果已变化，请重新全选" : "结果已变化，请重试"
+                refresh()
+            }
         }
     }
     /// 类型入口切换到整个历史，清除自定义分类及收藏范围，保留字面搜索和显式来源／日期条件。
@@ -1712,22 +1838,34 @@ import LocalClipCore
         Task { do { try await store.moveItem(id: selectedID, categoryID: categoryID, delta: delta) } catch { message = "记录排序未保存" } }
     }
     public func undoDeletion() {
-        Task { if await restoreDeleted() { notice("已撤销删除") } else { message = Self.undoFailure } }
+        Task { if await restoreDeleted() { notice("已撤销删除") } else { message = undoFailureMessage } }
     }
     static let undoFailure = "不能撤销：期限、容量、策略或内容已变化"
+    private(set) var undoFailureMessage = HistoryViewModel.undoFailure
     /// 撤销最近一次删除；面板与历史管理窗口共用，提示由调用方决定，by AI.Coding。
     func restoreDeleted() async -> Bool {
         do { try await store.undoDelete(); recordUndoQuery = nil; canUndoDeletion = false; pendingDeletion.removeAll(); return true }
-        catch { canUndoDeletion = false; return false }
+        catch {
+            // 预览之后规则仍可能改变，两处入口显示同一条具体失败原因。
+            switch error {
+            case StoreError.policyChanged: undoFailureMessage = "不能撤销：来源已被排除"
+            case StoreError.notFound: undoFailureMessage = "不能撤销：记录或撤销期限已过"
+            case StoreError.stalePreview: undoFailureMessage = "不能撤销：相同记录已重新出现"
+            case StoreError.quotaExceeded: undoFailureMessage = "不能撤销：剩余容量不足"
+            default: undoFailureMessage = Self.undoFailure
+            }
+            canUndoDeletion = false; return false
+        }
     }
     /// 依据当前记录ID逐页定位，不使用旧偏移。
     public func jumpToHistory(category: String? = nil, id: ClipID? = nil) {
         guard let wanted = id ?? selectedID else { return }
+        cancelBulkSelection()
         firstCardPending = false
         searching?.cancel(); paging?.cancel(); paging = nil; pendingPageNavigation = nil
         queryID = UUID(); let generation = queryID
         let targetCategories = Set(category.map { [$0] } ?? [])
-        activeSearchSignature = currentSearchSignature; beginQueryLoading(generation); listState.queryStatus.update(switching: true)
+        activeInput = currentInput; beginQueryLoading(generation); listState.queryStatus.update(switching: true)
         // 定位也拥有完整查询生命周期；取消、失败和空结果都释放逻辑忙碌状态，by AI.Coding。
         searching = Task {
             defer {
@@ -1736,9 +1874,11 @@ import LocalClipCore
             do {
                 _ = try await store.metadata(id: wanted, at: clock.now())
                 try Task.checkCancellation(); guard generation == queryID else { return }
+                let request = SearchRequest(queryID: generation, categoryIDs: targetCategories, sort: .manual)
                 var next: SearchCursor?; var found: [ClipSummary] = []
                 repeat {
-                    let page = try await store.search(SearchRequest(cursor: next, queryID: generation, categoryIDs: targetCategories, sort: .manual))
+                    var following = request; following.cursor = next
+                    let page = try await store.search(following)
                     guard !Task.isCancelled, generation == queryID else { return }; found += page.items; next = page.next
                 } while !found.contains(where: { $0.id == wanted }) && next != nil
                 let visible = found.filter(isVisible)
@@ -1747,7 +1887,7 @@ import LocalClipCore
                 query = ""; favorites = false; kind = nil; sourceFilter = nil; dateFilterEnabled = false
                 categoryID = category; categoryFilters = targetCategories
                 queryConditions = []; queryProblems = []
-                activeSearchSignature = currentSearchSignature; locatedSearchSignature = currentSearchSignature
+                activeInput = currentInput; locatedInput = currentInput; publishedSearch = (currentInput, request)
                 listState.update {
                     items = visible; cursor = next; loading = false; listState.queryStatus.update(failed: false); select(wanted)
                     scrollRestoration = .init(offset: max(0, HistoryView.cardInset + CGFloat(index) * historyStride))
@@ -1856,11 +1996,82 @@ import LocalClipCore
     /// 宿主显示队列浮窗时，开始与每步成功只更新浮窗，失败与回退写入浮窗警告，不另弹提示，by AI.Coding。
     public var showsQueuePanel = false
     @Published private(set) var pasteQueueWarning: String?
-    /// 入队时记下每项一行摘要；队列不随列表翻页或筛选变化，by AI.Coding。
-    private var pasteQueueSummaries: [String] = []
+    /// 队列只保存 ID 和当时确认的指纹，仅为当前项保留一行摘要。
+    private var queueFingerprints: [ClipID: String] = [:]
+    private struct QueuePreview: Equatable {
+        let id: ClipID
+        let fingerprint: String
+        let title: String
+        let expiresAt: Instant?
+    }
+    @Published private var queuePreview: QueuePreview?
+    private var queuePreviewTask: Task<Void, Never>?
+    private var queuePreviewDeadline: Task<Void, Never>?
+    private static let modifiedQueueMessage = "下一项已修改，请确认新版或跳过此项"
+    var pasteQueueModified: Bool {
+        guard !pasteQueueAwaiting, let preview = currentQueuePreview else { return false }
+        return preview.fingerprint != queueFingerprints[preview.id]
+    }
+    private var currentQueuePreview: QueuePreview? {
+        guard pasteQueueActive, let preview = queuePreview, preview.id == pasteQueue[pasteQueuePosition],
+              preview.expiresAt.map({ clock.now() < $0 }) ?? true else { return nil }
+        return preview
+    }
     var pasteQueueNextSummary: String {
         if !canDisplayContents { return "内容已隐藏" }
-        return pasteQueueSummaries.indices.contains(pasteQueuePosition) ? pasteQueueSummaries[pasteQueuePosition] : "—"
+        guard let preview = currentQueuePreview else { return "—" }
+        if pasteQueueAwaiting, preview.fingerprint != queueFingerprints[preview.id] { return "已复制的版本已修改" }
+        return preview.title
+    }
+    private func publishQueuePreview(_ summary: ClipSummary?) {
+        let preview = summary.flatMap { item -> QueuePreview? in
+            guard let fingerprint = item.outputFingerprint, isVisible(item) else { return nil }
+            // 自定义名称可能未变，修改后展示新正文首行供确认。
+            let title = fingerprint == queueFingerprints[item.id] ? HistoryView.displayTitle(item)
+                : item.preview.split(whereSeparator: \.isNewline).first.map(String.init) ?? HistoryView.kindName(item.kind)
+            let expires = settings.retentionDays > 0 && !item.isProtected ? item.retentionAnchor + Int64(settings.retentionDays) * dayMS : nil
+            return .init(id: item.id, fingerprint: fingerprint, title: canDisplayContents ? title : "", expiresAt: expires)
+        }
+        guard preview != queuePreview else { return }
+        queuePreview = preview
+        // 面板换页后，队列当前项可能已经不在列表的到期定时器范围内。
+        queuePreviewDeadline?.cancel(); queuePreviewDeadline = nil
+        if let expires = preview?.expiresAt {
+            let delay = expires - clock.now()
+            queuePreviewDeadline = Task { [weak self] in
+                do { try await Task.sleep(for: .milliseconds(max(0, delay))) } catch { return }
+                self?.refreshQueuePreview()
+            }
+        }
+        if pasteQueueModified { queueFeedback(Self.modifiedQueueMessage, failed: true) }
+        else if pasteQueueWarning == Self.modifiedQueueMessage { pasteQueueWarning = nil; pasteQueueChanged?() }
+    }
+    /// 列表可能已经隐藏或换页，订阅存储变化时单独复查浮窗当前项。
+    func refreshQueuePreview() {
+        queuePreviewTask?.cancel()
+        guard pasteQueueActive else { return }
+        if !canDisplayContents { queuePreview = nil; queuePreviewDeadline?.cancel() }
+        let id = pasteQueue[pasteQueuePosition], generation = pasteQueueGeneration
+        queuePreviewTask = Task { [weak self, store, clock] in
+            let summary = try? await store.metadata(id: id, at: clock.now()).summary
+            guard let self, !Task.isCancelled, generation == pasteQueueGeneration, pasteQueueActive,
+                  pasteQueue[pasteQueuePosition] == id else { return }
+            publishQueuePreview(summary)
+        }
+    }
+    /// 只确认浮窗显示的这个版本，实际输出仍需下一次快捷键并重新复查。
+    func acceptModifiedQueueItem() {
+        guard !pasteQueueBusy, pasteQueueModified, canDisplayContents, let preview = queuePreview, !preview.title.isEmpty else { return }
+        queueFingerprints[preview.id] = preview.fingerprint
+        touchPasteQueue()
+        queueFeedback("已确认新版，按快捷键粘贴", failed: false)
+    }
+    func skipModifiedQueueItem() {
+        guard !pasteQueueBusy, pasteQueueModified else { return }
+        pasteQueuePosition += 1
+        guard pasteQueueActive else { stopPasteQueue(); return }
+        touchPasteQueue(); refreshQueuePreview()
+        queueFeedback("已跳过修改项", failed: false)
     }
     var pasteQueueShortcutLabel: String { HotKeyService.label(activeQueueShortcut ?? settings.queueShortcut) }
     /// note：成功时仍需留在浮窗里的说明（如中途跳过的项），不改变成功/失败语义，by AI.Coding。
@@ -1870,23 +2081,25 @@ import LocalClipCore
     }
     public var pasteQueueStatus: String? {
         guard pasteQueueActive else { return nil }
+        if pasteQueueModified { return Self.modifiedQueueMessage }
         if pasteQueueAwaiting { return "粘贴队列 \(pasteQueuePosition)/\(pasteQueue.count) · 当前项已复制，等待手动粘贴后确认" }
         return "粘贴队列 \(pasteQueuePosition)/\(pasteQueue.count) · \(HotKeyService.label(activeQueueShortcut ?? settings.queueShortcut)) 粘贴下一项"
     }
     static let pasteQueueAwaitingReminder = "快捷键不会覆盖当前项：请手动粘贴后点“已手动粘贴，继续”，或点“重试当前项”"
     /// 新队列替换旧队列；快捷键注册失败（冲突）则不启动，by AI.Coding。
     public func startPasteQueue(_ ids: [ClipID]) {
-        guard ids.count >= 2 else { return }
+        guard canActOnResults, ids.count >= 2 else { return }
+        let fingerprints = outputFingerprints(for: ids)
+        guard ids.allSatisfy({ fingerprints[$0] != nil }) else { message = "队列内容已变化，请重新选择"; return }
         let shortcut = pendingQueueShortcut ?? settings.queueShortcut
         guard registerQueueShortcut?(shortcut) == true else {
             message = "队列快捷键 \(HotKeyService.label(settings.queueShortcut)) 注册冲突，请在设置 › 粘贴中更换"; showPasteFeedback?(message, true); return
         }
         pasteQueueTask?.cancel(); pasteQueueTask = nil; pasteQueueGeneration = UUID(); pasteQueueBusy = false
         activeQueueShortcut = shortcut
-        pasteQueueSummaries = ids.map { id in
-            items.first { $0.id == id }.map(HistoryView.displayTitle) ?? "—"
-        }
+        queuePreviewTask?.cancel(); queueFingerprints = fingerprints
         pasteQueue = ids; pasteQueuePosition = 0; pasteQueueWarning = nil; pasteQueueAwaiting = false; pasteQueueRecordedPosition = nil; touchPasteQueue()
+        publishQueuePreview(items.first { $0.id == ids[0] })
         closePanel?(false)
         queueFeedback("已加入粘贴队列 0/\(ids.count) · \(HotKeyService.label(shortcut)) 粘贴下一项", failed: false)
         pasteQueueChanged?()
@@ -1896,7 +2109,9 @@ import LocalClipCore
         pasteQueueTask?.cancel(); pasteQueueTask = nil; pasteQueueGeneration = UUID(); pasteQueueBusy = false
         activeQueueShortcut = nil
         guard !pasteQueue.isEmpty else { return }
-        pasteQueue = []; pasteQueuePosition = 0; pasteQueueSummaries = []; pasteQueueWarning = nil; pasteQueueAwaiting = false; pasteQueueRecordedPosition = nil
+        queuePreviewTask?.cancel(); queuePreviewTask = nil; queuePreview = nil; queueFingerprints = [:]
+        queuePreviewDeadline?.cancel(); queuePreviewDeadline = nil
+        pasteQueue = []; pasteQueuePosition = 0; pasteQueueWarning = nil; pasteQueueAwaiting = false; pasteQueueRecordedPosition = nil
         pasteQueueIdle?.cancel(); pasteQueueIdle = nil
         unregisterQueueShortcut?(); pasteQueueChanged?()
     }
@@ -1914,6 +2129,7 @@ import LocalClipCore
     /// retry：用户点“重试当前项”，重新输出等待确认的那一项；当前项已失效时只跳过并说明，不顺带粘贴下一项。
     public func pasteQueueNext(target: TargetToken?, retry: Bool = false) {
         guard pasteQueueActive, !pasteQueueBusy else { return }
+        if pasteQueueModified { touchPasteQueue(); queueFeedback(Self.modifiedQueueMessage, failed: true); return }
         if pasteQueueAwaiting, !retry { touchPasteQueue(); queueFeedback(pasteQueueAwaitingMessage + "；" + Self.pasteQueueAwaitingReminder, failed: true); return }
         guard let target else { queueFeedback("请先切换到要粘贴的应用", failed: true); return }
         pasteQueueBusy = true; touchPasteQueue()
@@ -1926,9 +2142,22 @@ import LocalClipCore
             var skipped: [Int] = [], shown = false
             while pasteQueuePosition < ids.count {
                 let index = pasteQueuePosition, id = ids[index]
-                let result = await paste.perform(.init(ids: [id], format: format, action: intended, target: target))
+                guard let fingerprint = queueFingerprints[id] else { queueFeedback("队列内容已变化，请重新选择", failed: true); return }
+                let result = await paste.perform(.init(ids: [id], format: format, action: intended, target: target),
+                                                 expectedFingerprints: [id: fingerprint])
                 guard !Task.isCancelled, generation == pasteQueueGeneration else { return }
-                if result == .failed("内容已删除或到期，请重新选择") {
+                if result == .failed(PasteCoordinator.changedContentReason) {
+                    pasteQueueAwaiting = false
+                    refreshQueuePreview()
+                    await queuePreviewTask?.value
+                    guard !Task.isCancelled, generation == pasteQueueGeneration else { return }
+                    if !pasteQueueModified { queueFeedback("队列内容已变化，请重新确认", failed: true) }
+                    else if showsQueuePanel, pasteQueueWarning != Self.modifiedQueueMessage {
+                        queueFeedback(Self.modifiedQueueMessage, failed: true)
+                    }
+                    return
+                }
+                if result == .failed(PasteCoordinator.missingContentReason) {
                     pasteQueuePosition += 1; pasteQueueAwaiting = false; skipped.append(index + 1)
                     if retry { break } else { continue }
                 }
@@ -1962,7 +2191,7 @@ import LocalClipCore
                 shown = true; break
             }
             if !shown, !skipped.isEmpty { queueFeedback("第 \(skipped.map(String.init).joined(separator: "、")) 项已不存在，已跳过", failed: true) }
-            if !pasteQueueActive { stopPasteQueue() } else { pasteQueueChanged?() }
+            if !pasteQueueActive { stopPasteQueue() } else { refreshQueuePreview(); pasteQueueChanged?() }
         }
     }
     /// 用户确认已手动粘贴等待中的当前项：只推进一次，不再写剪贴板或记使用，by AI.Coding。
@@ -1970,7 +2199,7 @@ import LocalClipCore
         guard pasteQueueActive, pasteQueueAwaiting, !pasteQueueBusy else { return }
         pasteQueueAwaiting = false; pasteQueuePosition += 1; touchPasteQueue()
         queueFeedback("已确认手动粘贴 \(pasteQueuePosition)/\(pasteQueue.count)", failed: false)
-        if !pasteQueueActive { stopPasteQueue() } else { pasteQueueChanged?() }
+        if !pasteQueueActive { stopPasteQueue() } else { refreshQueuePreview(); pasteQueueChanged?() }
     }
     // MARK: A2 图片文字搜索：后台索引与手动“复制图中文字”分开控制，关闭本功能不影响手动识别，by AI.Coding。
     private(set) lazy var imageTextIndexer: ImageTextIndexer = {
@@ -1995,16 +2224,14 @@ import LocalClipCore
         imageTextIndexer.start(since: since, backfill: true); imageTextIndexing = true
     }
     public func stopImageTextIndexing() { imageTextIndexer.stop(); imageTextIndexing = false }
+    /// 清除随设置队列串行提交，上一批尚未完成的停用操作仍然生效。
     public func clearImageTextIndex() {
         imageTextIndexer.stop(status: nil); imageTextIndexing = false; imageTextIndexer.halted = false
         // 开启状态下清除：先把起点移到现在，已清除的图片不会被自动重新识别；需要时再点“为已有图片建立索引”。
         // 闭包作用于最新设置：用户同时关闭功能时保持关闭，不会被清除操作重新打开。
         let now = clock.now()
+        pendingImageTextClear = true
         updateSettings { if $0.imageTextSearchSince != nil { $0.imageTextSearchSince = now } }
-        Task {
-            do { try await store.clearImageText(); imageTextStatus = "已清除图片文字索引" }
-            catch { imageTextStatus = "图片文字索引清除未完成" }
-        }
     }
     /// 关闭、隐藏内容或派生表不可用时停止并丢弃在途结果；开启时只自动处理开启后的新图片，运行中重复调用不重启。
     func syncImageTextIndex() {
@@ -2040,7 +2267,16 @@ import LocalClipCore
         copyImageText(id: id, fromDetail: fromDetail, action: modifiers.contains(.option) ? .copy : .directPaste)
     }
     private func recognizeText(id: ClipID, origin: ImageTextOrigin, action: PasteAction) {
-        guard canDisplayContents else { return }
+        let input = currentInput
+        @MainActor func canRecognize() -> Bool {
+            if origin == .manager { return true }
+            guard currentInput == input else { return false }
+            // 首屏还未发布时，显式给定的 ID 不依赖任何旧选择。
+            if publishedSearch == nil, items.isEmpty, query.isEmpty,
+               !listState.queryStatus.switching, !listState.queryStatus.failed { return true }
+            return canActOnResults && contains(id)
+        }
+        guard canDisplayContents, canRecognize() else { return }
         cancelImageText()
         imageTextOrigin = origin
         let generation = imageTextGeneration, clipboardCount = paste.clipboardChangeCount
@@ -2056,7 +2292,7 @@ import LocalClipCore
                 let metadata = try await store.metadata(id: id, at: clock.now())
                 let currentSettings = try await store.settings()
                 try Task.checkCancellation()
-                guard generation == imageTextGeneration, canDisplayContents,
+                guard generation == imageTextGeneration, canDisplayContents, canRecognize(),
                       !currentSettings.hideContents, isVisible(metadata.summary) else { return }
                 let text = lines.joined(separator: "\n")
                 if action == .directPaste {
@@ -2081,7 +2317,7 @@ import LocalClipCore
     /// 两列转换菜单按需读取所选内容并逐项判定；不适用置灰，按住⌥沿用仅复制，by AI.Coding。
     public func showTransformMenu(ids explicit: [ClipID]? = nil, atSelectedCard: Bool = false) {
         let ids = explicit ?? orderedSelection
-        guard canDisplayContents, panelVisible, !ids.isEmpty else { return }
+        guard canActOnResults, canDisplayContents, panelVisible, !ids.isEmpty else { return }
         // 主动完成详情到转换的交接，不把新菜单挂在即将关闭的详情浮窗上，by AI.Coding。
         if showingDetail { showingDetail = false; detailVisibilityChanged() }
         transformMenu?.close()
@@ -2097,7 +2333,7 @@ import LocalClipCore
             catch { message = "转换不可用，记录已变化"; return }
             let (available, reason) = await Task.detached { Self.transformAvailability(records) }.value
             // 转换使用自己的请求代次；内容/选择失效仍会撤销，单纯释放详情预览不会误取消。
-            guard canDisplayContents, panelVisible, request == transformMenuRequest,
+            guard canActOnResults, canDisplayContents, panelVisible, request == transformMenuRequest,
                   explicit != nil || ids == orderedSelection else { return }
             // ⌘T在所选卡片左上角弹出；鼠标入口在指针处弹出。
             let view = HistoryDragBridge.DragView.view(for: ids[0])
@@ -2133,17 +2369,19 @@ import LocalClipCore
     }
     /// 单项记录另存为文件，缓存文件导出历史副本，富文本与链接沿用已有格式，by AI.Coding。
     public func saveSelectedToFile() {
-        guard let selectedID else { return }
+        guard canActOnResults, let selectedID, let expected = outputFingerprints(for: [selectedID])[selectedID] else { return }
         Task {
             do {
                 let access = try await store.exportAccess(id: selectedID)
                 let summary = try await store.metadata(id: selectedID, at: clock.now()).summary
+                guard summary.outputFingerprint == expected else { throw StoreError.stalePreview }
                 let items = try await Task.detached { try access.itemTypes() }.value
                 guard items.count == 1, let types = items.first else { message = "多项记录请拖到Finder，每项生成一个文件"; return }
                 if types.contains(SupportedType.fileURL) {
                     guard let name = try await Task.detached(operation: { try access.savedFileName(index: 0) }).value else {
                         message = "这条文件记录没有历史副本，可将可用的原文件拖到Finder"; return
                     }
+                    guard canActOnResults, self.selectedID == selectedID else { return }
                     let panel = NSSavePanel()
                     panel.canCreateDirectories = true; panel.isExtensionHidden = false
                     panel.nameFieldStringValue = name
@@ -2165,13 +2403,12 @@ import LocalClipCore
                     }
                 }
                 // 链接（含纯文本网址）默认存为.webloc，纯文本网址另保留文本格式可选，by AI.Coding。
-                let link: String? = if types.contains(SupportedType.url) { String(decoding: try access.itemData(index: 0, type: SupportedType.url), as: UTF8.self) }
-                    else if summary.kind == .url, types.contains(SupportedType.string) { ClipboardPayload.webLink(String(decoding: try access.itemData(index: 0, type: SupportedType.string), as: UTF8.self))?.absoluteString }
-                    else { nil }
-                if let link {
-                    options.insert(("链接（.webloc）", "webloc", { try PropertyListSerialization.data(fromPropertyList: ["URL": link], format: .xml, options: 0) }), at: 0)
+                if types.contains(SupportedType.url) || (summary.kind == .url && types.contains(SupportedType.string)) {
+                    let type = types.contains(SupportedType.url) ? SupportedType.url : SupportedType.string
+                    options.insert(("链接（.webloc）", "webloc", { try ContentExportProvider.webLocationData(access: access, type: type) }), at: 0)
                 }
                 guard !options.isEmpty else { message = "该记录没有可存储的内容"; return }
+                guard canActOnResults, self.selectedID == selectedID else { return }
                 let panel = NSSavePanel()
                 panel.canCreateDirectories = true; panel.isExtensionHidden = false
                 panel.nameFieldStringValue = ContentInspector.fileName(base: ContentInspector.exportBaseName(title: summary.title, copiedAt: summary.lastCopiedAt), index: nil, fileExtension: options[0].fileExtension)
@@ -2185,7 +2422,11 @@ import LocalClipCore
                 let chosen = options[(panel.accessoryView as? NSPopUpButton)?.indexOfSelectedItem ?? 0].data
                 withExtendedLifetime(picker) {}
                 // 用户已在保存面板确认覆盖；原子写入不留下半截文件。
-                try await Task.detached { try chosen().write(to: url, options: .atomic) }.value
+                try await Task.detached {
+                    let data = try chosen()
+                    try access.checkValid()
+                    try data.write(to: url, options: .atomic)
+                }.value
             } catch { message = "存储失败，记录已变化或目标不可写" }
         }
     }
@@ -2196,17 +2437,18 @@ import LocalClipCore
         return payload.fileURLs ?? (declared.isEmpty && payload.kind == .url ? payload.plainText.flatMap(ClipboardPayload.webLink).map { [$0] } ?? [] : declared)
     }
     public func openSelected(reveal: Bool = false, withApplication: Bool = false) {
-        guard canDisplayContents, let selectedID else { return }
+        guard canActOnResults, canDisplayContents, let selectedID, let expected = outputFingerprints(for: [selectedID])[selectedID] else { return }
         let visibility = contentGeneration
         Task {
             do {
                 let payload = try await store.loadPayload(id: selectedID, at: clock.now())
-                guard canDisplayContents, visibility == contentGeneration, self.selectedID == selectedID else { return }
+                guard canActOnResults, canDisplayContents, visibility == contentGeneration, self.selectedID == selectedID else { return }
                 let urls = Self.openTargets(payload)
                 guard !urls.isEmpty else { message = "没有可打开的链接或文件"; return }
                 var url = urls[0]
                 if urls.count > 1 { let picker = NSAlert(); picker.messageText = "选择要打开的对象"; let popup = NSPopUpButton(frame: NSRect(x:0,y:0,width:400,height:26)); popup.addItems(withTitles: urls.map { $0.isFileURL ? $0.lastPathComponent : $0.absoluteString }); picker.accessoryView = popup; picker.addButton(withTitle:"打开"); picker.addButton(withTitle:"取消"); guard picker.runModal() == .alertFirstButtonReturn else { return }; url = urls[popup.indexOfSelectedItem] }
-                _ = try await store.metadata(id: selectedID, at: clock.now())
+                guard try await store.metadata(id: selectedID, at: clock.now()).summary.outputFingerprint == expected,
+                      canActOnResults, canDisplayContents, self.selectedID == selectedID else { throw StoreError.stalePreview }
                 if url.isFileURL, !FileManager.default.fileExists(atPath: url.path) { message = "原文件已移动或删除，找不到可打开的文件"; return }
                 if reveal && url.isFileURL { NSWorkspace.shared.activateFileViewerSelecting([url]) }
                 else if withApplication && url.isFileURL {

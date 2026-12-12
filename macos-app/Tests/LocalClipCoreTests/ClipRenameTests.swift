@@ -35,7 +35,7 @@ struct ClipRenameTests {
         var lowered = try await store.settings(); lowered.quotaBytes = 350 * 1024
         let file = root.appendingPathComponent("History/history.sqlite")
         let db = try SQLiteConnection(file); try db.configure(); try Schema.writeSettings(db, lowered); try db.close()
-        let constrained = try HistoryStore(location: root), before = try Data(contentsOf: file)
+        let constrained = try HistoryStore(location: root, initialSettings: lowered), before = try Data(contentsOf: file)
         await #expect(throws: StoreError.quotaExceeded) { try await constrained.renameClip(id: ids[0], title: "No room") }
         #expect(try Data(contentsOf: file) == before)
         #expect(try await constrained.search(.init()).items.count == 3)

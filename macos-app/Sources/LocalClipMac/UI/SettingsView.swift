@@ -99,7 +99,11 @@ public struct SettingsView: View {
                             case .downloading:
                                 HStack { ProgressView().controlSize(.small); Text("正在下载更新…") }
                             case .ready:
-                                Button("安装并重启") { Task { await updates.installAndRestart() } }.buttonStyle(.borderedProminent)
+                                HStack {
+                                    Button(updates.checking ? "正在检查…" : "检查更新") { Task { await updates.check(manual: true) } }
+                                    Button("安装 \(updates.available?.version ?? "") 并重启") { Task { await updates.installAndRestart() } }
+                                        .buttonStyle(.borderedProminent)
+                                }.disabled(updates.checking)
                             case .installing:
                                 HStack { ProgressView().controlSize(.small); Text("正在准备安装…") }
                             case .manualOnly:
@@ -119,7 +123,7 @@ public struct SettingsView: View {
                             LabeledContent(loginStatus) { Button("打开登录项…") { login.openSettings() } }.foregroundStyle(.secondary)
                         }
                     } header: { Text("外观与启动") } footer: {
-                        Text("自动检查每天最多一次；新版本会自动下载并验签，仅点击“安装并重启”后更新，普通退出不会安装。更新前保留旧应用及历史、设置快照，不发送剪贴板内容。当前使用临时签名，更新后 macOS 可能要求重新授予辅助功能权限。").settingsFootnote()
+                        Text("每天最多自动检查一次。新版本会自动下载并验签，点击安装后才会重启更新。普通退出不会安装。更新前备份历史和设置，不发送剪贴板内容。当前使用临时签名，更新后 macOS 可能要求重新授予辅助功能权限。").settingsFootnote()
                     }
                     Section {
                         // 开关传递绝对用户意图，不能由启动时的新配置反转，by AI.Coding。
@@ -188,12 +192,12 @@ public struct SettingsView: View {
                         Button("添加可识别的编辑器应用…", action: chooseSmartPasteEditor)
                     } header: { Text("代码") } footer: {
                         Text("开启后，粘贴到列表中的编辑器时插入代码文件正文；Finder、未知目标或读取失败仍粘贴原文件。默认关闭，默认没有应用获准。").settingsFootnote()
-                        settingsLimits("确认是文本编辑目标时才粘贴正文。拖出代码文件时提供正文，拖到编辑器插入代码，拖到Finder仍复制原文件。代码片段语法高亮始终启用。多文件按顺序用换行分隔；每文件最多4MiB，合计8MiB。仅将所选应用未暴露文本控件的AXWindow视为编辑器；所选应用的窗口（包括其中未被识别为终端的终端面板）可能收到文件正文，终端应用及已标记的终端上下文仍被排除。")
+                        settingsLimits("名单只限制直接粘贴。开启后，拖出代码文件会同时提供正文和文件，由接收应用选择格式，名单外的应用也能读取正文。多文件正文按顺序用换行分隔，每个文件最多 4 MiB，合计 8 MiB。直接粘贴时，所选应用没有暴露文本控件的窗口也可能收到正文，包括未被识别的内嵌终端。已识别的终端和安全输入框不会收到转换后的正文。代码片段语法高亮始终启用。")
                     }
                 }
                 if section == .privacy {
                     Section {
-                        Toggle("隐藏历史内容", isOn: setting(\.hideContents)).help("开启后面板、预览与队列浮窗不显示正文；复制与粘贴照常").background(SettingsScrollerHider())
+                        Toggle("隐藏历史内容", isOn: setting(\.hideContents)).help("面板、预览与队列浮窗隐藏正文。快速切换仍显示自定义名称、来源和类型。复制与粘贴照常。").background(SettingsScrollerHider())
                         Toggle("限制系统窗口共享读取", isOn: setting(\.excludeFromSharing)).help("开启后截图、录屏与共享通常看不到 LocalClip 的窗口")
                         Toggle("排除应用位于前台时停止监控", isOn: setting(\.pauseWhenExcludedFrontmost)).help("开启后，排除列表中的应用在前台期间复制的内容都不记录")
                         // 保留声明来源契约，将普通应用的排除前提放在列表旁，by AI.Coding。
@@ -210,7 +214,7 @@ public struct SettingsView: View {
                         Button("添加要排除的应用…", action: chooseApplication)
                     } footer: {
                         Text("排除只对声明来源的应用生效；要停止记录某个应用，请开启“前台时停止监控”。新增排除不会删除已有历史；数据保存在本机，未宣称加密，不上传剪贴板内容。").settingsFootnote()
-                        settingsLimits("排除仅按 org.nspasteboard.source 声明的 bundleID 匹配；前台推断与未知来源不参与应用排除，需要停止记录时请停止监控。开启“前台时停止监控”后，排除应用处于前台的整个区间都不记录，退出区间不补采。敏感/临时标记在正文读取前整次过滤，不能识别所有密码。共享限制使用公开 NSWindow 属性，不能保证所有录屏方式隐藏本窗口。")
+                        settingsLimits("排除仅匹配 org.nspasteboard.source 声明的应用标识，前台推断与未知来源不参与匹配。开启“前台时停止监控”后，排除应用处于前台时不记录，离开后不补采。读取正文前会过滤带有敏感、临时或自动生成标记的整次复制，无法识别所有密码。系统共享限制不能保证所有录屏方式隐藏窗口。历史库未加密。清空历史不会删除已导出的文件和更新快照。快照位于 ~/Library/Application Support/LocalClip-UpdateBackups，更新成功后至多保留最近一份，满 7 天后清理。回滚和救援快照不会自动清理。")
                     }
                     // A2：图片文字搜索默认关闭；识别在本机进行，识别文字保存用于搜索，可独立清除，by AI.Coding。
                     Section {
@@ -229,7 +233,7 @@ public struct SettingsView: View {
                         else if let status = model.imageTextStatus { Text(status).font(.caption).foregroundStyle(.secondary) }
                     } footer: {
                         Text("开启后，本机用系统文字识别读取之后复制的图片，识别出的文字保存在本机历史库中用于搜索，不上传。已有图片需点“为已有图片建立索引”，可随时停止、下次继续。关闭后不再识别、不再按图片文字命中；索引保留以便再次开启，可单独清除，开启状态下清除后只为之后复制的图片自动识别。“复制图中文字”不受此开关影响。").settingsFootnote()
-                        settingsLimits("目前只识别历史中保存的图片数据，不读取文件引用、PDF 或多页文档；开启“隐藏历史内容”时停止识别，取消隐藏后自动继续识别新图片，已有图片需再点一次建立索引。识别索引计入容量，空间不足时停止索引，不为此删除历史；新内容需要空间时会先清空图片文字索引。")
+                        settingsLimits("仅识别历史中保存的图片数据，不读取文件引用、PDF 或多页文档。隐藏历史内容时停止识别，取消隐藏后自动继续识别新图片，已有图片需再点一次建立索引。识别索引计入容量，空间不足时停止索引，不为建立索引删除历史。")
                     }
                 }
                 if section == .storage {
@@ -268,7 +272,7 @@ public struct SettingsView: View {
                             Button("清空普通历史…", role: .destructive) { model.change(.clearOrdinary, fromSettings: true) }
                         }
                     } footer: {
-                        Text("收藏或加入自定义分类的记录不会因期限或自动淘汰被删除，但计入容量；容量满时保留旧历史、跳过新增。降低设置前会预览确认。").settingsFootnote()
+                        Text("收藏和已归类的记录计入容量，受期限与自动淘汰保护。写入空间不足时，先淘汰最旧的普通记录，再依次清理缩略图和图片文字索引。仍不足则放弃本次写入，并回滚本次淘汰。降低限制前会预览确认。").settingsFootnote()
                         settingsLimits("历史输出文件包括拖出的图片和从历史恢复的缓存文件，可单独清理。历史库中保存的副本计入容量。期限按最近有效用户复制起算；浏览和自身恢复不续期。1MiB = 1,048,576 字节。")
                     }
                 }
@@ -282,8 +286,9 @@ public struct SettingsView: View {
                         Toggle("启用本机阶段计时日志", isOn: setting(\.timingEnabled))
                     } footer: {
                         VStack(alignment: .leading, spacing: 6) {
-                            Text("计时日志只记录阶段、条数和毫秒，不含正文、文件路径、URL或搜索词。数据目录：LocalClip-LocalEdition。全新数据模型，不兼容或迁移旧库。")
-                            Text("支持文本、URL、RTF、简单HTML、PNG/TIFF/JPEG和文件引用；每次32项、表示数据50MiB。文件不备份本体，原件删除后无法恢复。Finder中双击文件复制到当前文件夹。RTFD、云同步、AI不在此版本。")
+                            Text("计时日志只记录阶段、条数和毫秒，不含正文、文件路径、URL 或搜索词。支持将 v5 历史库升级到 v6，无法打开其他版本。请退出应用后备份整个 LocalClip-LocalEdition 目录。")
+                            Button("显示数据目录") { NSWorkspace.shared.activateFileViewerSelecting([AppDelegate.storageLocation()]) }
+                            Text("支持文本、URL、RTF、简单 HTML、PNG/TIFF/JPEG 和文件引用，每次最多 32 项、表示数据共 50 MiB。普通文件依赖原件。临时或缓存目录中符合条件的文件可能保存本地副本，受读取权限和大小限制。原件不可用时，只有已保存副本的文件可恢复。")
                         }.settingsFootnote()
                     }
                 }
@@ -320,8 +325,8 @@ public struct SettingsView: View {
         .onAppear { model.settingsVisibilityChanged(true); model.actualPanelHeight = max(280, model.settings.panelHeight); retention = String(model.settings.retentionDays); quota = String(model.settings.quotaBytes / MiB); refreshLogin(); permitted = MacApplicationClient().permitted; registerStorageDraft() }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in refreshLogin(); permitted = MacApplicationClient().permitted }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { notification in
-            // 复用设置窗口重开时应用可能一直激活；仅刷新系统登录项，不覆盖未应用草稿或改动权限。
-            if notification.object is SettingsWindow { refreshLogin() }
+            // 非激活设置窗口也需在返回时重新读取授权状态，保留未应用的草稿。
+            if notification.object is SettingsWindow { refreshLogin(); permitted = MacApplicationClient().permitted }
         }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.willCloseNotification)) { notification in
             // 窗口保留用于再次打开；关闭时立即停止录制，不依赖SwiftUI销毁视图。

@@ -84,12 +84,21 @@ import LocalClipUpdateKit
 
     /// found在确认有签名更新包、开始下载前回调，让手动入口不必等下载完成即可告知用户。
     public func check(manual: Bool, found: ((Release) -> Void)? = nil) async {
-        guard !checking, staged == nil, phase != .installing else { return }
+        guard !checking, manual || staged == nil, phase != .installing else { return }
         // 等待期间也占用 checking，阻止上一轮维护完成后又启动下一轮维护。
         checking = true
         defer { checking = false; onChange?() }
         // 等待维护结束再开始版本请求；保留手动请求，避免新下载被误当作中断下载回收。
         if let maintenanceTask { await maintenanceTask.value }
+        guard !Task.isCancelled, manual || automaticEnabled else { return }
+        let previous = staged, previousRelease = available
+        // 检查和下载新版本时不移除已验签包。网络、验签或取消失败均可直接安装原包。
+        defer {
+            if let previous, staged?.directory == previous.directory {
+                available = previousRelease
+                phase = .ready
+            }
+        }
         manualResult = nil
         // 按尝试而非成功限频；离线或服务错误不能让每分钟维护都重试，手动检查仍可立即重试。
         defaults.set(now().timeIntervalSince1970, forKey: Self.lastCheckKey)
@@ -97,6 +106,7 @@ import LocalClipUpdateKit
         request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         do {
             let (data, response) = try await fetch(request)
+            try Task.checkCancellation()
             // 只信任GitHub自身的发布页链接，响应中的其他地址一律不打开。
             guard (response as? HTTPURLResponse)?.statusCode == 200,
                   let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -104,12 +114,19 @@ import LocalClipUpdateKit
                   let page = (json["html_url"] as? String).flatMap(URL.init(string:)),
                   page.scheme == "https", page.host == "github.com", page.user == nil, page.password == nil,
                   page.path.hasPrefix("/yuhui0531/local-clip/releases/") else { throw URLError(.badServerResponse) }
+            if let previous, !AppVersion.isNewer(tag, than: previous.manifest.version) {
+                manualResult = "未发现比已下载的 \(previous.manifest.version) 更新的版本"
+                return
+            }
             available = AppVersion.isNewer(tag, than: Self.currentVersion) ? Release(version: AppVersion.marketing(tag), page: page) : nil
             phase = .idle
             if let release = available {
                 // 用户可能在版本请求尚未返回时关闭开关，此时也不能开始下载。
                 guard manual || automaticEnabled else { return }
                 guard let assets = UpdateDownloadService.assets(from: json, tag: tag, version: release.version) else {
+                    if let previous {
+                        manualResult = "\(release.version) 暂无可验证的更新包，仍可安装 \(previous.manifest.version)"
+                    }
                     phase = .manualOnly
                     return
                 }
@@ -118,21 +135,26 @@ import LocalClipUpdateKit
                 let task = Task { try await prepareUpdate(assets, release.version) }
                 downloadTask = task
                 do {
-                    let result = try await task.value
-                    if task.isCancelled {
-                        try? FileManager.default.removeItem(at: result.directory)
+                    let result = try await withTaskCancellationHandler { try await task.value } onCancel: { task.cancel() }
+                    if task.isCancelled || Task.isCancelled {
+                        if result.directory != previous?.directory { try? FileManager.default.removeItem(at: result.directory) }
                         phase = .idle
+                    } else if let previous, result.manifest.build <= previous.manifest.build {
+                        manualResult = "新包的构建号没有升高，仍可安装 \(previous.manifest.version)"
                     } else {
                         staged = result; phase = .ready
                         defaults.set(result.directory.path, forKey: Self.readyKey)
                     }
                 } catch {
                     phase = task.isCancelled ? .idle : .failed("下载失败：\(error.localizedDescription)；原版本未改变")
+                    if let previous, !task.isCancelled {
+                        manualResult = "下载或验证 \(release.version) 失败，仍可安装 \(previous.manifest.version)"
+                    }
                 }
                 downloadTask = nil; backgroundDownload = false
             } else if manual { manualResult = "已是最新版本" }
         } catch {
-            if manual { manualResult = "检查失败，请稍后重试" }
+            if manual, !Task.isCancelled { manualResult = "检查失败，请稍后重试" }
         }
     }
 
@@ -145,7 +167,7 @@ import LocalClipUpdateKit
 
     /// 唯一安装入口；下载完成、普通退出或重复点击均不能绕过此状态门控。
     public func installAndRestart() async {
-        guard phase == .ready, let staged else { return }
+        guard !checking, phase == .ready, let staged else { return }
         defaults.removeObject(forKey: Self.readyKey)
         phase = .installing; onChange?()
         do { try await installUpdate(staged) }

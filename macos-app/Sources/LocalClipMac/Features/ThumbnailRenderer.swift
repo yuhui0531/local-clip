@@ -4,11 +4,16 @@ import ImageIO
 import UniformTypeIdentifiers
 import LocalClipCore
 public enum ThumbnailResult: Sendable { case image(Data), unavailable, tooManyPixels }
+extension PixelSize {
+    var exceedsPreviewLimit: Bool { width <= 0 || height <= 0 || width > 40_000_000 / height }
+    var previewLimitMessage: String { "图片为 \(label) 像素，超过 40 MP，无法预览。仍可复制原件。" }
+}
 public enum ThumbnailRenderer {
     /// 按原顺序尝试图片表示；某一格式损坏不遮蔽其它有效格式，超过40MP仍不解码。
     public static func render(_ payload: ClipboardPayload) -> ThumbnailResult {
         var exceededPixelLimit = false
         for representation in payload.items.flatMap(\.representations) where [SupportedType.png, SupportedType.tiff, SupportedType.jpeg].contains(representation.type) {
+            guard !Task.isCancelled else { return .unavailable }
             switch render(representation.data) {
             case .image(let data): return .image(data)
             case .tooManyPixels: exceededPixelLimit = true
@@ -26,12 +31,21 @@ public enum ThumbnailRenderer {
         guard let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary) else { return .unavailable }
         return render(source)
     }
-    /// ImageIO 也可读取 PDF 等文档。自动放大只处理实际的图片内容。
+    /// 按 ImageIO 识别出的实际格式判断。原生三种图片不依赖系统类型注册，PDF 等文档仍交给文件预览。
+    static func isImageFileSource(_ source: CGImageSource) -> Bool {
+        guard let identifier = CGImageSourceGetType(source) as String? else { return false }
+        switch identifier {
+        case SupportedType.png, SupportedType.jpeg, SupportedType.tiff: return true
+        case UTType.svg.identifier: return false
+        default: return UTType(identifier)?.conforms(to: .image) == true
+        }
+    }
+
     static func imageFileThumbnail(at url: URL, savedCopy: ClipExportAccess?) -> ThumbnailResult {
+        guard !Task.isCancelled else { return .unavailable }
         let options = [kCGImageSourceShouldCache: false] as CFDictionary
         func imageThumbnail(_ source: CGImageSource?) -> ThumbnailResult {
-            guard let source, let identifier = CGImageSourceGetType(source),
-                  UTType(identifier as String)?.conforms(to: .image) == true else { return .unavailable }
+            guard let source, isImageFileSource(source) else { return .unavailable }
             return render(source)
         }
         if FileReferencePreviewVersion.read([url]) != nil {
@@ -41,7 +55,7 @@ public enum ThumbnailRenderer {
             case .unavailable: break
             }
         }
-        guard let data = try? savedCopy?.savedFileData(index: 0) else { return .unavailable }
+        guard !Task.isCancelled, let data = try? savedCopy?.savedFileData(index: 0) else { return .unavailable }
         return imageThumbnail(CGImageSourceCreateWithData(data as CFData, options))
     }
     /// 只解析图片头部前缀取像素尺寸，不解码像素；TIFF尾部IFD等解析不到时返回nil，by AI.Coding。
@@ -55,21 +69,26 @@ public enum ThumbnailRenderer {
         CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary).flatMap(pixelSize)
     }
     /// EXIF方向5–8为旋转90°，宽高互换后与显示一致。
-    private static func pixelSize(_ source: CGImageSource) -> PixelSize? {
+    static func pixelSize(_ source: CGImageSource) -> PixelSize? {
         guard let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
               let width = (properties[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue, let height = (properties[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue,
               width > 0, height > 0 else { return nil }
         let orientation = (properties[kCGImagePropertyOrientation] as? NSNumber)?.intValue ?? 1
         return (5...8).contains(orientation) ? PixelSize(width: height, height: width) : PixelSize(width: width, height: height)
     }
+    /// 首帧按显示尺寸解码，缩略图和放大预览共用方向与像素预算。
+    static func decode(_ source: CGImageSource, maxPixelSize: Int) -> CGImage? {
+        guard !Task.isCancelled, let size = pixelSize(source), !size.exceedsPreviewLimit else { return nil }
+        let options: [CFString: Any] = [kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceThumbnailMaxPixelSize: min(maxPixelSize, max(size.width, size.height)),
+            kCGImageSourceCreateThumbnailWithTransform: true, kCGImageSourceShouldCacheImmediately: true]
+        return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
+    }
     /// 只派生第一帧的有界缩略图，不修改原始图片或多页TIFF。
     private static func render(_ source: CGImageSource) -> ThumbnailResult {
-        guard let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
-              let width = properties[kCGImagePropertyPixelWidth] as? NSNumber, let height = properties[kCGImagePropertyPixelHeight] as? NSNumber else { return .unavailable }
-        guard width.int64Value > 0, height.int64Value > 0, width.int64Value <= 40_000_000 / height.int64Value else { return .tooManyPixels }
-        let options: [CFString: Any] = [kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceThumbnailMaxPixelSize: 800,
-            kCGImageSourceCreateThumbnailWithTransform: true, kCGImageSourceShouldCacheImmediately: true]
-        guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return .unavailable }
+        guard !Task.isCancelled, let size = pixelSize(source) else { return .unavailable }
+        guard !size.exceedsPreviewLimit else { return .tooManyPixels }
+        guard let image = decode(source, maxPixelSize: 800), !Task.isCancelled else { return .unavailable }
         let output = NSMutableData()
         guard let destination = CGImageDestinationCreateWithData(output, UTType.png.identifier as CFString, 1, nil) else { return .unavailable }
         CGImageDestinationAddImage(destination, image, nil)
@@ -125,24 +144,43 @@ public actor DerivedContentService {
         if case .unavailable = value, task.isCancelled, !Task.isCancelled { return await thumbnail(id: id) }
         return value
     }
-    /// 文件摘要可能截断路径。用原始引用读取首张图，原件不可用时尝试采集时保存的副本和图片表示。
+    /// 快速切换的任务归当前会话所有，取消不影响卡片共享任务。多图只加载首张可用项。
     func switcherThumbnail(for item: ClipSummary) async -> ThumbnailResult {
-        if item.kind == .image { return await thumbnail(id: item.id) }
-        guard item.kind == .file || item.kind == .mixed,
-              let detail = try? await store.detail(id: item.id, at: clock.now()),
-              !Task.isCancelled, let first = detail.payload.items.first else { return .unavailable }
-        let access = detail.savedFileCopyIndexes.contains(0) ? try? await store.exportAccess(id: item.id) : nil
-        let result = await Task.detached(priority: .utility) {
-            if let url = first.fileURL,
-               case let .image(data) = ThumbnailRenderer.imageFileThumbnail(at: url, savedCopy: access) {
-                return ThumbnailResult.image(data)
+        guard !Task.isCancelled, [.image, .file, .mixed].contains(item.kind) else { return .unavailable }
+        do {
+            if item.kind == .image, let cached = try await store.thumbnail(id: item.id, at: clock.now()) {
+                return .image(cached)
             }
-            return ThumbnailRenderer.render(.init([first]))
-        }.value
-        guard !Task.isCancelled, case .image = result,
-              let current = try? await store.metadata(id: item.id, at: clock.now()),
-              current.summary.contentFingerprint == detail.summary.contentFingerprint else { return .unavailable }
-        return result
+            let index = try await store.previewIndex(id: item.id, at: clock.now())
+            guard index.metadata.summary.contentFingerprint == item.contentFingerprint else { return .unavailable }
+            var exceeded = false
+            for position in index.types.indices where position == 0 || item.kind == .image {
+                let value = try await store.previewItem(index, item: position, at: clock.now())
+                let access = index.savedFileCopyIndexes.contains(position) ? try? await store.exportAccess(id: item.id) : nil
+                let result = await Self.renderSwitcherThumbnail(value, access: access)
+                try Task.checkCancellation()
+                switch result {
+                case .unavailable: continue
+                case .tooManyPixels: exceeded = true
+                case .image(let data):
+                    if item.kind == .image {
+                        _ = try await store.cacheThumbnail(id: item.id, revision: index.metadata.revision, data: data)
+                    }
+                    let current = try await store.metadata(id: item.id, at: clock.now())
+                    return current.summary.contentFingerprint == item.contentFingerprint ? result : .unavailable
+                }
+            }
+            return exceeded ? .tooManyPixels : .unavailable
+        } catch { return .unavailable }
+    }
+    private nonisolated static func renderSwitcherThumbnail(_ value: PasteboardItemValue, access: ClipExportAccess?) async -> ThumbnailResult {
+        if let url = value.fileURL {
+            switch ThumbnailRenderer.imageFileThumbnail(at: url, savedCopy: access) {
+            case .unavailable: break
+            case let result: return result
+            }
+        }
+        return ThumbnailRenderer.render(.init([value]))
     }
 
     /// 不可见/删除时取消派生；提交端仍有独立版本验证。

@@ -3,7 +3,12 @@ import Foundation
 import Testing
 @testable import LocalClipCore
 @testable import LocalClipMac
-@MainActor final class FakeApplications: ApplicationClient {
+@MainActor final class FakeApplications: PasteSessionProviding {
+    var sessionForPaste: ((TargetToken) -> any ApplicationClient)?
+    var focusReady = true
+    func pasteSession(for target: TargetToken) -> any ApplicationClient {
+        sessionForPaste?(target) ?? self
+    }
     var targetKind: PasteTargetKind = .unknown
     var classifications = 0
     var classificationsBeforeRestore = 0
@@ -30,11 +35,50 @@ import Testing
     func activate(_ target: TargetToken) -> Bool { activations += 1; if activationOK { current = target }; onActivate?(); return activationOK }
     var pasteFailureReason: String? { nil }
     func requestPastePermission() {}
-    func isPasteFocusReady(_ target: TargetToken) -> Bool { isFrontmost(target) }
+    func isPasteFocusReady(_ target: TargetToken) -> Bool { focusReady && isFrontmost(target) }
     func restorePasteFocus(_ target: TargetToken) -> Bool { restoreCount += 1; onRestore?(); return isFrontmost(target) }
     func sendPaste(_ target: TargetToken, ifClipboardUnchanged stillValid: () -> Bool) -> Bool { guard stillValid(), permitted, isFrontmost(target) else { return false }; events += 1; return true }
 }
 @MainActor struct EndToEndTests {
+    /// 默认仅复制纯文本时，双击仍恢复原表示。模拟 Finder 身份失效，不访问真实 Finder。
+    @Test(arguments: ["text", "rich", "image", "file", "finder"])
+    func doubleClickAlwaysRestoresOriginalFormat(_ kind: String) async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        var settings = SettingsSnapshot()
+        settings.defaultFormat = .plainText; settings.defaultAction = .copy; settings.moveUsedToFront = false
+        let store = try HistoryStore(location: root, initialSettings: settings)
+        let raw = RawBoard(), board = MacPasteboardClient(access: raw), apps = FakeApplications()
+        let capture = CaptureCoordinator(board: board, store: store)
+        let paste = PasteCoordinator(board: board, applications: apps, store: store, capture: capture)
+        let model = HistoryViewModel(store: store, capture: capture, paste: paste, derived: DerivedContentService(store: store))
+        let values: [Representation]
+        switch kind {
+        case "rich": values = [.init(SupportedType.string, Data("text".utf8)), .init(SupportedType.html, Data("<b>text</b>".utf8))]
+        case "image": values = [.init(SupportedType.png, Data([1, 2, 3]))]
+        case "file", "finder":
+            let file = root.appendingPathComponent("sample.txt"); try Data("sample".utf8).write(to: file)
+            values = [.init(SupportedType.fileURL, Data(file.absoluteString.utf8))]
+        default: values = [.init(SupportedType.string, Data("text".utf8))]
+        }
+        guard case .inserted(let id) = try await store.ingest(.init(payload: .init([.init(values)])), at: SystemClock().now()) else { throw StoreError.notFound }
+        try await model.start(); capture.stop()
+        let deadline = ContinuousClock.now + .seconds(10)
+        while (model.historyBusy || !model.contains(id)) && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+        model.target = kind == "finder" ? TargetToken(pid: 987, bundleID: "com.apple.finder", launchedAt: 42) : apps.remembered
+        model.doubleClick(id)
+        while model.panelPasteInProgress && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+        for value in values { #expect(raw.items.first?[value.type] == value.data) }
+        if kind == "finder" {
+            #expect(model.message.contains("Finder文件夹") && apps.events == 0)
+        } else { #expect(apps.events == 1) }
+        if kind == "rich" {
+            model.perform()
+            while model.panelPasteInProgress && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+            #expect(raw.items.first?[SupportedType.html] == nil && raw.items.first?[SupportedType.string] == values[0].data)
+            #expect(apps.events == 1)
+        }
+    }
     /// 摘要校验失败必须报告记录损坏，且不得覆写剪贴板，by AI.Coding。
     @Test func corruptedStoredTextReportsDamageOnCopy() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

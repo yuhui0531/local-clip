@@ -8,6 +8,14 @@ import Testing
 }
 
 @MainActor struct QuitFocusTests {
+    @Test func startingCaptureIsExplicitlyUnavailable() throws {
+        _ = NSApplication.shared
+        let delegate = AppDelegate(), menu = delegate.makeStatusMenu()
+        let item = try #require(menu.items.first { $0.action == NSSelectorFromString("toggleCapture") })
+        #expect(!item.isEnabled && item.title.contains("准备"))
+        delegate.menuNeedsUpdate(menu)
+        #expect(!item.isEnabled)
+    }
     /// 明确目标的菜单动作调用共享退出入口，不终止测试或用户进程，by AI.Coding。
     @Test func statusQuitTargetsApplicationAction() throws {
         _ = NSApplication.shared

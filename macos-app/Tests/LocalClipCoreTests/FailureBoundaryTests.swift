@@ -10,7 +10,7 @@ struct FailureBoundaryTests {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         var settings = SettingsSnapshot()
-        settings.quotaBytes = 100 * MiB
+        settings.quotaBytes = 100 * MiB + 4096
         settings.imageTextSearchSince = 1
         let store = try HistoryStore(location: root, initialSettings: settings)
         let image = Data(repeating: 7, count: 256 * 1024)
@@ -78,7 +78,7 @@ struct FailureBoundaryTests {
         var settings = try await initial.settings(); settings.quotaBytes = try await initial.usage().measuredTotal
         // 专用fixture注入精确小上限；正式设置仍接受100–4096MiB。
         let db = try SQLiteConnection(root.appendingPathComponent("History/history.sqlite")); try db.configure(); try Schema.writeSettings(db, settings); try db.close()
-        let store = try HistoryStore(location: root)
+        let store = try HistoryStore(location: root, initialSettings: settings)
         let file = root.appendingPathComponent("History/history.sqlite"), before = try Data(contentsOf: file)
         #expect(try await store.usage().measuredTotal == settings.quotaBytes)
         #expect(try await store.canCapture())

@@ -102,7 +102,8 @@ struct ClipContentEditTests {
     @Test func quotaFailureDoesNotEvictHistory() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
-        let store = try HistoryStore(location: root), now = SystemClock().now()
+        var initial = SettingsSnapshot(); initial.quotaBytes = MiB
+        let store = try HistoryStore(location: root, initialSettings: initial), now = SystemClock().now()
         let id = insertedID(try await store.ingest(fixture("keep"), at: now))
         _ = try await store.ingest(fixture("other history"), at: now)
         let old = try await store.loadPayload(id: id, at: now)

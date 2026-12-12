@@ -115,7 +115,7 @@ struct CodeFeaturesTests {
         let original = ClipboardPayload([.init([.init(SupportedType.fileURL, Data(file.absoluteString.utf8))])])
         let text = ClipboardPayload([.init([.init(SupportedType.string, Data(contents.text.utf8))])])
         let target = TargetToken(pid: 123, bundleID: "dev.zed.Zed", launchedAt: 100)
-        let plan = SmartPastePlan(target: target, targetKind: .text, editorOptInBundleID: target.bundleID,
+        let plan = SmartPastePlan(target: target, targetKind: .text,
                                   contents: contents, originalPayload: original, originalFingerprint: original.fingerprint,
                                   textPayload: text, textFingerprint: text.fingerprint)
         var authorized = SettingsSnapshot(); authorized.smartCodeFilePaste = true
@@ -131,12 +131,50 @@ struct CodeFeaturesTests {
 }
 
 @MainActor struct SmartPasteTests {
+    #if DEBUG
+    /// 即使模拟目标始终自报文本框，名单也必须在读取前和正文写入前分别通过。
+    @Test(arguments: ["empty", "other", "revoked", "focus", "terminal"])
+    func codeTextRequiresCurrentEditorAndFocus(_ mode: String) async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let apps = FakeApplications(), raw = RawBoard(), board = MacPasteboardClient(access: raw)
+        apps.targetKind = .text
+        var settings = SettingsSnapshot(); settings.smartCodeFilePaste = true
+        if mode != "empty" { settings.smartPasteEditorBundleIDs = [mode == "other" ? "other.editor" : apps.remembered.bundleID] }
+        let store = try HistoryStore(location: root, initialSettings: settings)
+        let file = root.appendingPathComponent("fixture.swift")
+        try Data("let note = 16".utf8).write(to: file)
+        let original = ClipboardPayload([.init([.init(SupportedType.fileURL, Data(file.absoluteString.utf8))])])
+        guard case .inserted(let id) = try await store.ingest(.init(payload: original), at: SystemClock().now()) else { throw StoreError.notFound }
+        let paste = PasteCoordinator(board: board, applications: apps, store: store, capture: CaptureCoordinator(board: board, store: store))
+        var reads = 0
+        paste.codeReadForTesting = {
+            reads += 1
+            if mode == "revoked" {
+                var updated = try await store.settings(); updated.smartPasteEditorBundleIDs.removeAll()
+                _ = try await store.updateCaptureSettings(updated)
+            }
+            if mode == "focus" { apps.focusReady = false }
+            if mode == "terminal" { apps.targetKind = .unknown }
+        }
+        let count = raw.count
+        let result = await paste.perform(.init(ids: [id], action: .directPaste, target: apps.remembered))
+        #expect(reads == (mode == "empty" || mode == "other" ? 0 : 1))
+        #expect(raw.count == count + 1)
+        #expect(raw.items.first?[SupportedType.fileURL] == Data(file.absoluteString.utf8))
+        #expect(raw.items.first?[SupportedType.string] == nil)
+        if mode == "focus" {
+            guard case .fallback = result else { Issue.record("同一应用焦点改变应仅复制"); return }
+            #expect(apps.events == 0)
+        } else { #expect(result == .commandSent) }
+    }
+    #endif
     /// 面板抢走key焦点时未知、原编辑器焦点恢复后可识别，仍须转换整份文件，by AI.Coding。
     @Test func editorIdentifiedAfterFocusReturns() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
-        var settings = SettingsSnapshot(); settings.smartCodeFilePaste = true
+        var settings = SettingsSnapshot(); settings.smartCodeFilePaste = true; settings.smartPasteEditorBundleIDs = ["local.target"]
         let store = try HistoryStore(location: root.appendingPathComponent("store"), initialSettings: settings)
         let raw = RawBoard(), board = MacPasteboardClient(access: raw), apps = FakeApplications()
         let capture = CaptureCoordinator(board: board, store: store), paste = PasteCoordinator(board: board, applications: apps, store: store, capture: capture)
@@ -148,7 +186,7 @@ struct CodeFeaturesTests {
             apps.onRestore = { apps.targetKind = .text }
             apps.classifications = 0; apps.classificationsBeforeRestore = 0; apps.restoreCount = 0
             #expect(await paste.perform(.init(ids: [id], action: .directPaste, target: apps.remembered)) == .commandSent)
-            #expect(apps.classifications == 1); #expect(apps.classificationsBeforeRestore == 0)
+            #expect(apps.classifications == 3); #expect(apps.classificationsBeforeRestore == 0)
             #expect(raw.items.first?[SupportedType.string] == Data(text.utf8))
             #expect(raw.items.first?[SupportedType.fileURL] == nil)
             settings = try await store.settings(); settings.smartCodeFilePaste = false; _ = try await store.updateCaptureSettings(settings)
@@ -180,7 +218,7 @@ struct CodeFeaturesTests {
         #expect(raw.items.first?[SupportedType.fileURL] == Data(file.absoluteString.utf8))
         #expect(await paste.perform(.init(ids: [id], format: .plainText, action: .copy, target: apps.remembered)) == .copied)
         #expect(raw.items.first?[SupportedType.string] == Data(file.path.utf8))
-        var settings = try await store.settings(); settings.smartCodeFilePaste = true
+        var settings = try await store.settings(); settings.smartCodeFilePaste = true; settings.smartPasteEditorBundleIDs = [apps.remembered.bundleID]
         _ = try await store.updateCaptureSettings(settings)
         #expect(await paste.perform(request) == .commandSent)
         #expect(raw.items.first?[SupportedType.string] == Data(text.utf8))
@@ -272,7 +310,7 @@ struct CodeFileBoundaryTests {
         defer { try? FileManager.default.removeItem(at: root) }
         let first = root.appendingPathComponent("first.js"), second = root.appendingPathComponent("second.json")
         try Data("const first = 1;\n".utf8).write(to: first); try Data("{\"second\": 2}".utf8).write(to: second)
-        var settings = SettingsSnapshot(); settings.smartCodeFilePaste = true
+        var settings = SettingsSnapshot(); settings.smartCodeFilePaste = true; settings.smartPasteEditorBundleIDs = ["local.target"]
         let store = try HistoryStore(location: root.appendingPathComponent("store"), initialSettings: settings)
         let payload = ClipboardPayload([first,second].map { .init([.init(SupportedType.fileURL, Data($0.absoluteString.utf8))]) })
         guard case .inserted(let id) = try await store.ingest(.init(payload: payload), at: SystemClock().now()) else { Issue.record("fixture"); return }
@@ -298,7 +336,7 @@ struct CodeFileBoundaryTests {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
         let file = root.appendingPathComponent("a.ts"); try Data("const x: number = 1;\n".utf8).write(to: file)
-        var settings = SettingsSnapshot(); settings.smartCodeFilePaste = true
+        var settings = SettingsSnapshot(); settings.smartCodeFilePaste = true; settings.smartPasteEditorBundleIDs = ["local.target"]
         let store = try HistoryStore(location: root.appendingPathComponent("store"), initialSettings: settings)
         guard case .inserted(let id) = try await store.ingest(.init(payload: .init([.init([.init(SupportedType.fileURL, Data(file.absoluteString.utf8))])])), at: SystemClock().now()) else { Issue.record("fixture"); return }
         let raw = RawBoard(), board = MacPasteboardClient(access: raw), apps = FakeApplications(); apps.targetKind = .text
@@ -342,7 +380,7 @@ struct CodeFileBoundaryTests {
         let request = PasteRequest(ids: [id], action: .copy, target: apps.remembered)
         #expect(await paste.perform(request) == .copied)
         #expect(native.pasteboardItems?.first?.string(forType: .fileURL) == file.absoluteString)
-        var settings = try await store.settings(); settings.smartCodeFilePaste = true; _ = try await store.updateCaptureSettings(settings)
+        var settings = try await store.settings(); settings.smartCodeFilePaste = true; settings.smartPasteEditorBundleIDs = [apps.remembered.bundleID]; _ = try await store.updateCaptureSettings(settings)
         #expect(await paste.perform(request) == .copied)
         #expect(native.pasteboardItems?.first?.string(forType: .fileURL) == file.absoluteString)
         #expect(await paste.perform(.init(ids: [id], action: .directPaste, target: apps.remembered)) == .commandSent)
@@ -391,15 +429,21 @@ struct CodePerformanceTests {
 
 @MainActor struct CodeTargetTests {
     @Test func textRolesEditorsAndUnknownTargets() {
-        for role in ["AXTextArea", "AXTextField", "AXSearchField"] {
-            #expect(MacApplicationClient.classifyTextMetadata(role: role, subrole: "", editable: nil, selectedRangeSettable: false) == .text)
-            #expect(MacApplicationClient.classifyTextMetadata(role: role, subrole: "", editable: false, selectedRangeSettable: true) == .unknown)
+        let editor = "local.editor"
+        for role in ["AXTextArea", "AXTextField", "AXSearchField", "AXGroup", "AXDocument", "AXWebArea", "AXWindow"] {
+            for allowed: Set<String> in [[], ["local.other"]] {
+                #expect(MacApplicationClient.classifyTextMetadata(role: role, subrole: "", editable: true, selectedRangeSettable: true, bundleID: editor, smartPasteEditorBundleIDs: allowed) == .unknown)
+            }
         }
-        #expect(MacApplicationClient.classifyTextMetadata(role: "AXTextField", subrole: "AXSecureTextField", editable: true, selectedRangeSettable: true) == .unknown)
+        for role in ["AXTextArea", "AXTextField", "AXSearchField"] {
+            #expect(MacApplicationClient.classifyTextMetadata(role: role, subrole: "", editable: nil, selectedRangeSettable: false, bundleID: editor, smartPasteEditorBundleIDs: [editor]) == .text)
+            #expect(MacApplicationClient.classifyTextMetadata(role: role, subrole: "", editable: false, selectedRangeSettable: true, bundleID: editor, smartPasteEditorBundleIDs: [editor]) == .unknown)
+        }
+        #expect(MacApplicationClient.classifyTextMetadata(role: "AXTextField", subrole: "AXSecureTextField", editable: true, selectedRangeSettable: true, bundleID: editor, smartPasteEditorBundleIDs: [editor]) == .unknown)
         for role in ["AXGroup", "AXDocument", "AXWebArea"] {
-            #expect(MacApplicationClient.classifyTextMetadata(role: role, subrole: "", editable: true, selectedRangeSettable: false) == .text)
-            #expect(MacApplicationClient.classifyTextMetadata(role: role, subrole: "", editable: nil, selectedRangeSettable: true) == .text)
-            #expect(MacApplicationClient.classifyTextMetadata(role: role, subrole: "", editable: nil, selectedRangeSettable: false) == .unknown)
+            #expect(MacApplicationClient.classifyTextMetadata(role: role, subrole: "", editable: true, selectedRangeSettable: false, bundleID: editor, smartPasteEditorBundleIDs: [editor]) == .text)
+            #expect(MacApplicationClient.classifyTextMetadata(role: role, subrole: "", editable: nil, selectedRangeSettable: true, bundleID: editor, smartPasteEditorBundleIDs: [editor]) == .text)
+            #expect(MacApplicationClient.classifyTextMetadata(role: role, subrole: "", editable: nil, selectedRangeSettable: false, bundleID: editor, smartPasteEditorBundleIDs: [editor]) == .unknown)
         }
         for role in ["AXMenuItem", "AXOutline", "AXImage", "AXButton", ""] {
             #expect(MacApplicationClient.classifyTextMetadata(role: role, subrole: "", editable: true, selectedRangeSettable: true) == .unknown)

@@ -38,7 +38,7 @@ public enum StorageProbe {
         let bytes = try Data(contentsOf: root.appendingPathComponent("History/history.sqlite"))
         try Data(ContentFingerprint.hash(bytes).utf8).write(to: root.appendingPathComponent("before.sha256"))
         guard let point = FaultPoint(rawValue: point) else { throw StoreError.invalidSettings }
-        let failing = try HistoryStore(location: root, faults: KillAt(point: point))
+        let failing = try HistoryStore(location: root, faults: KillAt(point: point), initialSettings: settings)
         _ = try await failing.ingest(input(3,110_000), at: now + 2)
     }
 }

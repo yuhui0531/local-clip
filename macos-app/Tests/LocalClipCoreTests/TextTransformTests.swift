@@ -4,6 +4,23 @@ import Testing
 @testable import LocalClipCore
 
 struct TextTransformTests {
+    /// 大量首尾空行只裁边界，正文中的混合换行和缩进保持不变。
+    @Test func largeTrimAndMixedNewlines() throws {
+        let padding = String(repeating: " \t\n", count: 32_000)
+        #expect(try TextTransform.trimWhitespace.apply(padding + "  A  \r\n \rB\t" + padding) == "  A\r\n\rB")
+        #expect(try TextTransform.trimWhitespace.apply(padding).isEmpty)
+    }
+
+    /// 小额预算复现缩进超限，避免在测试中构造超大字符串。
+    @Test func jsonRespectsOutputBudget() throws {
+        let input = #"{"k":[1,2]}"#
+        let formatted = try TextTransform.formatJSON.apply(input)
+        let exact = formatted.utf8.count
+        #expect(try TextTransform.reflowJSON(input, pretty: true, limit: exact) == formatted)
+        #expect(throws: TransformError.self) { try TextTransform.reflowJSON(input, pretty: true, limit: exact - 1) }
+        #expect(throws: TransformError.self) { try TextTransform.reflowJSON("[[[[0]]]]", pretty: true, limit: 12) }
+    }
+
     /// AC1/AC2：语言标识、正文逐字不变、围栏比最长反引号多一个，by AI.Coding。
     @Test func markdownCodeBlock() throws {
         let swift = "let a = 1\nprint(a)"

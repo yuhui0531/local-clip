@@ -2,6 +2,22 @@
 import Darwin
 import Foundation
 
+protocol FileCopyVersionRow {
+    var id: ClipID { get }
+    var kind: ClipKind { get }
+    mutating func attachFileVersions(_ versions: [Int64: String])
+}
+
+extension ClipSummary: FileCopyVersionRow {
+    mutating func attachFileVersions(_ versions: [Int64: String]) { fileCopyVersions = versions }
+}
+
+extension SelectionRow: FileCopyVersionRow {
+    mutating func attachFileVersions(_ versions: [Int64: String]) {
+        outputFingerprint = ClipSummary.outputFingerprint(for: outputFingerprint, versions: versions)
+    }
+}
+
 enum CachedFileCopy {
     /// 仅采集缓存和临时目录中的普通文件，排除历史库自身及指向其他目录的符号链接。
     static func capture(_ url: URL, limit: Int, storeRoot: URL) -> Data? {
@@ -25,7 +41,14 @@ enum CachedFileCopy {
         let size = Int(info.st_size)
         do {
             let data = try handle.read(upToCount: size + 1) ?? Data()
-            return data.count == size ? data : nil
+            // 同长度改写、替换和删除也会让刚读取的字节失去版本依据。
+            var current = stat()
+            guard data.count == size, lstat(file.path, &current) == 0,
+                  info.st_dev == current.st_dev, info.st_ino == current.st_ino, info.st_size == current.st_size,
+                  info.st_mtimespec.tv_sec == current.st_mtimespec.tv_sec, info.st_mtimespec.tv_nsec == current.st_mtimespec.tv_nsec,
+                  info.st_ctimespec.tv_sec == current.st_ctimespec.tv_sec, info.st_ctimespec.tv_nsec == current.st_ctimespec.tv_nsec
+            else { return nil }
+            return data
         } catch { return nil }
     }
 
@@ -51,6 +74,35 @@ enum CachedFileCopy {
         guard !FileManager.default.isReadableFile(atPath: original.path),
               let payload = try read(db, id: id, index: index) else { return nil }
         return try DragFileStorage.write(payload, root: root, fileName: original.lastPathComponent, isFileCopy: true).url
+    }
+
+    /// 同路径再次复制时引用指纹不变，延迟导出另行核对各项的副本摘要，不预读正文。
+    static func versions(_ db: SQLiteConnection, id: ClipID) throws -> [Int64: String] {
+        try versions(db, ids: [id])[id] ?? [:]
+    }
+
+    /// 跨页选择按批读取副本索引，不加载文件 BLOB，也不为每条文件单独准备 SQL。
+    private static func versions(_ db: SQLiteConnection, ids: [ClipID]) throws -> [ClipID: [Int64: String]] {
+        let placeholders = ids.map { _ in "?" }.joined(separator: ",")
+        let rows = try db.rows("SELECT clipID,itemIndex,digest FROM file_copies WHERE clipID IN (\(placeholders))", ids.map(SQLValue.text))
+        var versions: [ClipID: [Int64: String]] = [:]
+        for row in rows {
+            guard case .integer(let index) = row["itemIndex"], (0..<32).contains(index),
+                  versions[row.text("clipID"), default: [:]].updateValue(row.text("digest"), forKey: index) == nil else { throw StoreError.corruptPayload }
+        }
+        return versions
+    }
+
+    static func attachVersions<Row: FileCopyVersionRow>(_ db: SQLiteConnection, to items: inout [Row]) throws {
+        let indexes = items.indices.filter { items[$0].kind == .file || items[$0].kind == .mixed }
+        for start in stride(from: 0, to: indexes.count, by: 256) {
+            try Task.checkCancellation()
+            let batch = indexes[start..<min(indexes.count, start + 256)]
+            let copies = try versions(db, ids: batch.map { items[$0].id })
+            for index in batch {
+                if let versions = copies[items[index].id] { items[index].attachFileVersions(versions) }
+            }
+        }
     }
 
     /// 导出前验证副本的长度及摘要，避免返回损坏的字节。

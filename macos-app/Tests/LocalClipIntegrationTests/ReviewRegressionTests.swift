@@ -246,10 +246,10 @@ import LocalClipCore
     /// 终端应用、嵌入式终端和只有窗口角色的Zed不能转为文件正文。
     @Test func terminalsAndUnknownWindowsNeverConvertCodeFiles() {
         for bundle in ["com.apple.Terminal", "com.googlecode.iterm2", "dev.warp.Warp-Stable", "net.kovidgoyal.kitty", "com.mitchellh.ghostty", "org.alacritty", "io.alacritty"] {
-            #expect(MacApplicationClient.classifyTextMetadata(role: "AXTextArea", subrole: "", editable: true, selectedRangeSettable: true, bundleID: bundle) == .unknown)
+            #expect(MacApplicationClient.classifyTextMetadata(role: "AXTextArea", subrole: "", editable: true, selectedRangeSettable: true, bundleID: bundle, smartPasteEditorBundleIDs: [bundle]) == .unknown)
         }
-        #expect(MacApplicationClient.classifyTextMetadata(role: "AXTextArea", subrole: "", editable: true, selectedRangeSettable: true, bundleID: "com.microsoft.VSCode", terminalContext: true) == .unknown)
-        #expect(MacApplicationClient.classifyTextMetadata(role: "AXTextArea", subrole: "", editable: true, selectedRangeSettable: true, bundleID: "com.microsoft.VSCode") == .text)
+        #expect(MacApplicationClient.classifyTextMetadata(role: "AXTextArea", subrole: "", editable: true, selectedRangeSettable: true, bundleID: "com.microsoft.VSCode", terminalContext: true, smartPasteEditorBundleIDs: ["com.microsoft.VSCode"]) == .unknown)
+        #expect(MacApplicationClient.classifyTextMetadata(role: "AXTextArea", subrole: "", editable: true, selectedRangeSettable: true, bundleID: "com.microsoft.VSCode", smartPasteEditorBundleIDs: ["com.microsoft.VSCode"]) == .text)
         #expect(MacApplicationClient.isTerminalMetadata("xterm terminal")); #expect(MacApplicationClient.isTerminalMetadata("集成终端"))
         #expect(!MacApplicationClient.isTerminalMetadata("editor"))
     }
@@ -259,7 +259,7 @@ import LocalClipCore
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
         let file = root.appendingPathComponent("binary.kt"); try Data([0,1]).write(to: file)
-        var settings = SettingsSnapshot(); settings.smartCodeFilePaste = true
+        var settings = SettingsSnapshot(); settings.smartCodeFilePaste = true; settings.smartPasteEditorBundleIDs = ["local.target"]
         let store = try HistoryStore(location: root.appendingPathComponent("store"), initialSettings: settings)
         guard case .inserted(let id) = try await store.ingest(.init(payload: .init([.init([.init(SupportedType.fileURL, Data(file.absoluteString.utf8))])])), at: SystemClock().now()) else { Issue.record("fixture"); return }
         let raw = RawBoard(), board = MacPasteboardClient(access: raw), apps = FakeApplications(); apps.targetKind = .text

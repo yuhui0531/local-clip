@@ -69,22 +69,66 @@ struct HistoryPagingTests {
         try await store.undoDelete()
         #expect(try await store.search(.init()).items.count == 2)
     }
-    /// 续页身份：插入使游标失效；图片文字索引不推进revision，但派生代次变化可被识别。
+    /// 修订或图片文字代次改变时旧检索不能续页，普通浏览仍保留有效游标。
     @Test func cursorAndDerivedGenerationDetectChanges() async throws {
         let (store, clock, _, root) = try await makeStore(60)
         defer { try? FileManager.default.removeItem(at: root) }
         let head = try await store.search(.init("page-"))
         _ = try await store.ingest(fixture("page-new"), at: clock.now())
         await #expect(throws: StoreError.self) { try await store.search(.init("page-", cursor: head.next)) }
+        clock.advance(1)
         let png = Data(repeating: 7, count: 64)
         let picture = insertedID(try await store.ingest(.init(payload: .init([.init([.init(SupportedType.png, png)])])), at: clock.now()))
         // 采集快照绑定策略版本，开启图片文字搜索放在采集之后。
         var settings = try await store.settings(); settings.imageTextSearchSince = 1
         _ = try await store.updateCaptureSettings(settings)
         let before = try await store.search(.init("page-"))
+        let browse = try await store.search(.init())
         #expect(try await store.saveImageText(.init(clipID: picture, itemIndex: 0), digest: ContentFingerprint.hash(png), text: "page-ocr"))
-        let after = try await store.search(.init("page-", cursor: before.next))
+        await #expect(throws: StoreError.invalidCursor) { try await store.search(.init("page-", cursor: before.next)) }
+        await #expect(throws: StoreError.invalidCursor) { try await store.remainingSummaries(.init("page-", cursor: before.next)) }
+        let after = try await store.search(.init("page-"))
         #expect(after.revision == before.revision && after.derivedGeneration != before.derivedGeneration)
+        #expect(after.items.first?.id == picture)
+        #expect(try await store.search(.init(cursor: browse.next)).items.count == 12)
+    }
+    /// 来源未知与全部应用的游标、候选缓存都必须区别对待。
+    @Test func wideningSourceKeepsKnownApplications() async throws {
+        let (store, clock, _, root) = try await makeStore(2)
+        defer { try? FileManager.default.removeItem(at: root) }
+        _ = try await store.ingest(fixture("page-known", source: .init(bundleID: "local.test", name: "Known", basis: "declared")), at: clock.now())
+        let unknown = try await store.search(.init("page-", pageSize: 1, sourceBundleID: ""))
+        let cursor = try #require(unknown.next)
+        await #expect(throws: StoreError.invalidCursor) { try await store.search(.init("page-", cursor: cursor)) }
+        #expect(try await store.search(.init("page-")).items.count == 3)
+    }
+    /// 批量投影必须与正常分页顺序和字段一致，覆盖多页、局部命中和无命中。
+    @Test func bulkProjectionsMatchPagedSearch() async throws {
+        let (store, _, ids, root) = try await makeStore(62)
+        defer { try? FileManager.default.removeItem(at: root) }
+        _ = try await store.apply(try await store.preview(.favorites([ids[1], ids[44]], true)).token)
+        let category = try await store.createCategory(name: "测试", colorHex: "007AFF")
+        _ = try await store.apply(try await store.preview(.category(ids, category.id, true)).token)
+        for literal in ["", "page-", "page-1", "unmatched"] {
+            for sort in HistorySortOrder.allCases {
+                let request = SearchRequest(literal, pageSize: 9, categoryIDs: [category.id], sort: sort)
+                let selection = try await store.selectionSnapshot(request)
+                let first = try await store.search(request)
+                var all = first.items, next = first.next
+                while let cursor = next {
+                    var following = request; following.cursor = cursor
+                    let part = try await store.search(following)
+                    all += part.items; next = part.next
+                }
+                #expect(selection.rows.map(\.id) == all.map(\.id))
+                #expect(selection.rows.map(\.isFavorite) == all.map(\.isFavorite))
+                if let cursor = first.next {
+                    var following = request; following.cursor = cursor
+                    let remaining = try await store.remainingSummaries(following)
+                    #expect(remaining.next == nil && remaining.items.map(\.id) == Array(all.dropFirst(9)).map(\.id))
+                }
+            }
+        }
     }
     @Test func sortOrdersApplyToBothPaths() async throws {
         let (store, clock, ids, root) = try await makeStore(5)

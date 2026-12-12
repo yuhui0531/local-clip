@@ -15,6 +15,8 @@ public enum TextTransform: String, CaseIterable, Sendable {
     case jwtPayload, timestampToISO, isoToTimestamp, colorToRGB, colorToHex
     /// 超过4MiB不转换，避免在粘贴前长时间占用后台与内存。
     public static let byteLimit = 4 * 1_048_576
+    /// 输入较小也可能因 JSON 缩进而放大，采用和最终输出相同的字节预算。
+    public static let outputByteLimit = 50 * MiB
     public var title: String {
         switch self {
         case .markdownCodeBlock: "Markdown 代码块"
@@ -109,8 +111,8 @@ public enum TextTransform: String, CaseIterable, Sendable {
             let lines = Self.lines(text)
             guard let prefixes = Self.numberedPrefixes(lines) else { throw notApplicable }
             return Self.join(zip(lines, prefixes).map { line, prefix in (String(line.content.dropFirst(prefix)), line.ending) })
-        case .formatJSON: try Self.validateJSON(text); return Self.reflowJSON(text, pretty: true)
-        case .minifyJSON: try Self.validateJSON(text); return Self.reflowJSON(text, pretty: false)
+        case .formatJSON: try Self.validateJSON(text); return try Self.reflowJSON(text, pretty: true)
+        case .minifyJSON: try Self.validateJSON(text); return try Self.reflowJSON(text, pretty: false)
         case .quoteString: return Self.quote(text)
         case .unquoteString: return try Self.unquote(text)
         case .base64Encode: return Data(text.utf8).base64EncodedString()
@@ -130,7 +132,7 @@ public enum TextTransform: String, CaseIterable, Sendable {
         case .jwtPayload:
             guard let parts = ContentInspector.jwtParts(text.trimmingCharacters(in: .whitespacesAndNewlines), complete: true),
                   let payload = ContentInspector.base64urlData(parts[1]) else { throw TransformError("不是完整的 JWT") }
-            return Self.reflowJSON(String(decoding: payload, as: UTF8.self), pretty: true)
+            return try Self.reflowJSON(String(decoding: payload, as: UTF8.self), pretty: true)
         case .timestampToISO:
             let value = text.trimmingCharacters(in: .whitespacesAndNewlines)
             guard let date = ContentInspector.timestamp(value) else { throw TransformError("不是 10 位秒或 13 位毫秒时间戳") }
@@ -176,16 +178,26 @@ public enum TextTransform: String, CaseIterable, Sendable {
     }
     /// 去首尾空行与行尾空白，保留其余行的原换行符；最后一行不带换行，便于直接粘贴。
     static func trim(_ text: String) -> String {
-        var lines = lines(text).map { line -> Line in
-            var content = line.content
-            while let last = content.last, last == " " || last == "\t" { content.removeLast() }
-            return (content, line.ending)
+        // 逐行只写入一次；等下一个非空行出现后才确认中间的换行，避免逐项删除数组首元素。
+        var output = "", current = "", pending = ""
+        for character in text {
+            if character.isNewline {
+                if let last = current.lastIndex(where: { $0 != " " && $0 != "\t" }) {
+                    output += pending
+                    output += current[...last]
+                    pending = ""
+                }
+                if !output.isEmpty { pending.append(character) }
+                current = ""
+            } else {
+                current.append(character)
+            }
         }
-        while let first = lines.first, first.content.isEmpty { lines.removeFirst() }
-        while let last = lines.last, last.content.isEmpty { lines.removeLast() }
-        guard !lines.isEmpty else { return "" }
-        lines[lines.count - 1].ending = ""
-        return join(lines)
+        if let last = current.lastIndex(where: { $0 != " " && $0 != "\t" }) {
+            output += pending
+            output += current[...last]
+        }
+        return output
     }
     /// 行首"$ "或"% "（允许前导空白，保留缩进）。
     static func promptRange(_ line: String) -> Range<String.Index>? {
@@ -250,32 +262,44 @@ public enum TextTransform: String, CaseIterable, Sendable {
         }
     }
     /// 只跟踪字符串与转义状态；空对象/数组保持紧凑，缩进两个空格。
-    static func reflowJSON(_ text: String, pretty: Bool) -> String {
+    static func reflowJSON(_ text: String, pretty: Bool, limit: Int = Int(outputByteLimit)) throws -> String {
         let bytes = Array(text.utf8)
         var out: [UInt8] = [], depth = 0, index = 0, inString = false, escaped = false
         out.reserveCapacity(bytes.count + bytes.count / 4)
         func isSpace(_ byte: UInt8) -> Bool { byte == 0x20 || byte == 0x09 || byte == 0x0A || byte == 0x0D }
-        func newline() { guard pretty else { return }; out.append(0x0A); out.append(contentsOf: repeatElement(0x20, count: depth * 2)) }
+        // 普通字符和整段缩进都在追加之前检查容量，超限时不生成部分输出。
+        let overBudget = TransformError("转换结果超过输出预算，请减少输入内容")
+        func append(_ byte: UInt8) throws {
+            guard out.count < limit else { throw overBudget }
+            out.append(byte)
+        }
+        func newline() throws {
+            guard pretty else { return }
+            guard depth >= 0 else { throw TransformError("JSON 层级无效") }
+            guard 1 + depth * 2 <= limit - out.count else { throw overBudget }
+            out.append(0x0A); out.append(contentsOf: repeatElement(0x20, count: depth * 2))
+        }
         while index < bytes.count {
+            if index.isMultiple(of: 4096) { try Task.checkCancellation() }
             let byte = bytes[index]; index += 1
             if inString {
-                out.append(byte)
+                try append(byte)
                 if escaped { escaped = false } else if byte == 0x5C { escaped = true } else if byte == 0x22 { inString = false }
                 continue
             }
             switch byte {
-            case 0x22: inString = true; out.append(byte)
+            case 0x22: inString = true; try append(byte)
             case _ where isSpace(byte): continue
             case 0x7B, 0x5B:
-                out.append(byte)
+                try append(byte)
                 var next = index
                 while next < bytes.count, isSpace(bytes[next]) { next += 1 }
-                if next < bytes.count, bytes[next] == byte + 2 { out.append(bytes[next]); index = next + 1 }
-                else { depth += 1; newline() }
-            case 0x7D, 0x5D: depth -= 1; newline(); out.append(byte)
-            case 0x2C: out.append(byte); newline()
-            case 0x3A: out.append(byte); if pretty { out.append(0x20) }
-            default: out.append(byte)
+                if next < bytes.count, bytes[next] == byte + 2 { try append(bytes[next]); index = next + 1 }
+                else { depth += 1; try newline() }
+            case 0x7D, 0x5D: depth -= 1; try newline(); try append(byte)
+            case 0x2C: try append(byte); try newline()
+            case 0x3A: try append(byte); if pretty { try append(0x20) }
+            default: try append(byte)
             }
         }
         return String(decoding: out, as: UTF8.self)

@@ -173,10 +173,9 @@ struct SearchRetentionQuotaTests {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let clock = TestClock()
-        let store = try HistoryStore(location: root, clock: clock)
+        var initial = SettingsSnapshot(); initial.quotaBytes = 8 * MiB; initial.imageTextSearchSince = clock.now()
+        let store = try HistoryStore(location: root, clock: clock, initialSettings: initial)
         var settings = try await store.settings()
-        settings.imageTextSearchSince = clock.now()
-        settings = try await store.updateCaptureSettings(settings)
         func image(_ byte: UInt8) -> ClipboardSnapshot {
             let size = byte == 2 ? 512 * 1024 : byte == 4 ? 360 * 1024 : 256 * 1024
             var snapshot = ClipboardSnapshot(payload: .init([.init([.init(SupportedType.png, Data(repeating: byte, count: size))])]),

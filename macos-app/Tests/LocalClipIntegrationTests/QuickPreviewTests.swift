@@ -11,6 +11,28 @@ import LocalClipCore
         #expect(predicate())
     }
 
+    #if DEBUG
+    /// 直接在脱离窗口的正文容器切换内容，确保旧视图不会被观察者或高亮任务持有。
+    @Test func switchingAndClosingReleasesPreviewBody() throws {
+        let preview = QuickPreview()
+        weak var textView: NSView?
+        weak var imageView: NSView?
+        try autoreleasepool {
+            textView = preview.displayForTesting(.text(title: "临时标题", subtitle: "来源", content: "临时正文"))
+            try #require(textView != nil)
+            let image = NSImage(size: NSSize(width: 64, height: 48))
+            imageView = preview.displayForTesting(.image(image, bytes: 10))
+            try #require(imageView != nil)
+        }
+        #expect(textView == nil)
+        #expect(preview.hasContentForTesting)
+        autoreleasepool { preview.close() }
+        #expect(imageView == nil)
+        #expect(!preview.hasContentForTesting)
+        #expect(preview.previewWindow == nil)
+    }
+    #endif
+
     /// 程序文件直接显示正文并带语言；图片/二进制交给系统预览；缺失与无权限给出明确原因，不静默失败。
     @Test func classifiesFileContent() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)

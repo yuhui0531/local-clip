@@ -22,7 +22,10 @@ import Testing
             guard case .inserted(let id) = try await store.ingest(.init(payload: .init([.init([.init(SupportedType.string, Data(text.utf8))], plainText: text)])), at: now + Int64(index)) else { throw StoreError.notFound }
             ids.append(id)
         }
-        return .init(root: root, store: store, raw: raw, apps: apps, model: model, recorder: recorder, ids: ids)
+        let h = Harness(root: root, store: store, raw: raw, apps: apps, model: model, recorder: recorder, ids: ids)
+        model.refresh()
+        try await until(h) { !model.historyBusy && model.items.count == ids.count }
+        return h
     }
     private func until(_ h: Harness, _ predicate: () -> Bool, line: Int = #line) async throws {
         let deadline = ContinuousClock.now + .seconds(15)
@@ -30,6 +33,135 @@ import Testing
         #expect(predicate(), "line \(line): position=\(h.model.pasteQueuePosition) active=\(h.model.pasteQueueActive) events=\(h.apps.events) feedback=\(h.recorder.feedback.map(\.0)) message=\(h.model.message)")
     }
     private func clipboard(_ raw: RawBoard) -> String? { raw.items.first?[SupportedType.string].map { String(decoding: $0, as: UTF8.self) } }
+
+    @Test func editedQueuePausesUntilTheDisplayedVersionIsAccepted() async throws {
+        let h = try await harness(); defer { h.model.stopPasteQueue(); try? FileManager.default.removeItem(at: h.root) }
+        h.model.showsQueuePanel = true
+        h.model.startPasteQueue(h.ids)
+        let id = h.ids[0]
+        #expect(h.model.pasteQueueNextSummary == "first")
+        let first = try await h.store.loadPayload(id: id, at: SystemClock().now())
+        try await h.store.updateText(id: id, text: "edited", expectedFingerprint: first.fingerprint)
+        h.model.refresh()
+        try await until(h) { !h.model.historyBusy && h.model.items.contains { $0.preview == "edited" } }
+        h.model.pasteQueueNext(target: h.apps.remembered)
+        try await until(h) { !h.model.pasteQueueBusy && h.model.pasteQueueModified }
+        #expect(h.model.pasteQueueNextSummary == "edited" && h.model.pasteQueueWarning?.contains("下一项已修改") == true)
+        h.model.pasteQueueNext(target: h.apps.remembered)
+        #expect(h.raw.items.isEmpty && h.apps.events == 0 && h.model.pasteQueuePosition == 0)
+        h.model.acceptModifiedQueueItem()
+        #expect(!h.model.pasteQueueModified && h.raw.items.isEmpty)
+        h.model.pasteQueueNext(target: h.apps.remembered)
+        try await until(h) { !h.model.pasteQueueBusy }
+        #expect(clipboard(h.raw) == "edited" && h.apps.events == 1 && h.model.pasteQueuePosition == 1)
+    }
+
+    @Test func queuePreviewTracksEditsAndDeletionOutsideTheVisibleList() async throws {
+        let h = try await harness()
+        defer { h.model.stopPasteQueue(); h.model.capture.stop(); try? FileManager.default.removeItem(at: h.root) }
+        try await h.model.start(); h.model.capture.stop()
+        try await until(h) { h.model.canActOnResults }
+        h.model.showsQueuePanel = true
+        h.model.startPasteQueue(h.ids)
+        h.model.query = "third"; h.model.searchChanged(debounce: false)
+        try await until(h) { !h.model.historyBusy && h.model.items.count == 1 }
+        let first = try await h.store.loadPayload(id: h.ids[0], at: SystemClock().now())
+        try await h.store.updateText(id: h.ids[0], text: "new-first", expectedFingerprint: first.fingerprint)
+        try await until(h) { h.model.pasteQueueModified && h.model.pasteQueueNextSummary == "new-first" }
+        h.model.skipModifiedQueueItem()
+        try await until(h) { h.model.pasteQueueNextSummary == "second" }
+        _ = try await h.store.apply(h.store.preview(.delete([h.ids[1]])).token)
+        try await until(h) { h.model.pasteQueueNextSummary == "—" }
+        #expect(h.model.pasteQueuePosition == 1 && h.apps.events == 0 && h.raw.items.isEmpty)
+    }
+
+    #if DEBUG
+    /// 同路径、同毫秒再复制时，只有副本摘要能区分版本。第二个文件变化也必须使整项暂停。
+    @Test(arguments: ["before", "during", "second", "lost", "unchanged"])
+    func queuedFileChecksEachCachedVersion(_ mode: String) async throws {
+        let h = try await harness(), store = h.store
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer {
+            h.model.stopPasteQueue()
+            try? FileManager.default.removeItem(at: folder)
+            try? FileManager.default.removeItem(at: h.root)
+        }
+        let file = folder.appendingPathComponent("note.txt"), stable = folder.appendingPathComponent("stable.txt")
+        try Data("v1".utf8).write(to: file)
+        try Data("stable".utf8).write(to: stable)
+        let urls = mode == "second" ? [stable, file] : [file]
+        let payload = ClipboardPayload(urls.map { .init([.init(SupportedType.fileURL, Data($0.absoluteString.utf8))]) })
+        let now = SystemClock().now()
+        guard case .inserted(let id) = try await store.ingest(.init(payload: payload), at: now) else { throw StoreError.notFound }
+        h.model.refresh()
+        try await until(h) { !h.model.historyBusy && h.model.contains(id) }
+        let initial = try #require(h.model.items.first { $0.id == id })
+        try #require(initial.fileCopyVersions?.count == urls.count)
+        h.model.showsQueuePanel = true
+        h.model.startPasteQueue([id, h.ids[0]])
+        let next = Data((mode == "unchanged" ? "v1" : "v2").utf8)
+        @MainActor func recopy() async throws {
+            if mode == "lost" { try FileManager.default.removeItem(at: file) }
+            else { try next.write(to: file, options: .atomic) }
+            let result = try await store.ingest(.init(payload: payload), at: now)
+            try #require(result == .deduplicated(id))
+            if mode != "lost" { try FileManager.default.removeItem(at: file) }
+        }
+        if mode == "during" { h.model.paste.outputPreparedForTesting = { try await recopy() } }
+        else { try await recopy() }
+        h.model.pasteQueueNext(target: h.apps.remembered)
+        try await until(h) { !h.model.pasteQueueBusy }
+        h.model.paste.outputPreparedForTesting = nil
+        let current = try await store.metadata(id: id, at: now).summary
+        #expect(current.contentFingerprint == initial.contentFingerprint)
+        if mode != "unchanged" {
+            #expect(current.outputFingerprint != initial.outputFingerprint)
+            #expect(h.model.pasteQueueModified && h.model.pasteQueueWarning?.contains("下一项已修改") == true)
+            #expect(h.model.pasteQueuePosition == 0 && h.raw.items.isEmpty && h.apps.events == 0)
+            if mode == "lost" { return }
+            h.model.acceptModifiedQueueItem()
+            #expect(!h.model.pasteQueueModified && h.raw.items.isEmpty)
+            h.model.pasteQueueNext(target: h.apps.remembered)
+            try await until(h) { !h.model.pasteQueueBusy }
+        }
+        #expect(h.model.pasteQueuePosition == 1 && h.apps.events == 1)
+        let data = try #require(h.raw.items.last?[SupportedType.fileURL])
+        let restored = try #require(URL(string: String(decoding: data, as: UTF8.self)))
+        #expect(try Data(contentsOf: restored) == next)
+    }
+
+    @Test func editAfterCompositionCannotWriteOrAdvance() async throws {
+        let h = try await harness(); defer { h.model.stopPasteQueue(); try? FileManager.default.removeItem(at: h.root) }
+        h.model.startPasteQueue(h.ids)
+        let id = h.ids[0], store = h.store
+        let first = try await store.loadPayload(id: id, at: SystemClock().now())
+        h.model.paste.outputPreparedForTesting = {
+            try await store.updateText(id: id, text: "edited-during-output", expectedFingerprint: first.fingerprint)
+        }
+        h.model.pasteQueueNext(target: h.apps.remembered)
+        try await until(h) { !h.model.pasteQueueBusy }
+        #expect(h.model.pasteQueueModified && h.model.pasteQueuePosition == 0)
+        #expect(h.apps.events == 0 && h.raw.items.isEmpty)
+        h.model.skipModifiedQueueItem()
+        #expect(h.model.pasteQueuePosition == 1 && h.apps.events == 0 && h.raw.items.isEmpty)
+    }
+
+    @Test func repeatedShortcutCannotReplaceTheInFlightFocusSession() async throws {
+        let h = try await harness(); defer { h.model.stopPasteQueue(); try? FileManager.default.removeItem(at: h.root) }
+        let session = FakeApplications(), replacement = FakeApplications()
+        h.apps.sessionForPaste = { _ in session }
+        h.model.startPasteQueue(h.ids)
+        h.model.paste.outputPreparedForTesting = { [weak model = h.model, apps = h.apps] in
+            apps.sessionForPaste = { _ in replacement }
+            model?.pasteQueueNext(target: replacement.remembered)
+        }
+        h.model.pasteQueueNext(target: session.remembered)
+        try await until(h) { !h.model.pasteQueueBusy }
+        #expect(session.events == 1 && replacement.events == 0 && h.apps.events == 0)
+        #expect(h.model.pasteQueuePosition == 1 && clipboard(h.raw) == "first")
+    }
+    #endif
 
     /// 任务尚未执行时替换队列，旧请求不能推进新队列，by AI.Coding。
     @Test func replacedQueueRejectsOldGeneration() async throws {
@@ -54,7 +186,9 @@ import Testing
         let app = AppDelegate(); app.configureSurfacesForTesting(h.model)
         app.switchSurfaceForTesting(.cards)
         try await until(h) { h.model.panelVisible }
-        h.model.query = "旧范围"; h.model.startPasteQueue(h.ids)
+        h.model.query = "i"; h.model.searchChanged(debounce: false)
+        try await until(h) { !h.model.historyBusy && h.model.items.count == 2 }
+        h.model.startPasteQueue([h.ids[0], h.ids[2]])
         #expect(!h.model.panelVisible && h.model.query.isEmpty)
         #expect(h.model.pasteQueueActive && h.recorder.unregistered == 0)
         h.model.pasteQueueNext(target: h.apps.remembered)

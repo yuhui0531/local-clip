@@ -114,7 +114,7 @@ public enum UpdateSessionStore {
         return files.filter { $0.pathExtension == "json" }.compactMap { load($0.deletingPathExtension().lastPathComponent, in: locations) }
     }
 
-    static func load(_ id: String, in locations: UpdateLocations) -> UpdateSessionRecord? {
+    public static func load(_ id: String, in locations: UpdateLocations) -> UpdateSessionRecord? {
         guard isRecordID(id) else { return nil }
         let decoder = JSONDecoder(); decoder.dateDecodingStrategy = .secondsSince1970
         guard let record = try? decoder.decode(UpdateSessionRecord.self, from: Data(contentsOf: url(id, locations))), record.id == id else { return nil }
@@ -199,6 +199,17 @@ public enum UpdateJanitor {
             if (try? FileManager.default.removeItem(at: UpdateSessionStore.url(record.id, locations))) != nil { locks[record.id]?.removeWhileHeld() }
         }
         return report
+    }
+
+    /// 启动等待期间仅补记本次会话，不扫描清理其他下载、工作区或快照。
+    public static func recoverStartup(_ expected: UpdateSessionRecord, in locations: UpdateLocations) {
+        guard UpdateSessionStore.isWorkspaceName(expected.id) else { return }
+        var locks: [String: UpdateSessionLock] = [:], report = UpdateJanitorReport()
+        defer { locks.values.forEach { $0.release() } }
+        guard var record = lockedRecord(expected.id, locations, ownSessionID: nil, locks: &locks, report: &report),
+              record.sourceBuild == expected.sourceBuild, record.targetBuild == expected.targetBuild,
+              record.target == expected.target, record.download == expected.download else { return }
+        confirmAbandonedStartup(&record, locations, excluded: [], now: Date(), report: &report)
     }
 
     /// 仅持锁且辅助程序退出后，依据两代应用和本会话启动回执补记成功；保存失败仍保留全部材料。

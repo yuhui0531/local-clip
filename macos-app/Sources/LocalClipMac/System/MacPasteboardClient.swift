@@ -1,6 +1,20 @@
 // 系统剪贴板 adapter 与可测试的原始读取边界，by AI.Coding。
 import AppKit
 import LocalClipCore
+import os
+
+/// 主线程可在正文 IPC 期间撤销后续读取，不等待系统提供者返回。
+final class PasteboardReadPermission: Sendable {
+    private let allowed = OSAllocatedUnfairLock(initialState: true)
+    var isValid: Bool { allowed.withLock { $0 } }
+    func revoke() { allowed.withLock { $0 = false } }
+
+    // 系统提供者已经接到读取请求、正文尚未返回时，协调器还拿不到 captureID。
+    @MainActor private(set) var generation: Int?
+    /// 删除结果由协调器按剪贴板世代保管，切换读取路径时仍然有效。
+    @MainActor func beginReading(_ count: Int) { generation = count }
+}
+
 @MainActor public protocol PasteboardAccess: AnyObject {
     var count: Int { get }
     var types: [[String]]? { get }
@@ -11,21 +25,38 @@ import LocalClipCore
 }
 public enum PasteboardBody: Sendable {
     case payload(ClipboardPayload), failure(SkipReason)
-    /// 后台重开剪贴板后先复查当前世代/全部类型；每次正文IPC前后仍检查世代。
+    /// 来源应为简短的应用标识。超过 4 KiB 时跳过本次复制，避免大块元数据滞留或绕开来源排除。
+    /// 缺失数据和无效 UTF-8 仍按已有但无效的声明处理。
+    static func sourceDeclaration(_ data: Data?) -> String? {
+        guard let data else { return "" }
+        guard data.count <= 4096 else { return nil }
+        return String(data: data, encoding: .utf8) ?? ""
+    }
+
+    /// 延迟提供者可能在同一代补充声明。每次读取后复查类型，避免再读下一种表示或发布已变敏感的内容。
     static func readApproved(types: [[String]], expectedCount: Int, currentCount: () -> Int,
                              currentTypes: () -> [[String]]?, data: (Int, String) -> Data?) -> PasteboardBody {
         guard currentCount() == expectedCount else { return .failure(.changedDuringRead) }
         guard let actualTypes = currentTypes() else { return .failure(.accessUnavailable) }
         guard currentCount() == expectedCount else { return .failure(.changedDuringRead) }
-        guard !actualTypes.contains(where: { !Set($0).isDisjoint(with: SupportedType.markers) }) else { return .failure(.sensitive) }
-        guard actualTypes.map({ Set($0) }) == types.map({ Set($0) }) else { return .failure(.changedDuringRead) }
+        let approved = types.map { Set($0) }
+        func mismatch(_ lists: [[String]]) -> SkipReason? {
+            if lists.contains(where: { !SupportedType.markers.isDisjoint(with: $0) }) { return .sensitive }
+            return lists == types || lists.map({ Set($0) }) == approved ? nil : .changedDuringRead
+        }
+        if let reason = mismatch(actualTypes) { return .failure(reason) }
         guard !actualTypes.isEmpty else { return .failure(.unsupported) }
         guard actualTypes.count <= 32 else { return .failure(.tooLarge) }
+        var invalid: SkipReason?
         let body = read(types: actualTypes) { index, type in
             guard currentCount() == expectedCount else { return nil }
-            return data(index, type)
+            guard let bytes = data(index, type), currentCount() == expectedCount,
+                  let refreshed = currentTypes() else { return nil }
+            invalid = mismatch(refreshed)
+            return invalid == nil ? bytes : nil
         }
         guard currentCount() == expectedCount else { return .failure(.changedDuringRead) }
+        if let invalid { return .failure(invalid) }
         return body
     }
     /// 保留全部支持表示和项目顺序；正文最多50MiB，不触发文件promise。
@@ -72,6 +103,9 @@ extension PasteboardAccess {
     }
     /// 工作者自行打开相同命名剪贴板，不跨actor传递AppKit对象。
     public func readBody(types: [[String]], expectedCount: Int) async -> PasteboardBody {
+        await readBody(types: types, expectedCount: expectedCount, permission: nil)
+    }
+    func readBody(types: [[String]], expectedCount: Int, permission: PasteboardReadPermission?) async -> PasteboardBody {
         let name = board.name.rawValue
         return await Task.detached(priority: .utility) {
             let board = NSPasteboard(name: .init(name))
@@ -81,7 +115,7 @@ extension PasteboardAccess {
                 items = current
                 return current.map { $0.types.map(\.rawValue) }
             }) { index, type in
-                guard items.indices.contains(index) else { return nil }
+                guard permission?.isValid != false, items.indices.contains(index) else { return nil }
                 return items[index].data(forType: .init(type))
             }
         }.value
@@ -124,18 +158,30 @@ final class TIFFFromPNGProvider: NSObject, NSPasteboardItemDataProvider, Sendabl
     }
     public var changeCount: Int { access.count }
     var nativeEventBoardName: String? { (access as? NativePasteboardAccess)?.board.name.rawValue }
+    var canRetryUnavailableRead: Bool {
+        guard let native = access as? NativePasteboardAccess else { return true }
+        return PasteboardReadRetries.permitted(on: native.board)
+    }
     var eventClock: any ClipClock { clock }
     private struct ReadPlan {
         let count: Int, types: [[String]], source: SourceAttribution, at: Instant
     }
     private enum Preparation { case outcome(CaptureOutcome), read(ReadPlan) }
-    private static func resolveDeclaredSourceName(_ source: SourceAttribution) -> SourceAttribution {
+    private var sourceNames: [String: (name: String, expires: ContinuousClock.Instant)] = [:]
+    /// 仅在正文成功且来源获准后解析展示名称，短期缓存也涵盖未安装的声明来源。
+    private func resolveDeclaredSourceName(_ source: SourceAttribution) -> SourceAttribution {
+        guard source.basis == "declared", let id = source.bundleID, source.name == id else { return source }
         var resolved = source
-        if resolved.basis == "declared", let id = resolved.bundleID,
-           let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) {
+        if let cached = sourceNames[id], cached.expires > .now {
+            resolved.name = cached.name
+            return resolved
+        }
+        if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) {
             resolved.name = NSRunningApplication.runningApplications(withBundleIdentifier: id).first?.localizedName
                 ?? FileManager.default.displayName(atPath: url.path).replacingOccurrences(of: ".app", with: "")
         }
+        if sourceNames.count >= 64 { sourceNames.removeAll(keepingCapacity: true) }
+        sourceNames[id] = (resolved.name, .now + .seconds(60))
         return resolved
     }
     /// 先检查标记及排除来源；只有批准的快照才能读取正文。
@@ -147,14 +193,19 @@ final class TIFFFromPNGProvider: NSObject, NSPasteboardItemDataProvider, Sendabl
         // clearContents 已推进计数、写入尚未到达时剪贴板为空，随后写入不再改计数；不推进基线，下一轮重读同一世代，by AI.Coding。
         guard !types.isEmpty else { return .outcome(.noChange) }
         if let reason = policy.rejection(source: .unknown, types: types, at: clock.now()) { return .outcome(.skipped(reason, before)) }
-        if policy.pauseWhenExcludedFrontmost, let id = NSWorkspace.shared.frontmostApplication?.bundleIdentifier, policy.excludedBundleIDs.contains(id) {
+        if policy.pauseWhenExcludedFrontmost, !policy.excludedBundleIDs.isEmpty,
+           let id = NSWorkspace.shared.frontmostApplication?.bundleIdentifier, policy.excludedBundleIDs.contains(id) {
             return .outcome(.skipped(.excluded, before))
         }
         guard types.count <= 32 else { return .outcome(.skipped(.tooLarge, before)) }
         var sources: [String] = []
         for (index, list) in types.enumerated() where list.contains("org.nspasteboard.source") {
-            if let data = access.data(item: index, type: "org.nspasteboard.source"), let text = String(data: data, encoding: .utf8) { sources.append(text) }
-            else { sources.append("") }
+            let data = access.data(item: index, type: "org.nspasteboard.source")
+            guard access.count == before else { return .outcome(.skipped(.changedDuringRead, access.count)) }
+            guard let declaration = PasteboardBody.sourceDeclaration(data) else {
+                return .outcome(.skipped(.tooLarge, before))
+            }
+            sources.append(declaration)
         }
         if before != access.count { return .outcome(.skipped(.changedDuringRead, access.count)) }
         var source = SourceAttribution.declared(sources)
@@ -164,7 +215,6 @@ final class TIFFFromPNGProvider: NSObject, NSPasteboardItemDataProvider, Sendabl
             source = observedSource(before)
         }
         if before != access.count { return .outcome(.skipped(.changedDuringRead, access.count)) }
-        source = Self.resolveDeclaredSourceName(source)
         if let reason = policy.rejection(source: source, types: types, at: clock.now()) { return .outcome(.skipped(reason, before)) }
         return .read(.init(count: before, types: types, source: source, at: clock.now()))
     }
@@ -178,19 +228,18 @@ final class TIFFFromPNGProvider: NSObject, NSPasteboardItemDataProvider, Sendabl
             if let reason = policy.rejection(source: .unknown, types: entry.types, at: now) {
                 return .skipped(reason, entry.changeCount)
             }
-            if policy.pauseWhenExcludedFrontmost,
+            if policy.pauseWhenExcludedFrontmost, !policy.excludedBundleIDs.isEmpty,
                let id = NSWorkspace.shared.frontmostApplication?.bundleIdentifier,
                policy.excludedBundleIDs.contains(id) {
                 return .skipped(.excluded, entry.changeCount)
             }
-            var source = entry.declaredSources.isEmpty ? entry.inferredSource : SourceAttribution.declared(entry.declaredSources)
+            var source = entry.declaredSource ?? entry.inferredSource
             // 仅当剪贴板仍停留在同一世代且无协作声明时才用前台推断，避免把被覆盖的旧代错误标记为当前窗口。
-            if entry.declaredSources.isEmpty,
+            if !entry.beforeWake, entry.declaredSource == nil,
                !entry.types.contains(where: { $0.contains(NativePasteboardAccess.ownType) }),
                entry.changeCount == access.count {
                 source = observedSource(entry.changeCount)
             }
-            source = Self.resolveDeclaredSourceName(source)
             if let reason = policy.rejection(source: source, types: entry.types, at: now) {
                 return .skipped(reason, entry.changeCount)
             }
@@ -198,19 +247,29 @@ final class TIFFFromPNGProvider: NSObject, NSPasteboardItemDataProvider, Sendabl
                 payload: payload,
                 count: entry.changeCount,
                 at: entry.capturedAt,
-                source: source,
-                revision: policy.revision
+                source: resolveDeclaredSourceName(source),
+                revision: policy.revision,
+                id: entry.captureID
             ))
         }
     }
     /// 同步入口保留给假系统和独立命名板单元验证；生产轮询使用异步入口。
     public func capture(after: Int, policy: SettingsSnapshot) -> CaptureOutcome {
+        capture(after: after, policy: policy, permission: nil)
+    }
+    func capture(after: Int, policy: SettingsSnapshot, permission: PasteboardReadPermission?) -> CaptureOutcome {
         for _ in 0..<3 {
+            guard permission?.isValid != false else { return .noChange }
             switch prepare(after: after, policy: policy) {
             case .outcome(.skipped(.changedDuringRead, _)): continue
             case .outcome(let outcome): return outcome
             case .read(let plan):
-                let body = PasteboardBody.readApproved(types: plan.types, expectedCount: plan.count, currentCount: { access.count }, currentTypes: { access.types }, data: access.data)
+                let body = PasteboardBody.readApproved(types: plan.types, expectedCount: plan.count,
+                                                       currentCount: { access.count }, currentTypes: { access.types }) { index, type in
+                    guard permission?.isValid != false else { return nil }
+                    return access.data(item: index, type: type)
+                }
+                guard permission?.isValid != false else { return .noChange }
                 guard plan.count == access.count else { continue }
                 if case .failure(.changedDuringRead) = body { continue }
                 return finish(plan, body: body, policy: policy)
@@ -222,15 +281,24 @@ final class TIFFFromPNGProvider: NSObject, NSPasteboardItemDataProvider, Sendabl
     public func captureAsync(after: Int, policy: SettingsSnapshot) async -> CaptureOutcome {
         await captureAsync(after: after, policy: policy, only: nil)
     }
-    func captureAsync(after: Int, policy: SettingsSnapshot, only expected: Int?) async -> CaptureOutcome {
+    func captureAsync(after: Int, policy: SettingsSnapshot, only expected: Int?, permission: PasteboardReadPermission? = nil) async -> CaptureOutcome {
         for _ in 0..<3 {
+            guard !Task.isCancelled, permission?.isValid != false else { return .noChange }
             if let expected, access.count != expected { return .noChange }
             switch prepare(after: after, policy: policy) {
             case .outcome(.skipped(.changedDuringRead, _)): continue
             case .outcome(let outcome): return expected == nil || access.count == expected ? outcome : .noChange
             case .read(let plan):
                 if let expected, plan.count != expected { return .noChange }
-                let body = await access.readBody(types: plan.types, expectedCount: plan.count)
+                guard !Task.isCancelled, permission?.isValid != false else { return .noChange }
+                permission?.beginReading(plan.count)
+                let body: PasteboardBody
+                if let native = access as? NativePasteboardAccess {
+                    body = await native.readBody(types: plan.types, expectedCount: plan.count, permission: permission)
+                } else {
+                    body = await access.readBody(types: plan.types, expectedCount: plan.count)
+                }
+                guard !Task.isCancelled, permission?.isValid != false else { return .noChange }
                 if case .failure(let reason) = body, reason == .changedDuringRead || plan.count != access.count { continue }
                 return finish(plan, body: body, policy: policy)
             }
@@ -240,7 +308,7 @@ final class TIFFFromPNGProvider: NSObject, NSPasteboardItemDataProvider, Sendabl
     private func finish(_ plan: ReadPlan, body: PasteboardBody, policy: SettingsSnapshot) -> CaptureOutcome {
         switch body {
         case .failure(let reason): .skipped(reason, plan.count)
-        case .payload(let payload): .snapshot(.init(payload: payload, count: plan.count, at: plan.at, source: plan.source, revision: policy.revision))
+        case .payload(let payload): .snapshot(.init(payload: payload, count: plan.count, at: plan.at, source: resolveDeclaredSourceName(plan.source), revision: policy.revision))
         }
     }
     /// 调用方预先在后台计算指纹，adapter 不在主线程哈希大图。

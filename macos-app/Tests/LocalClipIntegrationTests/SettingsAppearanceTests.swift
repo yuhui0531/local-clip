@@ -6,6 +6,43 @@ import Testing
 @testable import LocalClipMac
 
 @MainActor struct SettingsAppearanceTests {
+    #if DEBUG
+    @Test func settingsWindowFollowsSharingChangesAndReopen() async throws {
+        _ = NSApplication.shared
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try HistoryStore(location: root)
+        let board = MacPasteboardClient(access: RawBoard()), capture = CaptureCoordinator(board: board, store: store)
+        let model = HistoryViewModel(store: store, capture: capture,
+            paste: PasteCoordinator(board: board, applications: FakeApplications(), store: store, capture: capture),
+            derived: DerivedContentService(store: store))
+        let app = AppDelegate()
+        app.configureSurfacesForTesting(model)
+        func wait(until predicate: () -> Bool) async throws {
+            let deadline = ContinuousClock.now + .seconds(5)
+            while !predicate(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+            try #require(predicate())
+        }
+        app.switchSurfaceForTesting(.settings)
+        try await wait { app.surfaceWindowsForTesting.1?.ignoresMouseEvents == false }
+        let window = try #require(app.surfaceWindowsForTesting.1)
+        #expect(!window.isVisible)
+        for excluded in [true, false, true] {
+            var settings = model.settings; settings.excludeFromSharing = excluded
+            model.guiApplySettings(settings)
+            app.updateWindowSharing(excluded)
+            #expect(window.sharingType == (excluded ? .none : .readOnly))
+        }
+        app.switchSurfaceForTesting(nil)
+        try await wait { app.surfaceWindowsForTesting.1 == nil }
+        app.switchSurfaceForTesting(.settings)
+        try await wait { app.surfaceWindowsForTesting.1?.ignoresMouseEvents == false }
+        let reopened = try #require(app.surfaceWindowsForTesting.1)
+        #expect(window !== reopened && !reopened.isVisible && reopened.sharingType == .none)
+        app.switchSurfaceForTesting(nil)
+        try await wait { app.surfaceWindowsForTesting.1 == nil }
+    }
+    #endif
     /// 隐藏窗口承载真实设置表单，验证传统滚动条不再占位且长内容仍可滚动，by AI.Coding。
     @Test(arguments: SettingsSection.allCases) func settingsFormHidesLegacyScroller(section: SettingsSection) async throws {
         _ = NSApplication.shared

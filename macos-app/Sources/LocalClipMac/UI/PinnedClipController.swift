@@ -201,7 +201,7 @@ import LocalClipCore
                         continue
                     }
                     if let previous = current.summary {
-                        let contentChanged = previous.contentFingerprint != latest.summary.contentFingerprint
+                        let contentChanged = previous.outputFingerprint != latest.summary.outputFingerprint
                         current.summary = latest.summary
                         current.window.updateHeader(summary: latest.summary)
                         self.scheduleExpiration(for: id)
@@ -236,7 +236,7 @@ import LocalClipCore
     /// 计算单条记录的独立到期时间戳；永久保留或受保护记录返回 nil，by AI.Coding。
     static func expirationDeadline(for summary: ClipSummary, retentionDays: Int) -> Instant? {
         guard retentionDays > 0, !summary.isProtected else { return nil }
-        return summary.lastCopiedAt + Int64(retentionDays) * dayMS
+        return summary.retentionAnchor + Int64(retentionDays) * dayMS
     }
 
     static func isVisible(_ summary: ClipSummary, retentionDays: Int, at now: Instant) -> Bool {
@@ -291,7 +291,8 @@ import LocalClipCore
                     self.unpin(id)
                     return
                 }
-                if latest.summary.contentFingerprint != detail.summary.contentFingerprint, attempt < 2 {
+                if latest.summary.outputFingerprint != detail.summary.outputFingerprint {
+                    guard attempt < 2 else { self.unpin(id); return }
                     self.loadContent(for: id, resizeWindow: resizeWindow, attempt: attempt + 1)
                     return
                 }
@@ -346,7 +347,8 @@ import LocalClipCore
     }
 
     private func performAction(id: ClipID, action: PasteAction) {
-        guard let entry = entries[id], !entry.actionBusy, !settings.hideContents else { return }
+        guard let entry = entries[id], entry.loadTask == nil, !entry.actionBusy, !settings.hideContents else { return }
+        let displayed = entry.summary?.outputFingerprint
         entry.actionBusy = true
         entry.window.setBusy(true)
         Task { [weak self] in
@@ -357,6 +359,7 @@ import LocalClipCore
                     current.window.setBusy(false)
                 }
             }
+            guard let current = self.entries[id], current.loadTask == nil, current.summary?.outputFingerprint == displayed else { return }
             let result = action == .copy ? await self.onCopy(id) : await self.onPaste(id)
             if result == .failed("内容已删除或到期，请重新选择") {
                 self.unpin(id)

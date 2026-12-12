@@ -23,6 +23,64 @@ import UniformTypeIdentifiers
         return value.rtf(from: NSRange(location: 0, length: value.length), documentAttributes: [:])!
     }
 
+    @Test func blankRepresentationDoesNotMaskHTMLExport() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try store(root), html = Data("<b>visible</b>".utf8)
+        let id = try await ingest(store, [.init(SupportedType.string, Data(" \u{200B}".utf8)), .init(SupportedType.html, html)])
+        let access = try await store.exportAccess(id: id)
+        let plan = ContentExportProvider.Plan(fileType: UTType.plainText.identifier, fileExtension: "txt", format: .plain("txt"))
+        let exported = try ContentExportProvider.data(plan, access: access, index: 0, types: [SupportedType.string, SupportedType.html])
+        #expect(exported == Data("visible".utf8))
+        #expect(try access.itemData(index: 0, type: SupportedType.html) == html)
+    }
+
+    @Test(arguments: [SupportedType.url, SupportedType.string])
+    func webLocationRechecksTheVersionAfterConfirmation(_ type: String) async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try store(root), original = "https://example.com/original"
+        let id = try await ingest(store, [.init(type, Data(original.utf8))])
+        let access = try await store.exportAccess(id: id)
+        let data = try ContentExportProvider.webLocationData(access: access, type: type)
+        let decoded = try PropertyListSerialization.propertyList(from: data, format: nil) as? [String: String]
+        #expect(decoded?["URL"] == original)
+        if type == SupportedType.string {
+            let old = try await store.loadPayload(id: id, at: SystemClock().now())
+            try await store.updateText(id: id, text: "https://example.com/edited", expectedFingerprint: old.fingerprint)
+        } else {
+            _ = try await store.apply(store.preview(.delete([id])).token)
+        }
+        #expect(throws: StoreError.notFound) { try ContentExportProvider.webLocationData(access: access, type: type) }
+    }
+
+    @Test(arguments: ["unchanged", "replaced", "deleted", "record-deleted"])
+    func codeDragChecksIdentityForTextAndFile(_ mode: String) async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try store(root), source = root.appendingPathComponent("main.swift"), destination = root.appendingPathComponent("out.swift")
+        let text = "let old = 1\n", bytes = Data([0xef, 0xbb, 0xbf]) + Data(text.utf8)
+        try bytes.write(to: source)
+        let id = try await ingest(store, [.init(SupportedType.fileURL, Data(source.absoluteString.utf8))])
+        var settings = try await store.settings(); settings.smartCodeFilePaste = true
+        _ = try await store.updateCaptureSettings(settings)
+        let writers = try await ContentExportProvider.writers(ids: [id], store: store, token: "audit", register: { _ in })
+        let writer = try #require(writers.first)
+        let pending = try promise(writer)
+        if mode == "record-deleted" { _ = try await store.apply(store.preview(.delete([id])).token) }
+        if mode == "deleted" { try FileManager.default.removeItem(at: source) }
+        if mode == "replaced" { try Data("let new = 2\n".utf8).write(to: source, options: .atomic) }
+        let string = writer.pasteboardPropertyList(forType: .string) as? Data
+        let error = await write(pending, to: destination)
+        if mode == "unchanged" {
+            #expect(string == Data(text.utf8) && error == nil)
+            #expect(try Data(contentsOf: destination) == bytes)
+        } else {
+            #expect(string == nil && error != nil)
+            #expect(!FileManager.default.fileExists(atPath: destination.path))
+        }
+    }
+
     /// PRD 6.2格式表：每种文字内容的文件类型、扩展名和写出字节，by AI.Coding。
     @Test(.enabled(if: ProcessInfo.processInfo.environment["LOCALCLIP_NAMED_TEST"] == "1"), arguments: ["json", "swift-html", "rtf-prose", "html-only", "markdown", "prose",
                                                                                                   "user-prose", "css", "ambiguous-js", "mono-rtf-prose", "inline-code-html", "partial-pre-html",

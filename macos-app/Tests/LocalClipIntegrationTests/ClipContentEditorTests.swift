@@ -6,6 +6,42 @@ import LocalClipCore
 @testable import LocalClipMac
 
 @MainActor struct ClipContentEditorTests {
+    #if DEBUG
+    /// 代理只回复假客户端，隐藏后修改的正文和设置草稿仍统一进入一次确认。
+    @Test(arguments: ["save", "cancel", "conflict", "discard"])
+    func terminationResolvesHiddenDraftOnce(_ action: String) async throws {
+        let (root, store, history, raw, _) = try await setup(["original"])
+        defer { try? FileManager.default.removeItem(at: root) }
+        let app = AppDelegate(); app.configureSurfacesForTesting(history)
+        let id = try #require(history.items.first?.id)
+        #expect(app.decideTermination { _ in Issue.record("同步退出不发异步回执") } == .terminateNow)
+        history.beginContentEdit(id)
+        try await wait { history.contentEditor != nil }
+        let editor = try #require(history.contentEditor)
+        editor.text = "edited"
+        history.panelVisibilityChanged(false)
+        if action == "conflict" { try await store.updateText(id: id, text: "external", expectedFingerprint: editor.fingerprint) }
+        var choices = 0, replies: [Bool] = [], discarded = false
+        history.surfaceEdits.register(UUID(), surface: .settings, draft: .init(title: "测试设置", dirty: { true }, save: { true }, discard: { discarded = true }))
+        app.surfaceChoiceForTesting = { title in
+            #expect(title.contains("内容修改") && title.contains("测试设置"))
+            choices += 1
+            switch action { case "cancel": return .cancel; case "discard": return .discard; default: return .save }
+        }
+        #expect(app.decideTermination { replies.append($0) } == .terminateLater)
+        #expect(app.decideTermination { _ in Issue.record("重复退出产生额外回执") } == .terminateLater)
+        try await wait { !replies.isEmpty }
+        #expect(replies == [action == "save" || action == "discard"])
+        #expect(choices == 1 && discarded == (action == "discard"))
+        if action == "cancel" || action == "conflict" {
+            #expect(history.contentEditor === editor && editor.text == "edited" && !editor.saving)
+            if action == "conflict" { #expect(!editor.error.isEmpty) }
+        }
+        let expected = action == "save" ? "edited" : action == "conflict" ? "external" : "original"
+        #expect(try await store.loadPayload(id: id, at: SystemClock().now()).editableText == expected)
+        #expect(raw.reads.isEmpty)
+    }
+    #endif
     /// 等待模型真正完成异步操作，超时明确失败。
     private func wait(_ predicate: () -> Bool) async throws {
         let end = ContinuousClock.now + .seconds(15)

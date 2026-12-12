@@ -8,12 +8,17 @@ import LocalClipCore
     var count = 1
     var value = "old"
     var holdReads = true
+    var attempted: [Int] = []
+    var source: String?
     var continuation: CheckedContinuation<PasteboardBody, Never>?
     var body: PasteboardBody?
-    var types: [[String]]? { [[SupportedType.string]] }
-    func data(item: Int, type: String) -> Data? { Data(value.utf8) }
+    var types: [[String]]? { [[SupportedType.string] + (source == nil ? [] : ["org.nspasteboard.source"])] }
+    func data(item: Int, type: String) -> Data? {
+        Data((type == "org.nspasteboard.source" ? source ?? "" : value).utf8)
+    }
     func write(_ payload: ClipboardPayload, fingerprint: String) -> Bool { false }
     func readBody(types: [[String]], expectedCount: Int) async -> PasteboardBody {
+        attempted.append(expectedCount)
         body = PasteboardBody.readApproved(types: types, expectedCount: expectedCount, currentCount: { count }, currentTypes: { self.types }, data: data)
         if !holdReads { return body! }
         return await withCheckedContinuation { continuation = $0 }
@@ -48,6 +53,78 @@ private final class CountingBodyProvider: NSObject, NSPasteboardItemDataProvider
 }
 
 @MainActor struct ReviewAsyncPasteboardTests {
+    @Test(arguments: ["delete", "clear", "unrelated"])
+    func deletionWhileApprovedBodyIsReturning(_ operation: String) async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try HistoryStore(location: root), access = SuspendedPasteboardAccess()
+        let capture = CaptureCoordinator(board: MacPasteboardClient(access: access), store: store)
+        let original = operation == "unrelated" ? "other" : access.value
+        let payload = ClipboardPayload([.init([.init(SupportedType.string, Data(original.utf8))])])
+        guard case .inserted(let id) = try await store.ingest(.init(payload: payload), at: SystemClock().now()) else {
+            throw StoreError.ioFailure
+        }
+        access.count = 2
+        let read = Task { await capture.poll() }
+        let deadline = ContinuousClock.now + .seconds(5)
+        while access.continuation == nil, ContinuousClock.now < deadline { await Task.yield() }
+        try #require(access.continuation != nil)
+        let preview = try await store.preview(operation == "clear" ? .clearOrdinary : .delete([id]))
+        _ = try await capture.applyHistoryChange(preview)
+        access.holdReads = false
+        access.finish()
+        await read.value
+        await capture.poll()
+        await capture.stopAndDrain()
+        let rows = try await store.search(.init()).items
+        #expect(rows.map(\.preview) == (operation == "unrelated" ? ["old"] : []))
+        #expect(access.attempted == [2])
+        access.count = 3
+        await capture.poll()
+        await capture.stopAndDrain()
+        #expect(try await store.search(.init()).items.first?.copyCount == (operation == "unrelated" ? 2 : 1))
+    }
+
+    @Test(arguments: ["pause", "exclude", "wake"])
+    func pauseDuringRead(_ transition: String) async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try HistoryStore(location: root), access = SuspendedPasteboardAccess()
+        let capture = CaptureCoordinator(board: MacPasteboardClient(access: access), store: store)
+        access.count = 2
+        let read = Task { await capture.poll() }
+        let deadline = ContinuousClock.now + .seconds(5)
+        while access.continuation == nil, ContinuousClock.now < deadline { await Task.yield() }
+        try #require(access.continuation != nil)
+        switch transition {
+        case "exclude":
+            var settings = capture.policy
+            settings.excludedBundleIDs = ["local.private"]
+            capture.updatePolicy(try await store.updateCaptureSettings(settings))
+            access.source = "local.private"
+        case "wake": capture.prepareForSleep()
+        default: capture.requestPause()
+        }
+        access.count = 3
+        access.value = "blocked"
+        if transition == "wake" { capture.resumeAfterWake() }
+        access.holdReads = false
+        access.body = .failure(.changedDuringRead)
+        access.finish()
+        await read.value
+        await capture.poll()
+        #expect(access.attempted == [2])
+        if transition == "exclude" { #expect(capture.lastIgnored?.0 == .excluded) }
+        if transition == "pause" { capture.updatePolicy(capture.policy) }
+        access.source = nil
+        access.count = 4
+        access.value = "allowed"
+        await capture.poll()
+        await capture.stopAndDrain()
+        #expect(access.attempted == [2, 4])
+        #expect(try await store.search(.init()).items.map(\.preview) == ["allowed"])
+    }
+
     @Test(arguments: SupportedType.markers.sorted())
     func lateSensitiveChangeNeverReadsBody(marker: String) async {
         let access = LateChangingPasteboardAccess(marker: marker)
@@ -106,7 +183,6 @@ private final class CountingBodyProvider: NSObject, NSPasteboardItemDataProvider
             changeCount: 1,
             capturedAt: 1_000,
             types: [[SupportedType.string]],
-            declaredSources: [],
             body: .payload(payload)
         )
         if case .snapshot(let snapshot) = client.materialize(superseded, policy: .init()) {
@@ -123,7 +199,7 @@ private final class CountingBodyProvider: NSObject, NSPasteboardItemDataProvider
             changeCount: 1,
             capturedAt: 1_001,
             types: [[SupportedType.string, "org.nspasteboard.source"]],
-            declaredSources: ["local.test.origin"],
+            declaredSource: .declared(["local.test.origin"]),
             body: .payload(payload)
         )
         if case .snapshot(let snapshot) = client.materialize(declaredStale, policy: .init()) {
@@ -139,7 +215,6 @@ private final class CountingBodyProvider: NSObject, NSPasteboardItemDataProvider
             changeCount: 2,
             capturedAt: 1_002,
             types: [[SupportedType.string]],
-            declaredSources: [],
             body: .payload(payload)
         )
         if case .snapshot(let snapshot) = client.materialize(current, policy: .init()) {

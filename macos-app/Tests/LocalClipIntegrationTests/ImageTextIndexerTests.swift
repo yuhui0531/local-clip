@@ -212,6 +212,20 @@ private final class Calls: @unchecked Sendable {
         #expect(try await h.store.search(.init()).items.map(\.id) == [next, shot])
     }
 
+    @Test func transientVisionFailureDoesNotCacheAnEmptyResult() async throws {
+        var settings = SettingsSnapshot(); settings.imageTextSearchSince = 1
+        let h = try await harness(settings); defer { h.model.capture.stop(); try? FileManager.default.removeItem(at: h.root) }
+        let shot = try await ingest(h.store, [.init([.init(SupportedType.png, try image(3))])])
+        h.model.imageTextIndexer.recognize = { _ in throw StoreError.ioFailure }
+        try await h.model.start(); h.model.capture.stop()
+        h.model.indexExistingImages()
+        try await until { !h.model.imageTextIndexing && h.model.imageTextStatus?.contains("识别失败") == true }
+        #expect(try await h.store.pendingImageText(since: nil).map(\.clipID) == [shot])
+        h.model.imageTextIndexer.recognize = { _ in ["retry success"] }
+        h.model.indexExistingImages()
+        try await until { try await ids(h.store, "retry success") == [shot] }
+    }
+
     /// 端到端：本地Vision识别合成截图，按图中短语找回原图；文件名与识别词从未作为文字复制。
     @Test func localVisionFindsOriginalScreenshot() async throws {
         var settings = SettingsSnapshot(); settings.imageTextSearchSince = 1
@@ -219,8 +233,9 @@ private final class Calls: @unchecked Sendable {
         let shot = try await ingest(h.store, [.init([.init(SupportedType.png, try Self.rendered("LOCALCLIP INVOICE 7319"))])])
         try await h.model.start(); h.model.capture.stop()
         h.model.indexExistingImages()
-        // 新进程中 Vision 冷加载可超过 10 秒，等待完成后仍核对按文字找回原始图片。
-        try await until(timeout: .seconds(30)) { !h.model.imageTextIndexing && h.model.imageTextStatus?.hasPrefix("已有图片文字索引完成") == true }
+        // 系统语言模型冷加载可能超过 30 秒，仍须在时限内完成并按两种查询找回原图。
+        try await until(timeout: .seconds(60)) { !h.model.imageTextIndexing && h.model.imageTextStatus != nil }
+        #expect(h.model.imageTextStatus?.hasPrefix("已有图片文字索引完成") == true)
         #expect(try await ids(h.store, "invoice 7319") == [shot])
         #expect(try await h.store.search(.init("invoice", kind: .image)).items.map(\.id) == [shot])
     }

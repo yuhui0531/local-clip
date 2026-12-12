@@ -13,17 +13,22 @@ struct HistoryManagerView: View {
             ManagerSidebar(model: model, history: history).navigationSplitViewColumnWidth(min: HistoryManagerWindow.sidebarMinWidth, ideal: 200, max: 280)
         } detail: {
             VStack(spacing: 0) {
-                if model.selection.count > 1 || model.allMatching != nil { ManagerBatchBar(model: model, history: history) }
+                if model.selectingAll || model.selection.count > 1 || model.allMatching != nil { ManagerBatchBar(model: model, history: history) }
                 else { ManagerFilterBar(model: model) }
                 Divider()
                 // 表格区至少放下全部列（含列间距），窗口变窄时先压侧栏和检查器，by AI.Coding。
-                ManagerTable(model: model, history: history).frame(minWidth: HistoryManagerWindow.tableMinWidth)
+                if history.canDisplayContents {
+                    ManagerTable(model: model, history: history).frame(minWidth: HistoryManagerWindow.tableMinWidth)
+                } else { Spacer() }
                 Divider()
                 ManagerPager(model: model)
             }
             .inspector(isPresented: $inspectorShown) {
                 // 检查器不向窗口报最小尺寸：文件说明纵向固定，测最小尺寸时按极窄宽度排版会高过窗口，整页被居中上移、侧栏钻到标题栏下，by AI.Coding。
-                ManagerInspector(model: model, history: history)
+                Group {
+                    if history.canDisplayContents { ManagerInspector(model: model, history: history) }
+                    else { Color.clear }
+                }
                     .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity, alignment: .top)
                     .inspectorColumnWidth(min: HistoryManagerWindow.inspectorMinWidth, ideal: HistoryManagerWindow.inspectorIdealWidth, max: 640)
             }
@@ -36,6 +41,9 @@ struct HistoryManagerView: View {
                 Button { inspectorShown.toggle() } label: { Label("检查器", systemImage: "sidebar.trailing") }.help("显示或隐藏检查器")
             }
         }
+        // 隐藏时移除表格与检查器正文，侧栏保留分类草稿但不接受键盘和辅助功能焦点。
+        .disabled(!history.canDisplayContents)
+        .accessibilityHidden(!history.canDisplayContents)
         .overlay {
             if !history.canDisplayContents {
                 ContentUnavailableView("内容已隐藏", systemImage: "eye.slash", description: Text("在历史面板“更多”中选择“显示内容”后可管理历史。"))
@@ -44,8 +52,6 @@ struct HistoryManagerView: View {
         }
         // 提示条在隐藏遮罩之上，撤销入口始终可见，by AI.Coding。
         .overlay(alignment: .bottom) { ManagerToast(model: model) }
-        // 隐藏内容时放弃选择，不在遮罩下保留可操作对象，by AI.Coding。
-        .onChange(of: history.canDisplayContents) { _, visible in if !visible { model.clearSelection() } }
         // 内容隐藏时附页收起而草稿保留；只有内容可见时的关闭才放弃草稿，by AI.Coding。
         .sheet(isPresented: Binding(get: { model.editorPresented }, set: { if !$0, history.canDisplayContents { model.discardEdit() } })) {
             if let editor = model.editor {
@@ -183,7 +189,7 @@ private struct ManagerBatchBar: View {
         HStack(spacing: 10) {
             PageCheckbox(model: model)
             Text("已选择 \(ids.count) 条").font(.system(size: LCStyle.FontSize.body, weight: .semibold))
-            if model.selectingAll { ProgressView().controlSize(.small); Text("正在选择全部…").foregroundStyle(.secondary) }
+            if model.selectingAll { ProgressView().controlSize(.small); Text("正在选择全部 \(model.total) 条…").foregroundStyle(.secondary) }
             else if model.allMatching == nil, model.total > ids.count { Button("选择全部 \(model.total) 条", action: model.selectAllMatching).buttonStyle(.link) }
             Spacer()
             // 收集完成前目标集合未定，写入按钮禁用，只保留取消，by AI.Coding。
@@ -243,7 +249,7 @@ private struct ManagerTable: View {
         Table(of: ClipSummary.self, selection: Binding(get: { model.selection }, set: { model.tableSelected($0, checkboxClick: Self.checkboxDoubleClick()) }), sortOrder: $order) {
             TableColumn("") { row in
                 Toggle("", isOn: Binding(get: { model.isChecked(row.id) }, set: { model.setChecked(row.id, $0) }))
-                    .toggleStyle(.checkbox).labelsHidden()
+                    .toggleStyle(.checkbox).labelsHidden().accessibilityLabel("选择\(HistoryView.displayTitle(row))")
             }.width(min: 22, ideal: 22, max: 22)
             // 名称是唯一伸缩列；类型图标并入名称，其余列窄而锁定。理想宽度之和不超过默认窗口（1180，检查器400）下的表格宽度，首次打开不溢出，by AI.Coding。
             TableColumn("名称") { row in NameCell(row: row, showsContent: history.canDisplayContents, history: history) }
@@ -416,8 +422,8 @@ private struct ManagerRowMenu: View {
         let rows = model.rows.filter { ids.contains($0.id) }
         let single = ids.count == 1 ? rows.first : nil
         if !ids.isEmpty {
-            Button("复制") { model.copy(ids) }.keyboardShortcut("c")
-            Button("纯文本复制") { model.copy(ids, plain: true) }
+            Button("复制") { model.copy(ids, selectAll: selectAll) }.keyboardShortcut("c")
+            Button("纯文本复制") { model.copy(ids, plain: true, selectAll: selectAll) }
             // 与卡片一致提供显式入口，Space处理仍由窗口级键盘路由负责。
             if let single, single.kind == .image || single.kind == .file {
                 Button("预览") { model.preview(single.id) }

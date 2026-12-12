@@ -32,7 +32,8 @@ private final class StoreFault: StorageFaultInjector, @unchecked Sendable {
     }
     func open() { isOpen = true; waiters.forEach { $0.resume() }; waiters = [] }
 }
-@MainActor struct CaptureRetryTests {
+// 每个参数样本都会开启独立 SQLite 存储并阻塞提交。串行执行以免彼此占用写盘与主线程时间。
+@Suite(.serialized) @MainActor struct CaptureRetryTests {
     private struct Harness { let root: URL, store: HistoryStore, fault: StoreFault, raw: RawBoard, capture: CaptureCoordinator, states: Box }
     private final class Box { var states: [String] = []; var source = SourceAttribution(bundleID: "local.a4.old", name: "OldSource") }
     private func harness(delay: Duration = .milliseconds(20)) async throws -> Harness {
@@ -94,6 +95,196 @@ private final class StoreFault: StorageFaultInjector, @unchecked Sendable {
     }
 
     #if DEBUG
+    /// 模拟消费者等写入空间时漏掉下一次通知。预读顺序、唤醒基线和暂停各自独立。
+    @Test(arguments: ["fallback", "wake", "pause", "sleepQuit"])
+    func bufferedEventsWhileWaitingForQueueSpace(_ transition: String) async throws {
+        let h = try await harness(); defer { h.capture.stop(); try? FileManager.default.removeItem(at: h.root) }
+        var committed: [Int] = []
+        h.capture.onCommit = { [weak capture = h.capture] in
+            if let count = capture?.committingChangeCount { committed.append(count) }
+        }
+        let gate = RetryGate()
+        h.capture.beforeCaptureCommit = { _ in await gate.wait() }
+        defer { gate.open() }
+        h.raw.user("queued-1"); h.capture.tick()
+        try await until { gate.arrivals == 1 }
+        for i in 2...9 { h.raw.user("queued-\(i)"); h.capture.tick() }
+        let buffered = (10...11).map { index -> ClipboardSnapshot in
+            h.raw.user("queued-\(index)")
+            let item = PasteboardItemValue([.init(SupportedType.string, Data("queued-\(index)".utf8))], declaredTypes: [SupportedType.string])
+            return .init(payload: .init([item]), count: h.raw.count)
+        }
+        await h.capture.installSealedPreReadsForTesting(buffered)
+        let pending = Task { await h.capture.poll() }
+        try await until { h.capture.waitingForQueueSpace }
+        if transition == "wake" || transition == "sleepQuit" { h.capture.prepareForSleep() }
+        h.raw.user("queued-12")
+        if transition == "wake" { h.capture.resumeAfterWake() }
+        h.capture.fallBackToPolling()
+        #expect(!h.capture.usesChangeEvents && h.capture.eventFallback == .missingHint)
+        if transition == "pause" { h.capture.requestPause() }
+        gate.open()
+        await pending.value
+        await h.capture.poll()
+        await h.capture.stopAndDrain()
+        let rows = try await h.store.search(.init()).items
+        let expectedCount = transition == "pause" ? 0 : transition == "fallback" ? 12 : 11
+        // 同一毫秒内的数据库展示顺序有 ID 次排序。按真实提交回调核验 FIFO，另核对最终内容集合。
+        #expect(committed == (0..<expectedCount).map { $0 + 2 })
+        #expect(Set(rows.map(\.preview)) == Set((0..<expectedCount).map { "queued-\($0 + 1)" }))
+        #expect(rows.allSatisfy { $0.copyCount == 1 })
+        #expect(h.raw.reads.count == (transition == "fallback" ? 10 : 9))
+    }
+
+    /// 删除发生在首写提交前。相同内容还在采集队列、等候队列空间的读取或预读 FIFO 里。
+    @Test(arguments: ["delete", "clear"], [false, true])
+    func deletionBeforeFirstWrite(_ operation: String, preRead: Bool) async throws {
+        let h = try await harness(); defer { h.capture.stop(); try? FileManager.default.removeItem(at: h.root) }
+        let payload = ClipboardPayload([.init([.init(SupportedType.string, Data("target".utf8))], declaredTypes: [SupportedType.string])])
+        guard case .inserted(let id) = try await h.store.ingest(.init(payload: payload), at: SystemClock().now()) else {
+            throw StoreError.ioFailure
+        }
+        let gate = RetryGate()
+        h.capture.beforeCaptureCommit = { attempt in if attempt == 0 { await gate.wait() } }
+        defer { gate.open() }
+        h.raw.user("target"); h.capture.tick()
+        try await until { gate.arrivals == 1 }
+        for i in 0..<8 {
+            h.raw.user(i == 0 ? "target" : "other-\(i)")
+            h.capture.tick()
+        }
+        if preRead {
+            h.raw.user("target")
+            await h.capture.installSealedPreReadsForTesting([.init(payload: payload, count: h.raw.count)])
+        }
+        let blocked = Task {
+            if !preRead {
+                for i in 8..<32 { h.raw.user("other-\(i)"); await h.capture.poll() }
+                h.raw.user("target")
+            }
+            await h.capture.poll()
+        }
+        try await until { h.capture.waitingForQueueSpace }
+        #expect(h.raw.reads.count == (preRead ? 9 : 34))
+        let preview = try await h.store.preview(operation == "clear" ? .clearOrdinary : .delete([id]))
+        _ = try await h.capture.applyHistoryChange(preview)
+        if preRead { h.capture.fallBackToPolling() }
+        gate.open()
+        await blocked.value
+        await h.capture.poll()
+        await h.capture.stopAndDrain()
+        let afterDeletion = try await h.store.search(.init()).items
+        #expect(!afterDeletion.contains { $0.preview == "target" })
+        #expect(afterDeletion.count == (operation == "clear" ? 0 : preRead ? 7 : 31))
+        h.raw.user("target")
+        await h.capture.poll()
+        await h.capture.stopAndDrain()
+        #expect(try await items(h.store, "target").map(\.copyCount) == [1])
+    }
+
+    @Test(arguments: ["tiny", "larger", "image", "file", "mixed"])
+    func compactPollingBufferIsBoundedAndClearedOnPause(_ kind: String) async throws {
+        let h = try await harness(); defer { h.capture.stop(); try? FileManager.default.removeItem(at: h.root) }
+        let gate = RetryGate()
+        h.capture.beforeCaptureCommit = { _ in await gate.wait() }
+        defer { gate.open() }
+        h.raw.user("blocked-first"); h.capture.tick()
+        try await until { gate.arrivals == 1 }
+        let producer = Task {
+            for i in 1...33 {
+                h.raw.user("item-\(i)")
+                if i == 9 {
+                    switch kind {
+                    case "larger": h.raw.items = [[SupportedType.string: Data(repeating: 65, count: 4097)]]
+                    case "image": h.raw.items = [[SupportedType.png: Data([1])]]
+                    case "file": h.raw.items = [[SupportedType.fileURL: Data("file:///localclip-test.txt".utf8)]]
+                    case "mixed": h.raw.items[0][SupportedType.html] = Data("<p>item</p>".utf8)
+                    default: break
+                    }
+                }
+                await h.capture.poll()
+            }
+        }
+        try await until { h.capture.waitingForQueueSpace }
+        #expect(h.raw.count == (kind == "tiny" ? 35 : 11))
+        h.capture.requestPause()
+        gate.open()
+        await producer.value
+        await h.capture.stopAndDrain()
+        #expect(try await h.store.search(.init()).items.isEmpty)
+    }
+
+    @Test func wakePreservesAcceptedQueueAndRetryButNeverBackfills() async throws {
+        let h = try await harness(); defer { h.capture.stop(); try? FileManager.default.removeItem(at: h.root) }
+        let gate = RetryGate(); h.capture.retryBarrier = { await gate.wait() }
+        defer { gate.open() }
+        h.fault.arm(1)
+        h.raw.user("before-retry"); h.capture.tick()
+        try await until { gate.arrivals == 1 }
+        h.raw.user("before-queue"); h.capture.tick()
+        h.capture.prepareForSleep()
+        h.raw.user("unknown-during-sleep"); h.capture.tick()
+        h.capture.resumeAfterWake()
+        await h.capture.poll()
+        #expect(h.raw.reads.count == 2)
+        h.raw.user("after-wake")
+        await h.capture.poll()
+        gate.open()
+        await h.capture.stopAndDrain()
+        let rows = try await h.store.search(.init()).items
+        #expect(Set(rows.map(\.preview)) == ["before-retry", "before-queue", "after-wake"])
+        #expect(rows.allSatisfy { $0.copyCount == 1 })
+    }
+
+    @Test func wakePreservesUncommittedPause() async throws {
+        let h = try await harness(); defer { h.capture.stop(); try? FileManager.default.removeItem(at: h.root) }
+        h.capture.requestPause()
+        h.capture.prepareForSleep()
+        h.raw.user("private-sleep")
+        h.capture.resumeAfterWake()
+        await h.capture.refreshCapacity()
+        h.raw.user("private-after-wake")
+        await h.capture.poll()
+        #expect(h.capture.state == "正在暂停")
+        #expect(h.raw.reads.isEmpty)
+        #expect(try await h.store.search(.init()).items.isEmpty)
+    }
+
+    /// 退避已结束、持久策略已读取，提交前发生清空、定向删除、无关删除或删除失败。
+    @Test(arguments: ["clear", "delete", "unrelated", "stale"])
+    func deletionWhileRetryIsPreparingToCommit(_ operation: String) async throws {
+        let h = try await harness(); defer { h.capture.stop(); try? FileManager.default.removeItem(at: h.root) }
+        let gate = RetryGate()
+        h.capture.retryBarrier = {}
+        h.capture.beforeCaptureCommit = { attempt in if attempt > 0 { await gate.wait() } }
+        defer { gate.open() }
+        let original = operation == "unrelated" ? "unrelated" : "pending"
+        let payload = ClipboardPayload([.init([.init(SupportedType.string, Data(original.utf8))])])
+        guard case .inserted(let id) = try await h.store.ingest(.init(payload: payload), at: SystemClock().now()) else {
+            throw StoreError.ioFailure
+        }
+        h.fault.arm(1)
+        h.raw.user("pending"); h.capture.tick()
+        try await until { gate.arrivals == 1 }
+        let preview = try await h.store.preview(operation == "clear" ? .clearOrdinary : .delete([id]))
+        if operation == "stale" {
+            _ = try await h.capture.applyHistoryChange(h.store.preview(.favorite(id, true)))
+            await #expect(throws: StoreError.stalePreview) { try await h.capture.applyHistoryChange(preview) }
+        } else {
+            _ = try await h.capture.applyHistoryChange(preview)
+        }
+        gate.open()
+        try await until { gate.passed == 1 }
+        h.raw.user("new-copy")
+        await h.capture.poll()
+        await h.capture.stopAndDrain()
+        let rows = try await h.store.search(.init()).items
+        #expect(rows.filter { $0.preview == "new-copy" }.count == 1)
+        let pendingCount = rows.first { $0.preview == "pending" }?.copyCount ?? 0
+        #expect(pendingCount == (operation == "stale" ? 2 : operation == "unrelated" ? 1 : 0))
+        #expect(!rows.contains { $0.preview == "unrelated" })
+    }
+
     /// 等待重试期间暂停：快照作废不再落库；添加排除来源：重试前用最新策略复核后拒绝。
     /// 重试由屏障放行，不依赖退避计时与测试步骤之间的时间窗口。
     @Test func pauseOrExclusionCancelsPendingRetry() async throws {

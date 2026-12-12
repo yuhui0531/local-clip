@@ -148,6 +148,50 @@ import LocalClipUpdateKit
         DownloadedUpdate(directory: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString), manifest: UpdateManifest(version: "999.0.0", build: 999, minimumSystemVersion: "15.0", architectures: ["arm64"], archive: "LocalClip-v999.0.0.zip", size: 1, sha256: String(repeating: "0", count: 64)))
     }
 
+    /// 版本 B 只有在 C 下载并验签完成后才会被替换，失败和取消都不能遗失已下载包。
+    @Test(arguments: ["success", "failure", "cancel", "offline"])
+    func manualCheckWithReadyPackage(_ scenario: String) async throws {
+        let suite = "LocalClip.UpdateTests." + UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let previous = DownloadedUpdate(directory: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString),
+            manifest: UpdateManifest(version: "998.0.0", build: 998, minimumSystemVersion: "15.0", architectures: ["arm64"],
+                                     archive: "LocalClip-v998.0.0.zip", size: 1, sha256: String(repeating: "0", count: 64)))
+        let newer = Self.fakeDownload()
+        defaults.set(previous.directory.path, forKey: "downloadedUpdateDirectory")
+        var fetched = 0, prepared = 0, installed: [String] = []
+        let checker = UpdateChecker(defaults: defaults, fetch: { request in
+            fetched += 1
+            if scenario == "offline" { throw URLError(.notConnectedToInternet) }
+            return try await Self.signedRelease(request)
+        }, prepare: { _, version in
+            prepared += 1
+            #expect(version == newer.manifest.version)
+            #expect(defaults.string(forKey: "downloadedUpdateDirectory") == previous.directory.path)
+            if scenario == "failure" { throw UpdateFailure.invalid("验签失败") }
+            if scenario == "cancel" { try await Task.sleep(for: .seconds(20)) }
+            return newer
+        }, restore: { _ in previous }, install: { installed.append($0.manifest.version) })
+        while checker.checking { await Task.yield() }
+        checker.automaticUpdatesChanged(enabled: false)
+        await checker.check(manual: false)
+        #expect(fetched == 0)
+        let work = Task { await checker.check(manual: true) }
+        if scenario == "cancel" {
+            let deadline = ContinuousClock.now + .seconds(5)
+            while prepared == 0, ContinuousClock.now < deadline { await Task.yield() }
+            work.cancel()
+        }
+        await work.value
+        #expect(fetched == 1 && prepared == (scenario == "offline" ? 0 : 1))
+        let expected = scenario == "success" ? newer : previous
+        #expect(checker.phase == .ready && checker.available?.version == expected.manifest.version)
+        #expect(defaults.string(forKey: "downloadedUpdateDirectory") == expected.directory.path)
+        #expect(installed.isEmpty)
+        await checker.installAndRestart()
+        #expect(installed == [expected.manifest.version])
+    }
+
     /// 离线也按天限频；关闭自动检查不发请求，手动操作可重试，重新实例化保留限频。
     @Test func failedAttemptsAreThrottledAndManualRetryRemainsAvailable() async throws {
         let suite = "LocalClip.UpdateTests." + UUID().uuidString
@@ -163,6 +207,10 @@ import LocalClipUpdateKit
         await Task.yield()
         #expect(requests == 0)
         await checker.check(manual: false)
+        #expect(requests == 0)
+        checker.checkIfDue(enabled: true)
+        let started = ContinuousClock.now + .seconds(15)
+        while (requests == 0 || checker.checking), ContinuousClock.now < started { await Task.yield() }
         #expect(requests == 1 && !checker.checking && checker.manualResult == nil)
         checker.checkIfDue(enabled: true)
         await Task.yield()

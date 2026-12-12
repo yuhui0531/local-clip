@@ -4,16 +4,23 @@ import Darwin
 
 let protectedSQL = "isFavorite=1 OR EXISTS(SELECT 1 FROM clip_categories WHERE clipID=clips.id)"
 let ordinarySQL = "isFavorite=0 AND NOT EXISTS(SELECT 1 FROM clip_categories WHERE clipID=clips.id)"
+// 旧版最近复制可能包含应用内使用。保留期沿用旧截止基准，自动识别仅信任可确认的外部采集时间。
+let captureTimeSQL = "COALESCE(lastCapturedAtMs,legacyRetentionAtMs,lastCopiedAtMs)"
+private let imageCaptureTimeSQL = "COALESCE(clips.lastCapturedAtMs,clips.firstCopiedAtMs)"
 func retentionCutoff(settings: SettingsSnapshot, at: Instant) -> Int64? {
     settings.retentionDays == 0 ? nil : at - Int64(settings.retentionDays) * dayMS
 }
 
 public actor HistoryStore: HistoryRepository {
-    private struct SearchCandidateCache {
-        var literal: String
-        var filterSignature: String
-        var revision: Int64
-        var ids: [ClipID]?
+    /// 只保留最近一次非空检索。候选 ID 用于缩小范围，已排序首页独立于候选数量上限。
+    private struct SearchCache {
+        let literal: String
+        let filterSignature: String
+        let revision: Int64
+        let stamp: DatabaseStamp
+        let at: Instant
+        let ids: [ClipID]?
+        var firstPage: (signature: String, size: Int, page: SearchPage)?
     }
     private struct SearchExecution {
         var page: SearchPage
@@ -33,6 +40,7 @@ public actor HistoryStore: HistoryRepository {
     var listeners: [UUID: AsyncStream<HistoryEvent>.Continuation] = [:]
     var previews: [UUID: ChangePreview] = [:]
     var unavailable = false
+    private let allowSmallQuota: Bool
     // 打开阶段已校验库；仅首次恢复复用，后续恢复仍重新检查，by AI.Coding。
     private var openingValidation: DatabaseStamp?
     private struct DatabaseStamp: Equatable {
@@ -51,6 +59,13 @@ public actor HistoryStore: HistoryRepository {
             modifiedSeconds = info.st_mtimespec.tv_sec; modifiedNanos = info.st_mtimespec.tv_nsec
             changedSeconds = info.st_ctimespec.tv_sec; changedNanos = info.st_ctimespec.tv_nsec
         }
+
+        /// 搜索时只比较文件身份和内容修改时间。只读查询也可能更新 ctime，启动恢复仍严格比较所有字段。
+        func matchesSearchData(_ other: DatabaseStamp?) -> Bool {
+            guard let other else { return false }
+            return device == other.device && inode == other.inode && size == other.size &&
+                modifiedSeconds == other.modifiedSeconds && modifiedNanos == other.modifiedNanos
+        }
     }
     // 仅在同步入库操作内部复用配置；操作结束即释放，不缓存跨调用的持久状态，by AI.Coding。
     private var operationSettings: SettingsSnapshot?
@@ -58,7 +73,7 @@ public actor HistoryStore: HistoryRepository {
     private var mutationRemovedIDs = Set<ClipID>()
     // 仅缓存有限数量的字符统计，不保留正文；记录ID／指纹和可见性仍每次复查。
     private var characterCounts: [ClipID: (hash: String, count: Int)] = [:]
-    private var searchCandidateCache: SearchCandidateCache?
+    private var searchCache: SearchCache?
     private var searchContextRevision: Int64?
     private var searchContexts: [SearchContextKey: String] = [:]
     private var noMissingTextContentRevision: Int64?
@@ -68,6 +83,8 @@ public actor HistoryStore: HistoryRepository {
     /// 高版本检查先于 pragma、恢复与任何写操作；仅应用启动首次开库且尚无 SQLite 连接时才可开启只读预读。
     public init(location: URL, clock: any ClipClock = SystemClock(), faults: any StorageFaultInjector = NoStorageFault(), initialSettings: SettingsSnapshot = .init(), prefetchForAppLaunch: Bool = false, extractor: @escaping @Sendable (Representation) -> String? = BasicTextDecoder.extract) throws {
         self.clock = clock; self.extractor = extractor
+        // 仅显式建立小配额的测试库可使用较低上限，不能由持久配置本身放宽校验。
+        allowSmallQuota = (1..<(100 * MiB)).contains(initialSettings.quotaBytes)
         let strategy = try CommitStrategy(root: location, faults: faults)
         if FileManager.default.fileExists(atPath: strategy.databaseURL.path) {
             if prefetchForAppLaunch {
@@ -80,13 +97,20 @@ public actor HistoryStore: HistoryRepository {
             guard version == 5 || version == Schema.version else { try db.close(); throw StoreError.incompatibleSchema }
             let validatedStamp = DatabaseStamp(strategy.databaseURL)
             try Self.validateDatabase(db)
+            _ = try Schema.readSettings(db, expectedVersion: version, allowSmallQuota: allowSmallQuota)
             let hasImageText = try db.scalarInt("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='image_text'") == 1
             let hasFileCopies = try db.scalarInt("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='file_copies'") == 1
+            let columns = Set(try db.rows("PRAGMA table_info(clips)").map { $0.text("name") })
+            let hasRetentionIndex = try db.rows("PRAGMA index_list(clips)").contains { $0.text("name") == "retention_expiry" }
+            let needsRetention = !columns.contains("lastCapturedAtMs") || !columns.contains("legacyRetentionAtMs") || !hasRetentionIndex
             try db.close()
-            // 旧版本迁移和副本表补建共用一次提交，避免升级停在中间状态。
-            if version == 5 || !hasFileCopies {
+            // 可选列允许旧版按原列清单读写，迁移和副本表补建共享一次原子提交。
+            if version == 5 || !hasFileCopies || needsRetention {
                 try strategy.commit(quota: .max, allowOverQuota: true) { db in
                     if version == 5 { try Schema.migrateV5(db) }
+                    if !columns.contains("lastCapturedAtMs") { try db.exec("ALTER TABLE clips ADD COLUMN lastCapturedAtMs INTEGER") }
+                    if !columns.contains("legacyRetentionAtMs") { try db.exec("ALTER TABLE clips ADD COLUMN legacyRetentionAtMs INTEGER") }
+                    if !hasRetentionIndex { try db.exec(Schema.retentionIndexSQL) }
                     if !hasFileCopies { try db.exec(Schema.fileCopiesSQL) }
                 }
             }
@@ -97,10 +121,14 @@ public actor HistoryStore: HistoryRepository {
                 catch { imageTextReady = false }
             }
             // 迁移和补表后的库由首次恢复重新验证，by AI.Coding。
-            if version == Schema.version, hasFileCopies, hasImageText {
+            if version == Schema.version, hasFileCopies, hasImageText, !needsRetention {
                 openingValidation = validatedStamp
             }
-        } else { try strategy.initialize { try Schema.create($0, settings: initialSettings) }; imageTextReady = true }
+        } else {
+            try initialSettings.validate(allowSmallQuota: allowSmallQuota)
+            try strategy.initialize { try Schema.create($0, settings: initialSettings) }
+            imageTextReady = true
+        }
         self.strategy = strategy; databaseURL = strategy.databaseURL
     }
     /// 读取不可用状态不重放已提交写入。
@@ -109,7 +137,7 @@ public actor HistoryStore: HistoryRepository {
     public func settings() throws -> SettingsSnapshot {
         try requireAvailable()
         if let operationSettings { return operationSettings }
-        return try strategy.read { try Schema.readSettings($0) }
+        return try strategy.read { try Schema.readSettings($0, allowSmallQuota: allowSmallQuota) }
     }
     /// 名称只更新轻量元数据，原始表示与采集策略版本保持不变，by AI.Coding。
     public func renameClip(id: ClipID, title: String) throws {
@@ -195,11 +223,17 @@ public actor HistoryStore: HistoryRepository {
     }
     /// 版本随每次持久变更递增。
     private func revision(_ db: SQLiteConnection) throws -> Int64 { try db.scalarInt("SELECT storeRevision FROM store_meta WHERE singletonID=1") }
+    /// 与 captureTimeSQL 一致，包括尚未写入独立采集时间的旧记录。
+    private func captureTime(_ row: [String: SQLValue]) -> Instant {
+        if case .integer(let captured) = row["lastCapturedAtMs"] { return captured }
+        if case .integer(let legacy) = row["legacyRetentionAtMs"] { return legacy }
+        return row.int("lastCopiedAtMs")
+    }
     /// 可见性先应用期限，不能靠异步清理决定是否允许访问。
     private func visible(_ row: [String: SQLValue], at: Instant, settings: SettingsSnapshot) -> Bool {
         if row.int("isProtected") == 1 { return true }
         guard let cutoff = retentionCutoff(settings: settings, at: at) else { return true }
-        return row.int("lastCopiedAtMs") > cutoff
+        return captureTime(row) > cutoff
     }
     /// 临时触发器捕获所有级联删除，只查本次失去引用的digest，by AI.Coding。
     private func trackBlobRemovals(_ db: SQLiteConnection) throws {
@@ -255,10 +289,14 @@ public actor HistoryStore: HistoryRepository {
                 committedRevision = try self.revision(db)
             }
         } catch StoreError.postCommitUnavailable {
+            // 数据已提交，即使重开失败也不能在内存继续保留删除前的摘要。
+            invalidateSearchCache()
             unavailable = true; publish(.unavailable(.postCommitUnavailable)); throw StoreError.postCommitUnavailable
         }
         let revision = committedRevision
         let removedIDs = mutationRemovedIDs
+        // 新采集、删除、重排和设置提交都会改变搜索快照，立即释放上次首页的摘要。
+        invalidateSearchCache()
         if textIndexWasComplete { noMissingTextContentRevision = revision }
         // 删除后立即释放内存派生正文，不能等下一次访问才回收。
         if !removedIDs.isEmpty {
@@ -290,10 +328,10 @@ public actor HistoryStore: HistoryRepository {
         if payload.hasFileReferences, payload.fileURLs == nil { return .skipped(.unsupported) }
         // 只含空白或零宽字符的纯文字不入历史；图片、文件和无法解码的文字不按空白判断，by AI.Coding。
         let textTypes: Set<String> = [SupportedType.string, SupportedType.url, SupportedType.rtf, SupportedType.html]
-        let blank = CharacterSet.whitespacesAndNewlines.union(.init(charactersIn: "\u{200B}\u{200C}\u{200D}\u{2060}\u{FEFF}"))
-        if payload.items.allSatisfy({ item in
+        let texts = payload.items.map { extractedText($0) }
+        if zip(payload.items, texts).allSatisfy({ item, text in
             item.representations.allSatisfy { textTypes.contains($0.type) }
-                && extractedText(item)?.trimmingCharacters(in: blank).isEmpty == true
+                && text.map(BasicTextDecoder.isBlank) == true
         }) { return .skipped(.blank) }
         let hash = payload.fingerprint
         let existing = try strategy.read { db -> [String: SQLValue]? in
@@ -310,7 +348,8 @@ public actor HistoryStore: HistoryRepository {
         // 旧快照晚到时保留较新记录的副本；单次采集的原始表示和副本共用 50 MiB 上限。
         var copies: [(Int, VerifiedExportPayload)] = []
         var remaining = Int(50 * MiB - payload.byteCount)
-        if existing.map({ at >= $0.int("lastCopiedAtMs") }) ?? true {
+        let latestCapture = existing.map { at >= captureTime($0) } ?? true
+        if latestCapture {
             for (index, item) in payload.items.enumerated() {
                 guard let url = item.fileURL,
                       let data = CachedFileCopy.capture(url, limit: remaining, storeRoot: strategy.root) else { continue }
@@ -322,15 +361,17 @@ public actor HistoryStore: HistoryRepository {
         try mutate(operation: snapshot.captureID, quota: settings.quotaBytes, growth: payload.byteCount + copyBytes + Int64(payload.items.count) * 8192 + 64 * 1024, trim: true, protectedID: id) { db in
             if let existing {
                 // 补存的旧快照晚于同内容的新复制落库：只计这一次复制，不把时间、来源和分类次序回退到更早状态，by AI.Coding。
-                if at < existing.int("lastCopiedAtMs") {
+                if !latestCapture {
                     try db.run("UPDATE clips SET copyCount=copyCount+1 WHERE id=?", [.text(id)])
                 } else {
-                    try db.run("UPDATE clips SET lastCopiedAtMs=?,copyCount=copyCount+1,sourceBundleID=?,sourceName=?,sourceBasis=? WHERE id=?", [
-                        .integer(at), snapshot.source.bundleID.map(SQLValue.text) ?? .null, .text(snapshot.source.name), .text(snapshot.source.basis), .text(id)])
-                    try prependHistoryItems([id], db: db)
-                    // 有效用户再次复制在每个归属分类置前；分类排序不能遮住最新复制，by AI.Coding。
-                    for row in try db.rows("SELECT categoryID FROM clip_categories WHERE clipID=?", [.text(id)]) {
-                        try prependCategoryItems([id], categoryID: row.text("categoryID"), db: db)
+                    try db.run("UPDATE clips SET lastCapturedAtMs=?,legacyRetentionAtMs=NULL,lastCopiedAtMs=MAX(lastCopiedAtMs,?),copyCount=copyCount+1,sourceBundleID=?,sourceName=?,sourceBasis=? WHERE id=?", [
+                        .integer(at), .integer(at), snapshot.source.bundleID.map(SQLValue.text) ?? .null, .text(snapshot.source.name), .text(snapshot.source.basis), .text(id)])
+                    // 迟到的外部复制可以推进采集时间，但不能覆盖更新的应用内置前顺序。
+                    if at >= existing.int("lastCopiedAtMs") {
+                        try prependHistoryItems([id], db: db)
+                        for row in try db.rows("SELECT categoryID FROM clip_categories WHERE clipID=?", [.text(id)]) {
+                            try prependCategoryItems([id], categoryID: row.text("categoryID"), db: db)
+                        }
                     }
                 }
                 if let thumbnail = snapshot.thumbnail, thumbnail.count <= 16 * MiB {
@@ -339,8 +380,8 @@ public actor HistoryStore: HistoryRepository {
             } else {
                 // 过期相同内容以新ID保存，不能复活已过期记录。
                 try db.run("DELETE FROM clips WHERE contentHash=?", [.text(hash)])
-                let text = payload.items.compactMap { extractedText($0) }.joined(separator: "\n")
-                try db.run("INSERT INTO clips(id,contentHash,firstCopiedAtMs,lastCopiedAtMs,copyCount,kind,isFavorite,sourceBundleID,sourceName,sourceBasis,previewText) VALUES(?,?,?,?,?,?,?,?,?,?,?)", [.text(id), .text(hash), .integer(at), .integer(at), .integer(1),
+                let text = texts.compactMap { $0 }.filter { !BasicTextDecoder.isBlank($0) }.joined(separator: "\n")
+                try db.run("INSERT INTO clips(id,contentHash,firstCopiedAtMs,lastCopiedAtMs,lastCapturedAtMs,copyCount,kind,isFavorite,sourceBundleID,sourceName,sourceBasis,previewText) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)", [.text(id), .text(hash), .integer(at), .integer(at), .integer(at), .integer(1),
                     .text(payload.kind.rawValue), .integer(0), snapshot.source.bundleID.map(SQLValue.text) ?? .null,
                     .text(snapshot.source.name), .text(snapshot.source.basis), .text(String(text.prefix(180)))])
                 try prependHistoryItems([id], db: db)
@@ -354,7 +395,7 @@ public actor HistoryStore: HistoryRepository {
                         else { try db.run("INSERT INTO blobs VALUES(?,?,?)", [.text(digest), .integer(Int64(representation.data.count)), .blob(representation.data)]) }
                         try db.run("INSERT INTO representations VALUES(?,?,?,?)", [.text(id), .integer(Int64(index)), .text(representation.type), .text(digest)])
                     }
-                    let extracted = extractedText(item)
+                    let extracted = texts[index]
                     // 与旧索引修复规则一致：无法解码的文字保留原字节，并登记空索引避免反复补建。
                     if extracted != nil || item.representations.contains(where: { [SupportedType.fileURL, SupportedType.string, SupportedType.url, SupportedType.rtf, SupportedType.html].contains($0.type) }) {
                         let text = extracted ?? ""
@@ -366,7 +407,13 @@ public actor HistoryStore: HistoryRepository {
                     try db.run("INSERT INTO thumbnails VALUES(?,?,?,?)", [.text(id), .integer(0), .blob(thumbnail), .integer(Int64(thumbnail.count))])
                 }
             }
-            // 与引用在同一事务提交；相同路径再次捕获时，仅用成功读取的新字节更新副本。
+            // 同路径的文件可能已被覆盖。本次未成功读取的项目不再关联之前的字节，迟到的旧采集不改变副本。
+            if existing != nil, latestCapture, payload.hasFileReferences, copies.count < payload.items.count {
+                let saved = Set(copies.map { $0.0 })
+                for index in payload.items.indices where !saved.contains(index) {
+                    try db.run("DELETE FROM file_copies WHERE clipID=? AND itemIndex=?", [.text(id), .integer(Int64(index))])
+                }
+            }
             for (index, copy) in copies {
                 try db.run("""
                     INSERT INTO file_copies VALUES(?,?,?,?,?)
@@ -377,14 +424,17 @@ public actor HistoryStore: HistoryRepository {
         }
         return existing == nil ? .inserted(id) : .deduplicated(id)
     }
-    /// 通过本应用复制/粘贴的记录视为再次使用：置前并计数，与用户重新复制同一内容一致，by AI.Coding。
+    /// 应用内复用仅置前并计数。旧库首次置前时单独冻结原保留期限，不能据此推断外部采集时间。
     public func touch(ids: [ClipID], at: Instant) throws {
         let settings = try settings()
         try mutate(quota: settings.quotaBytes, allowOverQuota: true, growth: 8192) { db in
             var seen = Set<ClipID>()
             var categoryItems: [String: [ClipID]] = [:]
             for id in ids where seen.insert(id).inserted {
-                try db.run("UPDATE clips SET lastCopiedAtMs=?,copyCount=copyCount+1 WHERE id=?", [.integer(at), .text(id)])
+                try db.run("""
+                    UPDATE clips SET legacyRetentionAtMs=CASE WHEN lastCapturedAtMs IS NULL THEN COALESCE(legacyRetentionAtMs,lastCopiedAtMs) END,
+                    lastCopiedAtMs=MAX(lastCopiedAtMs,?),copyCount=copyCount+1 WHERE id=?
+                    """, [.integer(at), .text(id)])
                 // 按原选择顺序收集，每个分类整批置前，避免Set乱序和逐项置前反转。
                 for row in try db.rows("SELECT categoryID FROM clip_categories WHERE clipID=?", [.text(id)]) {
                     categoryItems[row.text("categoryID"), default: []].append(id)
@@ -398,10 +448,7 @@ public actor HistoryStore: HistoryRepository {
     }
     /// 文本优先级固定，原始格式不会因展示摘要损失。
     private func extractedText(_ item: PasteboardItemValue) -> String? {
-        for type in [SupportedType.fileURL, SupportedType.string, SupportedType.url, SupportedType.rtf, SupportedType.html] {
-            if let representation = item.representations.first(where: { $0.type == type }), let text = extractor(representation) { return text }
-        }
-        return item.plainText
+        BasicTextDecoder.preferredText(in: item, using: extractor)
     }
     /// 指纹命中后核对表示元数据；读取路径继续验证实际 BLOB 字节，by AI.Coding。
     private func verifyDuplicateRepresentations(_ db: SQLiteConnection, id: ClipID, payload: ClipboardPayload) throws {
@@ -470,13 +517,16 @@ public actor HistoryStore: HistoryRepository {
         return try strategy.read { db in
             let row = try visibleClip(db, id: id, at: at, settings: settings)
             let categoryIDs = Set(try db.rows("SELECT categoryID FROM clip_categories WHERE clipID=?", [.text(id)]).map { $0.text("categoryID") })
-            let copies = row.text("kind") == ClipKind.file.rawValue
-                ? try db.rows("SELECT itemIndex FROM file_copies WHERE clipID=?", [.text(id)]).map { Int($0.int("itemIndex")) }
-                : []
-            return ClipDetail(summary: summary(row), payload: try readPayload(db, id: id), revision: try self.revision(db),
-                              categoryIDs: categoryIDs, savedFileCopyIndexes: Set(copies))
+            var item = summary(row)
+            if item.kind == .file || item.kind == .mixed {
+                let copies = try CachedFileCopy.versions(db, id: id)
+                if !copies.isEmpty { item.fileCopyVersions = copies }
+            }
+            return ClipDetail(summary: item, payload: try readPayload(db, id: id), revision: try self.revision(db),
+                              categoryIDs: categoryIDs, savedFileCopyIndexes: Set(item.fileCopyVersions?.keys.map { Int($0) } ?? []))
         }
     }
+    private static let textTypesSQL = "'public.utf8-plain-text','public.url','public.rtf','public.html','public.file-url'"
     /// 选择/异步缩略图复查只读索引与摘要，不读取BLOB或计算内容哈希。
     public func metadata(id: ClipID, at: Instant) throws -> ClipMetadata {
         try Task.checkCancellation()
@@ -486,10 +536,39 @@ public actor HistoryStore: HistoryRepository {
                   visible(row, at: at, settings: settings) else { throw StoreError.notFound }
             let categories = Set(try db.rows("SELECT categoryID FROM clip_categories WHERE clipID=?", [.text(id)]).map { $0.text("categoryID") })
             let total = try db.scalarInt("SELECT COUNT(*) FROM items WHERE clipID=?", [.text(id)])
-            let textual = try db.scalarInt("SELECT COUNT(DISTINCT itemIndex) FROM representations WHERE clipID=? AND type IN('public.utf8-plain-text','public.url','public.rtf','public.html','public.file-url')", [.text(id)])
+            let textual = try db.scalarInt("SELECT COUNT(DISTINCT itemIndex) FROM representations WHERE clipID=? AND type IN(\(Self.textTypesSQL))", [.text(id)])
             let bytes = try db.scalarInt("SELECT COALESCE(SUM(byteCount),0) FROM representations JOIN blobs ON digest=blobDigest WHERE clipID=?", [.text(id)])
             let files = try db.scalarInt("SELECT COUNT(*) FROM representations WHERE clipID=? AND type='public.file-url'", [.text(id)]) > 0
-            return .init(summary: summary(row), categoryIDs: categories, hasTextRepresentations: total > 0 && total == textual, revision: try self.revision(db), outputByteCount: bytes, hasFileReferences: files)
+            var item = summary(row)
+            if files {
+                let copies = try CachedFileCopy.versions(db, id: id)
+                if !copies.isEmpty { item.fileCopyVersions = copies }
+            }
+            return .init(summary: item, categoryIDs: categories, hasTextRepresentations: total > 0 && total == textual, revision: try self.revision(db), outputByteCount: bytes, hasFileReferences: files)
+        }
+    }
+    /// 工具栏和读屏动作要求整组可见，每条至少一个项目且每个项目都有文本表示。
+    public func canCopyAsText(_ ids: Set<ClipID>, at: Instant) throws -> Bool {
+        try Task.checkCancellation()
+        guard !ids.isEmpty else { return false }
+        let values = Array(ids)
+        let (condition, filters, _) = searchCondition(.init(), settings: try settings(), at: at)
+        return try strategy.read { db in
+            for start in stride(from: 0, to: values.count, by: 512) {
+                try Task.checkCancellation()
+                let batch = values[start..<min(start + 512, values.count)]
+                let placeholders = batch.map { _ in "?" }.joined(separator: ",")
+                let count = try db.scalarInt("""
+                    SELECT COUNT(*) FROM clips WHERE \(condition) AND id IN (\(placeholders))
+                    AND EXISTS (SELECT 1 FROM items WHERE clipID=clips.id)
+                    AND NOT EXISTS (SELECT 1 FROM items i WHERE i.clipID=clips.id AND NOT EXISTS (
+                        SELECT 1 FROM representations r WHERE r.clipID=i.clipID AND r.itemIndex=i.itemIndex AND r.type IN (\(Self.textTypesSQL))
+                    ))
+                    """, filters + batch.map(SQLValue.text))
+                guard count == batch.count else { return false }
+            }
+            try Task.checkCancellation()
+            return true
         }
     }
     /// 历史管理表格一页一次读取分类归属，不逐条读取元数据，by AI.Coding。
@@ -621,36 +700,78 @@ public actor HistoryStore: HistoryRepository {
             copyCount: Int(row.int("copyCount")), kind: ClipKind(rawValue: row.text("kind")) ?? .mixed,
             isFavorite: row.int("isFavorite") == 1, isProtected: row.int("isProtected") == 1, source: .init(bundleID: bundle.isEmpty ? nil : bundle, name: row.text("sourceName"), basis: row.text("sourceBasis")),
             preview: row.text("previewText"), context: context ?? row.text("previewText"), title: row.text("title").nonEmpty,
-            contentFingerprint: row.text("contentHash").nonEmpty)
+            contentFingerprint: row.text("contentHash").nonEmpty, lastCapturedAt: captureTime(row))
     }
-    /// 全文字面子串；缺索引时从可提取原始表示回退，不能丢长文尾部。
     #if DEBUG
     private(set) var lastCandidateProjectionBytes = 0
     #endif
+    /// 首页、候选和命中片段共享数据来源，删除或重新索引后一起释放。
+    private func invalidateSearchCache() {
+        searchCache = nil
+        searchContexts.removeAll(keepingCapacity: true)
+    }
+
+    /// 全文字面子串。只有同一版数据且可见范围未变时才复用首页，分页仍校验游标。
     public func search(_ request: SearchRequest) async throws -> SearchPage {
         let repair = try await prepareSearchRepair(request)
         defer { try? repair.db.close() }
         let literal = SearchNormalizer.normalize(request.literal)
-        let currentRevision = try strategy.read { try self.revision($0) }
+        let at = clock.now()
+        // 其他连接写入或清除图片文字不会推进历史修订号。文件变动或无法核实身份时重新检索。
+        let stamp = DatabaseStamp(databaseURL)
+        if let cached = searchCache, !cached.stamp.matchesSearchData(stamp) { invalidateSearchCache() }
         var candidates: Set<ClipID>?
-        if let cached = searchCandidateCache,
-           cached.revision == currentRevision,
-           cached.filterSignature == filterSignature(request),
-           let ids = cached.ids,
-           literal == cached.literal || (literal.count > cached.literal.count && literal.hasPrefix(cached.literal)) {
-            candidates = Set(ids)
+        // 回拨后曾过期的记录可能重新可见，旧候选集合也不再是完整的上界。
+        if let cached = searchCache, at >= cached.at,
+           cached.revision == (try revision(repair.db)), cached.filterSignature == filterSignature(request) {
+            if request.cursor == nil, request.offset == 0, let first = cached.firstPage,
+               first.size == request.pageSize, (first.page.total != nil) == request.countTotal,
+               first.signature == request.signature,
+               try !crossedRetentionBoundary(repair.db, since: cached.at, at: at) {
+                try Task.checkCancellation()
+                #if DEBUG
+                lastCandidateProjectionBytes = 0
+                #endif
+                var page = first.page
+                page.queryID = request.queryID
+                return page
+            }
+            if let ids = cached.ids,
+               literal == cached.literal || (literal.count > cached.literal.count && literal.hasPrefix(cached.literal)) {
+                candidates = Set(ids)
+            }
         }
         #if DEBUG
         if candidates != nil { narrowedSearchCount += 1 }
         #endif
-        let result = try searchExecution(request, onlyIDs: candidates, includeMatchContext: true, repair: repair)
-        if !literal.isEmpty, request.cursor == nil {
-            searchCandidateCache = .init(literal: literal, filterSignature: filterSignature(request), revision: result.page.revision, ids: result.candidateIDs)
-        } else if literal.isEmpty, request.cursor == nil {
-            searchCandidateCache = nil
+        let result = try searchExecution(request, onlyIDs: candidates, includeMatchContext: true, repair: repair, at: at)
+        try Task.checkCancellation()
+        if !literal.isEmpty, request.cursor == nil, let stamp {
+            var cache = SearchCache(literal: literal, filterSignature: filterSignature(request),
+                                    revision: result.page.revision, stamp: stamp, at: at, ids: result.candidateIDs)
+            // 最多一页 50 条，超长字素或来源名仅本次展示，不把大段文本留在缓存里。
+            if request.offset == 0, result.indexIsComplete, result.page.items.allSatisfy({ row in
+                let sourceBytes = row.source.name.utf8.count + row.source.basis.utf8.count + (row.source.bundleID?.utf8.count ?? 0)
+                return row.preview.utf8.count + row.context.utf8.count + sourceBytes <= 8192
+            }) {
+                cache.firstPage = (request.signature, request.pageSize, result.page)
+            }
+            searchCache = cache
+        } else if request.cursor == nil {
+            invalidateSearchCache()
         }
         if result.indexIsComplete { noMissingTextContentRevision = result.page.revision }
         return result.page
+    }
+    /// 即使首页末项仍在，后续命中的过期也可能改变总数或下一页。用到期索引核对整个时间区间。
+    private func crossedRetentionBoundary(_ db: SQLiteConnection, since: Instant, at: Instant) throws -> Bool {
+        let settings = try Schema.readSettings(db, allowSmallQuota: allowSmallQuota)
+        guard let lower = retentionCutoff(settings: settings, at: since),
+              let upper = retentionCutoff(settings: settings, at: at), upper > lower else { return false }
+        return try db.scalarInt("""
+            SELECT EXISTS(SELECT 1 FROM clips WHERE isFavorite=0 AND \(captureTimeSQL)>? AND \(captureTimeSQL)<=?
+                AND NOT EXISTS(SELECT 1 FROM clip_categories WHERE clipID=clips.id))
+            """, [.integer(lower), .integer(upper)]) != 0
     }
     /// 刷新前核对浏览锚点是否仍属于查询，删除/筛选移除的ID不能迫使扫描完整历史。
     public func matchingIDs(_ ids: Set<ClipID>, in request: SearchRequest) async throws -> (ids: Set<ClipID>, revision: Int64) {
@@ -698,14 +819,69 @@ public actor HistoryStore: HistoryRepository {
         var filters = request; filters.literal = ""
         return filters.signature
     }
-    private func searchExecution(_ request: SearchRequest, onlyIDs: Set<ClipID>?, includeMatchContext: Bool, useContextCache: Bool = true, repair: SearchRepairSession) throws -> SearchExecution {
-        let settings = try settings(); let at = clock.now()
+    /// 卡片全选和 End 只做一次剩余检索，已展示的首段保持命中摘要，未展示段使用轻量预览。
+    public func remainingSummaries(_ request: SearchRequest) async throws -> SearchPage {
+        let repair = try await prepareSearchRepair(request)
+        defer { try? repair.db.close() }
+        return try searchExecution(request, onlyIDs: nil, includeMatchContext: false, repair: repair, remaining: true).page
+    }
+
+    /// 管理器全选一次排序全部 ID，分类按批读取时再次确认结果版本。
+    public func selectionSnapshot(_ request: SearchRequest) async throws -> SelectionSnapshot {
+        let repair = try await prepareSearchRepair(request)
+        defer { try? repair.db.close() }
+        let db = repair.db, settings = try settings()
+        let revision = try revision(db)
+        let (condition, filters, order) = searchCondition(request, settings: settings, at: clock.now())
+        let needle = SearchNormalizer.normalize(request.literal)
+        let includeImages = !needle.isEmpty && imageTextReady && settings.imageTextSearchSince != nil
+        let sql: String, parameters: [SQLValue]
+        let projection = "clips.id,clips.kind,clips.isFavorite,clips.lastCopiedAtMs,clips.contentHash"
+        if needle.isEmpty {
+            sql = "SELECT \(projection) FROM clips WHERE \(condition) ORDER BY \(order)"
+            parameters = filters + browseOrderParameters(request)
+        } else {
+            let rank = RankedSearch(request, needle: needle, condition: condition, filters: filters,
+                                    indexed: repair.indexedSQL, includeImageText: includeImages)
+            sql = "\(rank.common) SELECT \(projection) FROM matching AS page JOIN clips ON clips.id=page.id ORDER BY \(rank.pageOrder)"
+            parameters = rank.bindings
+        }
+        var rows = try db.mapRows(sql, parameters, transform: SelectionRow.init)
+        try CachedFileCopy.attachVersions(db, to: &rows)
+        try Task.checkCancellation()
+        return SelectionSnapshot(rows: rows, revision: revision, imageGeneration: includeImages ? imageTextGeneration : nil)
+    }
+
+    /// 仅验证会影响本次查询的派生代次，普通浏览不受 OCR 写入影响。
+    public func validateSelection(_ snapshot: SelectionSnapshot) throws {
+        try Task.checkCancellation()
+        try requireAvailable()
+        if let generation = snapshot.imageGeneration, generation != imageTextGeneration { throw StoreError.invalidCursor }
+        guard try strategy.read({ try self.revision($0) }) == snapshot.revision else { throw StoreError.stalePreview }
+    }
+
+    /// 单分类的浏览顺序由分类内位置决定，参数位于筛选条件之后。
+    private func browseOrderParameters(_ request: SearchRequest) -> [SQLValue] {
+        guard [.recentDesc, .manual].contains(request.sort), request.categoryIDs.count == 1,
+              let id = request.categoryIDs.first else { return [] }
+        return [.text(id)]
+    }
+
+    /// 仅显式全选/跳尾允许一次取回剩余摘要，常规搜索保持 50 条上限。
+    /// 计算排名、可见范围与缓存共用同一查询时刻。
+    private func searchExecution(_ request: SearchRequest, onlyIDs: Set<ClipID>?, includeMatchContext: Bool, useContextCache: Bool = true,
+                                 repair: SearchRepairSession, remaining: Bool = false, at instant: Instant? = nil) throws -> SearchExecution {
+        let settings = try settings(); let at = instant ?? clock.now()
         let knownCompleteRevision = noMissingTextContentRevision
         // 最终SQL没有await；修复连接不跨等待持有主库读锁。
         let db = repair.db
-        return try { () throws -> SearchExecution in
+        var result = try { () throws -> SearchExecution in
             let revision = try self.revision(db)
-            if let cursor = request.cursor, cursor.revision != revision || cursor.signature != request.signature { throw StoreError.invalidCursor }
+            let needle = SearchNormalizer.normalize(request.literal)
+            let includeImageText = !needle.isEmpty && imageTextReady && settings.imageTextSearchSince != nil
+            let generation = includeImageText ? imageTextGeneration : 0
+            if let cursor = request.cursor, cursor.revision != revision || cursor.signature != request.signature ||
+                cursor.derivedGeneration != generation { throw StoreError.invalidCursor }
             if searchContextRevision != revision {
                 searchContextRevision = revision; searchContexts.removeAll(keepingCapacity: true)
             }
@@ -715,13 +891,19 @@ public actor HistoryStore: HistoryRepository {
                 condition += " AND id IN (" + ids.map { _ in "?" }.joined(separator: ",") + ")"
                 filters += ids.map { .text($0) }
             }
-            let needle = SearchNormalizer.normalize(request.literal)
-            let offset = request.cursor?.offset ?? request.offset; let size = min(50, max(1, request.pageSize))
+            let offset = request.cursor?.offset ?? request.offset
+            let size = min(50, max(1, request.pageSize))
             guard offset >= 0 else { throw StoreError.invalidCursor }
             let countsTotal = request.countTotal && request.cursor == nil
             if needle.isEmpty {
                 // 多取一行判断下一页，普通浏览不再为每页额外统计全库，顺序/版本身份不变，by AI.Coding。
-                let orderParams: [SQLValue] = ([.recentDesc, .manual].contains(request.sort) && request.categoryIDs.count == 1) ? [.text(request.categoryIDs.first!)] : []
+                let orderParams = browseOrderParameters(request)
+                if remaining {
+                    let rows = try db.mapRows("SELECT *, (\(protectedSQL)) AS isProtected FROM clips WHERE " + condition + " ORDER BY " + order + " LIMIT -1 OFFSET ?",
+                                              filters + orderParams + [.integer(Int64(offset))]) { summary($0) }
+                    let result = SearchPage(queryID: request.queryID, revision: revision, items: rows, next: nil)
+                    return .init(page: result, candidateIDs: nil, indexIsComplete: knownCompleteRevision == revision)
+                }
                 let rows = try db.rows("SELECT *, (\(protectedSQL)) AS isProtected FROM clips WHERE " + condition + " ORDER BY " + order + " LIMIT ? OFFSET ?", filters + orderParams + [.integer(Int64(size + 1)), .integer(Int64(offset))])
                 if rows.isEmpty && offset > 0 {
                     guard offset <= Int(try db.scalarInt("SELECT COUNT(*) FROM clips WHERE " + condition, filters)) else { throw StoreError.invalidCursor }
@@ -734,54 +916,27 @@ public actor HistoryStore: HistoryRepository {
             // BLOB instr保持NUL及UTF-8字节字面语义，不使用LIKE/FTS通配规则。
             let indexIsComplete = repair.repaired == 0
             let indexed = repair.indexedSQL
-            // 图片文字只在开启时参与匹配；仅用仍与当前原图表示一致的结果，空结果不参与，by AI.Coding。
-            let imageText = imageTextReady && settings.imageTextSearchSince != nil ? """
-                 UNION ALL SELECT o.itemIndex,o.normalizedText FROM image_text o WHERE o.clipID=clips.id AND o.normalizedText<>''
-                   AND EXISTS(SELECT 1 FROM representations x WHERE x.clipID=o.clipID AND x.itemIndex=o.itemIndex AND x.blobDigest=o.blobDigest)
-                """ : ""
-            let matchOrder: String
-            let pageOrder: String
-            switch request.sort {
-            case .manual:
-                matchOrder = "matchRank,sortPosition,id"
-                pageOrder = "page.matchRank,page.sortPosition,page.id"
-            case .recentDesc:
-                matchOrder = "matchRank,lastCopiedAtMs DESC,id"
-                pageOrder = "page.matchRank,page.lastCopiedAtMs DESC,page.id"
-            case .recentAsc:
-                matchOrder = "matchRank,lastCopiedAtMs ASC,id"
-                pageOrder = "page.matchRank,page.lastCopiedAtMs ASC,page.id"
-            case .copyCountDesc:
-                matchOrder = "matchRank,copyCount DESC,lastCopiedAtMs DESC,id"
-                pageOrder = "page.matchRank,page.copyCount DESC,page.lastCopiedAtMs DESC,page.id"
-            case .firstCopiedDesc:
-                matchOrder = "matchRank,firstCopiedAtMs DESC,id"
-                pageOrder = "page.matchRank,page.firstCopiedAtMs DESC,page.id"
+            let rank = RankedSearch(request, needle: needle, condition: condition, filters: filters,
+                                    indexed: indexed, includeImageText: includeImageText)
+            let matchOrder = rank.matchOrder, pageOrder = rank.pageOrder
+            if remaining {
+                let sql = """
+                \(rank.common)
+                SELECT clips.*, (\(protectedSQL)) AS isProtected FROM matching AS page JOIN clips ON clips.id=page.id
+                ORDER BY \(pageOrder) LIMIT -1 OFFSET ?
+                """
+                let rows = try db.mapRows(sql, rank.bindings + [.integer(Int64(offset))]) { summary($0) }
+                let result = SearchPage(queryID: request.queryID, revision: revision, items: rows, next: nil, derivedGeneration: generation)
+                return .init(page: result, candidateIDs: nil, indexIsComplete: indexIsComplete)
             }
-            // 单分类检索沿用该分类人工位置；全局及并集使用全局位置，不改变匹配排名。
-            let manualCategory = request.sort == .manual && request.categoryIDs.count == 1 ? request.categoryIDs.first : nil
-            let positionSQL = manualCategory == nil ? "clips.manualPosition" : "(SELECT position FROM clip_categories WHERE clipID=clips.id AND categoryID=?2)"
             // 仅第一页需要候选缓存；候选JSON只随首行返回，by AI.Coding。
             let collectCandidates = request.cursor == nil && includeMatchContext
             let candidateProjection = collectCandidates ? "CASE WHEN page.id IS (SELECT id FROM page ORDER BY \(matchOrder) LIMIT 1) THEN (SELECT candidateIDs FROM candidate_ids) END" : "NULL"
-            // 大库匹配/排序只物化身份与排序字段，分页后在同一快照回取完整元数据，避免重复搬运预览等宽列。
+            // 候选只用于集合筛选，无须排序。第 5001 项存在时直接放弃整组，不能缓存截断集合。
             let sql = """
-            WITH matches AS MATERIALIZED (
-                SELECT clips.id, clips.lastCopiedAtMs, clips.copyCount, clips.firstCopiedAtMs,
-                \(positionSQL) AS sortPosition,
-                -- 自定义名称命中与正文开头同级；正文排名规则不变，by AI.Coding。
-                MIN(CASE WHEN instr(normalizedTitle,?1)>0 THEN 1 ELSE 4 END, clip_literal_rank(
-                    (SELECT CAST(group_concat(normalizedText,char(10)) AS BLOB)
-                     FROM (SELECT itemIndex,normalizedText FROM \(indexed) WHERE clipID=clips.id\(imageText) ORDER BY itemIndex)),
-                    CAST(?1 AS BLOB),sourceName)) AS matchRank
-                FROM clips WHERE \(condition)
-            ), matching AS MATERIALIZED (
-                SELECT * FROM matches WHERE matchRank<4
-            ), candidate_set AS MATERIALIZED (
-                SELECT id FROM matching ORDER BY \(matchOrder) LIMIT 5001
-            ), candidate_ids AS (
-                SELECT CASE WHEN (SELECT COUNT(*) FROM candidate_set)<=5000
-                    THEN (SELECT json_group_array(id) FROM candidate_set) END AS candidateIDs
+            \(rank.common), candidate_ids AS (
+                SELECT CASE WHEN NOT EXISTS(SELECT 1 FROM matching LIMIT 1 OFFSET 5000)
+                    THEN (SELECT json_group_array(id) FROM matching) END AS candidateIDs
             ), page AS MATERIALIZED (
                 SELECT * FROM matching ORDER BY \(matchOrder) LIMIT ? OFFSET ?
             ) SELECT clips.*, (\(protectedSQL)) AS isProtected, page.matchRank,\(candidateProjection) AS candidateIDs,
@@ -790,7 +945,7 @@ public actor HistoryStore: HistoryRepository {
               LEFT JOIN clips ON clips.id=page.id
               ORDER BY \(pageOrder)
             """
-            let rows = try db.rows(sql, [.text(needle)] + (manualCategory.map { [.text($0)] } ?? []) + filters + [.integer(Int64(size + 1)), .integer(Int64(offset))])
+            let rows = try db.rows(sql, rank.bindings + [.integer(Int64(size + 1)), .integer(Int64(offset))])
             let candidateJSON = rows.first?.text("candidateIDs") ?? ""
             let candidateIDs = candidateJSON.isEmpty ? nil : try JSONDecoder().decode([ClipID].self, from: Data(candidateJSON.utf8))
             #if DEBUG
@@ -798,6 +953,7 @@ public actor HistoryStore: HistoryRepository {
             #endif
             let pageRows = rows.filter { !$0.text("id").isEmpty }
             let page = try pageRows.prefix(size).map { row -> ClipSummary in
+                try Task.checkCancellation()
                 if !includeMatchContext { return summary(row) }
                 let key = SearchContextKey(id: row.text("id"), literal: needle)
                 if useContextCache, let cached = searchContexts[key] { return summary(row, context:cached) }
@@ -822,10 +978,14 @@ public actor HistoryStore: HistoryRepository {
             }
             // 匹配集合已物化，总数在同一条SQL内取得，不再额外扫描正文，by AI.Coding。
             let resultPage = SearchPage(queryID: request.queryID, revision: revision, items: page,
-                next: pageRows.count > size ? .init(revision: revision, offset: offset + size, signature: request.signature) : nil,
-                total: countsTotal ? Int(rows.first?.int("totalMatches") ?? 0) : nil, derivedGeneration: imageText.isEmpty ? 0 : imageTextGeneration)
+                next: pageRows.count > size ? .init(revision: revision, offset: offset + size, signature: request.signature, derivedGeneration: generation) : nil,
+                total: countsTotal ? Int(rows.first?.int("totalMatches") ?? 0) : nil, derivedGeneration: generation)
             return .init(page: resultPage, candidateIDs: candidateIDs, indexIsComplete: indexIsComplete)
         }()
+        if includeMatchContext || remaining {
+            try CachedFileCopy.attachVersions(db, to: &result.page.items)
+        }
+        return result
     }
     /// 待识别的图片项：仍可见、内嵌图片（不含文件引用）、尚无与当前原图表示一致的结果；同一项多种图片表示只算一项。
     /// since为nil时包含全部已有图片（用户明确触发），否则只取此后复制的图片，by AI.Coding。
@@ -833,25 +993,25 @@ public actor HistoryStore: HistoryRepository {
         guard imageTextReady else { return [] }
         let settings = try settings(), at = clock.now()
         var condition = "1", values: [SQLValue] = []
-        if let cutoff = retentionCutoff(settings: settings, at: at) { condition = "((\(protectedSQL)) OR clips.lastCopiedAtMs>?)"; values.append(.integer(cutoff)) }
+        if let cutoff = retentionCutoff(settings: settings, at: at) { condition = "((\(protectedSQL)) OR \(captureTimeSQL)>?)"; values.append(.integer(cutoff)) }
         // 清除索引会把起点移到现在；调用方可能还持有旧起点（设置保存的变更事件先于界面状态到达），以已持久化的较晚起点为准。
-        if let since { condition += " AND clips.lastCopiedAtMs>=?"; values.append(.integer(max(since, settings.imageTextSearchSince ?? since))) }
+        if let since { condition += " AND \(imageCaptureTimeSQL)>=?"; values.append(.integer(max(since, settings.imageTextSearchSince ?? since))) }
         let images = ImageTextJob.imageTypes.map { "'\($0)'" }.joined(separator: ",")
         return try strategy.read { db in
             try db.rows("""
-            SELECT DISTINCT r.clipID,r.itemIndex,clips.lastCopiedAtMs FROM representations r JOIN clips ON clips.id=r.clipID
+            SELECT DISTINCT r.clipID,r.itemIndex,\(imageCaptureTimeSQL) AS captured FROM representations r JOIN clips ON clips.id=r.clipID
             WHERE r.type IN(\(images)) AND \(condition)
               AND NOT EXISTS(SELECT 1 FROM representations f WHERE f.clipID=r.clipID AND f.itemIndex=r.itemIndex AND f.type='\(SupportedType.fileURL)')
               AND NOT EXISTS(SELECT 1 FROM image_text o WHERE o.clipID=r.clipID AND o.itemIndex=r.itemIndex
                 AND EXISTS(SELECT 1 FROM representations x WHERE x.clipID=o.clipID AND x.itemIndex=o.itemIndex AND x.blobDigest=o.blobDigest))
-            ORDER BY clips.lastCopiedAtMs DESC,r.clipID,r.itemIndex LIMIT ?
-            """, values + [.integer(Int64(max(1, limit)))]).map { ImageTextJob(clipID: $0.text("clipID"), itemIndex: Int($0.int("itemIndex"))) }
+            ORDER BY captured DESC,r.clipID,r.itemIndex LIMIT ?
+            """, values + [.integer(Int64(max(1, limit)))]).map { ImageTextJob(clipID: $0.text("clipID"), itemIndex: Int($0.int("itemIndex")), indexEpoch: imageTextEpoch) }
         }
     }
     /// 后台识别结果只写派生索引，不改原payload、指纹、次数、收藏、分类与排序时间；受容量预算约束且不淘汰历史。
     /// 功能已关闭、内容已隐藏、记录已删除或到期、原图表示已变化时不写入并返回false，by AI.Coding。
     @discardableResult public func saveImageText(_ job: ImageTextJob, digest: String, text: String) throws -> Bool {
-        guard imageTextReady else { return false }
+        guard imageTextReady, job.indexEpoch == imageTextEpoch else { return false }
         let settings = try settings(), at = clock.now()
         guard settings.imageTextSearchSince != nil, !settings.hideContents else { return false }
         let images = ImageTextJob.imageTypes.map { "'\($0)'" }.joined(separator: ",")
@@ -872,23 +1032,36 @@ public actor HistoryStore: HistoryRepository {
     public func clearImageText() throws {
         guard imageTextReady else { return }
         let settings = try settings()
-        try commitImageText(quota: settings.quotaBytes, allowOverQuota: true) { try $0.exec("DELETE FROM image_text") }
+        try commitImageText(quota: settings.quotaBytes, allowOverQuota: true, clearing: true) { try $0.exec("DELETE FROM image_text") }
     }
-    private var imageTextGeneration: Int64 = 0
-    /// 图片文字是派生数据：与缩略图一样不递增storeRevision、不发布事件，后台索引不会让用户的预览、分页游标失效，
-    /// 也不会挤掉事件缓冲里的采集变更；只清空本进程搜索缓存，让下一次查询看到新文字；超额抛quotaExceeded且不淘汰历史，by AI.Coding。
-    private func commitImageText(quota: Int64, allowOverQuota: Bool = false, growth: Int64 = 0, _ body: (SQLiteConnection) throws -> Void) throws {
-        try requireAvailable()
-        do { try strategy.commit(quota: quota, allowOverQuota: allowOverQuota, estimatedGrowth: growth, body) }
-        catch StoreError.postCommitUnavailable {
-            unavailable = true; publish(.unavailable(.postCommitUnavailable)); throw StoreError.postCommitUnavailable
+    /// 仅在清除已持久化后失效撤销包及在途任务，事务回滚则保留原状态。
+    private func imageTextChanged(clearing: Bool) {
+        if clearing {
+            undoPacket?.tables.removeValue(forKey: "image_text")
+            imageTextEpoch = (imageTextEpoch ?? 0) + 1
         }
         invalidateUsageCaches()
         imageTextGeneration += 1
-        searchCandidateCache = nil; searchContexts.removeAll(keepingCapacity: true)
+        invalidateSearchCache()
+    }
+    // 识别任务仅在清除、关闭或改变识别范围时失效，同一批次内其他项写入不影响它。
+    private var imageTextEpoch: Int64?
+    private var imageTextGeneration: Int64 = 0
+    /// 图片文字是派生数据：与缩略图一样不递增storeRevision、不发布事件，后台索引只使依赖图片文字的分页游标失效，
+    /// 也不会挤掉事件缓冲里的采集变更；只清空本进程搜索缓存，让下一次查询看到新文字；超额抛quotaExceeded且不淘汰历史，by AI.Coding。
+    private func commitImageText(quota: Int64, allowOverQuota: Bool = false, growth: Int64 = 0, clearing: Bool = false, _ body: (SQLiteConnection) throws -> Void) throws {
+        try requireAvailable()
+        do { try strategy.commit(quota: quota, allowOverQuota: allowOverQuota, estimatedGrowth: growth, body) }
+        catch StoreError.postCommitUnavailable {
+            // SQLite 已提交，重开失败后仍不能通过原会话撤销恢复旧文字。
+            imageTextChanged(clearing: clearing)
+            unavailable = true; publish(.unavailable(.postCommitUnavailable)); throw StoreError.postCommitUnavailable
+        }
+        imageTextChanged(clearing: clearing)
     }
     /// 只读取待识别图片项的图片表示，按PNG > TIFF > JPEG顺序并逐个校验摘要；不读整条记录的其它项，by AI.Coding。
     public func imageTextSource(_ job: ImageTextJob, at: Instant) throws -> [Representation] {
+        guard job.indexEpoch == imageTextEpoch else { throw StoreError.notFound }
         let settings = try settings()
         return try strategy.read { db in
             guard let row = try db.rows("SELECT *, (\(protectedSQL)) AS isProtected FROM clips WHERE id=?", [.text(job.clipID)]).first,
@@ -931,6 +1104,25 @@ public actor HistoryStore: HistoryRepository {
     }
     /// 变更预览带数据库/设置版本，确认过期必须重新预览。
     public func preview(_ change: HistoryChange) throws -> ChangePreview {
+        try preview(change, matching: [:])
+    }
+    /// 可见行和磁盘上的当前记录必须仍是同一版。后续提交再由预览令牌复核修订。
+    public func preview(_ change: HistoryChange, matching fingerprints: [ClipID: String]) throws -> ChangePreview {
+        if !fingerprints.isEmpty {
+            let ids = Array(fingerprints.keys)
+            try strategy.read { db in
+                for offset in stride(from: 0, to: ids.count, by: 256) {
+                    try Task.checkCancellation()
+                    let batch = ids[offset..<min(ids.count, offset + 256)]
+                    let placeholders = batch.map { _ in "?" }.joined(separator: ",")
+                    var rows = try db.mapRows("SELECT id, kind, isFavorite, lastCopiedAtMs, contentHash FROM clips WHERE id IN (\(placeholders))",
+                                              batch.map(SQLValue.text), transform: SelectionRow.init)
+                    guard rows.count == batch.count else { throw StoreError.notFound }
+                    try CachedFileCopy.attachVersions(db, to: &rows)
+                    guard rows.allSatisfy({ fingerprints[$0.id] == $0.outputFingerprint }) else { throw StoreError.stalePreview }
+                }
+            }
+        }
         let result = try makePreview(change, at: clock.now())
         if previews.count >= 64 { previews.removeAll() }
         previews[result.token] = result
@@ -947,15 +1139,17 @@ public actor HistoryStore: HistoryRepository {
             case .favorite(let id, let value):
                 guard let row = try db.rows("SELECT *, (\(protectedSQL)) AS isProtected FROM clips WHERE id=?", [.text(id)]).first,
                       visible(row, at: at, settings: settings) else { throw StoreError.notFound }
-                let expired = retentionCutoff(settings: settings, at: at).map { row.int("lastCopiedAtMs") <= $0 } ?? false
+                let expired = retentionCutoff(settings: settings, at: at).map { captureTime(row) <= $0 } ?? false
                 let otherProtection = try db.scalarInt("SELECT COUNT(*) FROM clip_categories WHERE clipID=?", [.text(id)]) > 0
                 confirmation = !value && expired && !otherProtection; count = confirmation ? 1 : 0
                 message = confirmation ? "取消收藏后将按保留规则删除" : "更改收藏"
             case .favorites(let ids, let value):
+                try requireVisible(db, ids: ids, settings: settings, at: at)
                 count = value ? 0 : try expiredUnprotectedCount(db, ids: ids, removingCategory: nil, removingFavorite: true, settings: settings, at: at)
                 confirmation = !value && count > 0; message = "批量更改收藏；失去最后保护的到期记录将删除"
             case .category(let ids, let category, let included):
                 guard try db.scalarInt("SELECT COUNT(*) FROM categories WHERE id=?", [.text(category)]) == 1 else { throw CategoryError.notFound }
+                try requireVisible(db, ids: ids, settings: settings, at: at)
                 count = included ? 0 : try expiredUnprotectedCount(db, ids: ids, removingCategory: category, removingFavorite: false, settings: settings, at: at)
                 confirmation = !included && count > 0; message = "移除分类归属；失去最后保护的到期记录将删除"
             case .deleteCategory(let category):
@@ -963,20 +1157,20 @@ public actor HistoryStore: HistoryRepository {
                 count = try expiredUnprotectedCount(db, ids: ids, removingCategory: category, removingFavorite: false, settings: settings, at: at)
                 confirmation = true; message = "删除分类，保留有效记录；失去最后保护的到期记录将删除"
             case .delete(let ids):
-                let estimate = try deletionEstimate(db, ids: ids)
+                let estimate = try deletionEstimate(db, ids: ids, settings: settings, at: at)
                 count = estimate.ids.count; protectedCount = estimate.protectedCount
                 canUndo = estimate.bytes != nil && count > 0
                 confirmation = count > 0 && canUndo != true
-                if confirmation {
-                    undoUnavailableReason = count > 4096 ? "超过4096条撤销上限" : "超过50MiB撤销预算"
-                    message = "将删除\(count)条记录（含\(protectedCount)条受保护记录），\(undoUnavailableReason!)，不可撤销。"
-                } else { message = "删除\(count)条记录；30秒内可在本会话撤销。" }
+                if let reason = estimate.reason {
+                    undoUnavailableReason = reason
+                    message = "将删除\(count)条记录（含\(protectedCount)条受保护记录），\(reason)，整批不可撤销。"
+                } else { message = count == 0 ? "没有可删除的记录。" : "删除\(count)条记录；30秒内可在本会话撤销。" }
             case .clearOrdinary: count = Int(try db.scalarInt("SELECT COUNT(*) FROM clips WHERE \(ordinarySQL)"))
             case .retention(let days):
                 guard (0...365).contains(days) else { throw StoreError.invalidSettings }
                 var proposed = settings; proposed.retentionDays = days
                 if let cutoff = retentionCutoff(settings: proposed, at: at) {
-                    count = Int(try db.scalarInt("SELECT COUNT(*) FROM clips WHERE \(ordinarySQL) AND lastCopiedAtMs<=?", [.integer(cutoff)]))
+                    count = Int(try db.scalarInt("SELECT COUNT(*) FROM clips WHERE \(ordinarySQL) AND \(captureTimeSQL)<=?", [.integer(cutoff)]))
                 } else { count = 0 }
                 confirmation = days != 0 && (settings.retentionDays == 0 || days < settings.retentionDays); message = "更改保留期限；到期普通历史将删除，收藏与分类保护保留。"
             case .quota(let bytes):
@@ -1024,26 +1218,29 @@ public actor HistoryStore: HistoryRepository {
         }
         if case .quota(let bytes) = preview.operation { settings.quotaBytes = bytes }
         if case .retention(let days) = preview.operation { settings.retentionDays = days }
-        let undoCandidate = try makeUndo(preview.operation)
+        var undoCandidate: UndoPacket?
+        var removedFingerprints = Set<String>()
         let trim: Bool = { if case .quota = preview.operation { true } else { false } }()
         // 下调容量的预演与提交都保留保护内容；超额时停止新增，by AI.Coding。
         try mutate(quota: settings.quotaBytes, allowOverQuota: true, trim: trim) { db in
             switch preview.operation {
             case .favorite(let id, let value):
+                _ = try visibleClip(db, id: id, at: clock.now(), settings: settings)
                 try db.run("UPDATE clips SET isFavorite=? WHERE id=?", [.integer(value ? 1 : 0), .text(id)])
                 if !value, let cutoff = retentionCutoff(settings: settings, at: at) {
-                    try db.run("DELETE FROM clips WHERE id=? AND \(ordinarySQL) AND lastCopiedAtMs<=?", [.text(id), .integer(cutoff)])
+                    try db.run("DELETE FROM clips WHERE id=? AND \(ordinarySQL) AND \(captureTimeSQL)<=?", [.text(id), .integer(cutoff)])
                 }
             case .favorites(let ids, let value):
+                try requireVisible(db, ids: ids, settings: settings, at: clock.now())
                 for id in Set(ids) { try db.run("UPDATE clips SET isFavorite=? WHERE id=?", [.integer(value ? 1 : 0), .text(id)]) }
                 if !value { try removeExpired(db, settings: settings, at: at, ids: ids) }
             case .category(let ids, let category, let included):
                 // 多选拖入保持原有从左到右顺序，不能经Set迭代随机打乱，by AI.Coding。
                 var seen: Set<ClipID> = []
                 let ordered = ids.filter { seen.insert($0).inserted }
-                for id in ordered {
-                    guard let row = try db.rows("SELECT *, (\(protectedSQL)) AS isProtected FROM clips WHERE id=?", [.text(id)]).first, visible(row, at: at, settings: settings) else { throw StoreError.notFound }
-                    if !included { try db.run("DELETE FROM clip_categories WHERE categoryID=? AND clipID=?", [.text(category), .text(id)]) }
+                try requireVisible(db, ids: ordered, settings: settings, at: clock.now())
+                if !included {
+                    for id in ordered { try db.run("DELETE FROM clip_categories WHERE categoryID=? AND clipID=?", [.text(category), .text(id)]) }
                 }
                 if included { try prependCategoryItems(ordered, categoryID: category, db: db) }
                 if !included { try removeExpired(db, settings: settings, at: at, ids: ordered) }
@@ -1051,7 +1248,14 @@ public actor HistoryStore: HistoryRepository {
                 let ids = try db.rows("SELECT clipID FROM clip_categories WHERE categoryID=?", [.text(category)]).map { $0.text("clipID") }
                 try db.run("DELETE FROM categories WHERE id=?", [.text(category)])
                 try removeExpired(db, settings: settings, at: at, ids: ids)
-            case .delete(let ids): for id in Set(ids) { try db.run("DELETE FROM clips WHERE id=?", [.text(id)]) }
+            case .delete(let ids):
+                // 事务内复估并快照。只回报实际删除的内容，供采集端取消同内容的旧补存任务。
+                undoCandidate = try makeUndo(db, ids: ids, preview: preview, settings: settings)
+                for id in Set(ids) {
+                    if let row = try db.rows("DELETE FROM clips WHERE id=? RETURNING contentHash", [.text(id)]).first {
+                        removedFingerprints.insert(row.text("contentHash"))
+                    }
+                }
             case .clearOrdinary: try db.exec("DELETE FROM clips WHERE \(ordinarySQL)")
             case .retention, .quota:
                 settings.revision += 1; try Schema.writeSettings(db, settings)
@@ -1061,13 +1265,14 @@ public actor HistoryStore: HistoryRepository {
         // 目标已不存在的删除不清除上一次删除的撤销，by AI.Coding。
         if case .delete = preview.operation, preview.affectedCount > 0 {
             undoExpiry?.cancel(); undoPacket = undoCandidate
-            if let undoCandidate { undoExpiry = Task { [weak self] in
+            // 计时任务只持有到期时间，清除识别索引后不能继续保留旧撤销包。
+            if let expires = undoCandidate?.expires { undoExpiry = Task { [weak self] in
                 do { try await Task.sleep(for: .seconds(30)) } catch { return }
-                await self?.clearUndo(expires: undoCandidate.expires)
+                await self?.clearUndo(expires: expires)
             } }
         }
         let newCount = try strategy.read { try $0.scalarInt("SELECT COUNT(*) FROM clips") }
-        return ChangeResult(removed: Int(oldCount - newCount), reclaimedBytes: max(0, before - (try usage().measuredTotal)), revision: try strategy.read { try self.revision($0) })
+        return ChangeResult(removed: Int(oldCount - newCount), reclaimedBytes: max(0, before - (try usage().measuredTotal)), revision: try strategy.read { try self.revision($0) }, removedFingerprints: removedFingerprints)
     }
     /// 定时到期清理独立于保存失败，不会删除收藏。
     public func expire(at: Instant) throws -> ChangeResult {
@@ -1075,11 +1280,11 @@ public actor HistoryStore: HistoryRepository {
         guard let cutoff = retentionCutoff(settings: settings, at: at) else {
             return .init(removed: 0, reclaimedBytes: 0, revision: try strategy.read { try self.revision($0) })
         }
-        let count = try strategy.read { try $0.scalarInt("SELECT COUNT(*) FROM clips WHERE \(ordinarySQL) AND lastCopiedAtMs<=?", [.integer(cutoff)]) }
+        let count = try strategy.read { try $0.scalarInt("SELECT COUNT(*) FROM clips WHERE \(ordinarySQL) AND \(captureTimeSQL)<=?", [.integer(cutoff)]) }
         if count == 0 { return .init(removed: 0, reclaimedBytes: 0, revision: try strategy.read { try self.revision($0) }) }
         let before = try usage().measuredTotal
         try mutate(quota: settings.quotaBytes, allowOverQuota: true) { db in
-            try db.run("DELETE FROM clips WHERE \(ordinarySQL) AND lastCopiedAtMs<=?", [.integer(cutoff)])
+            try db.run("DELETE FROM clips WHERE \(ordinarySQL) AND \(captureTimeSQL)<=?", [.integer(cutoff)])
         }
         return .init(removed: Int(count), reclaimedBytes: max(0, before - (try usage().measuredTotal)), revision: try strategy.read { try self.revision($0) })
     }
@@ -1154,10 +1359,29 @@ public actor HistoryStore: HistoryRepository {
     }
     /// 非破坏性设置也递增版本；容量与期限只能走确认接口。
     public func updateCaptureSettings(_ next: SettingsSnapshot) throws -> SettingsSnapshot {
+        try updateCaptureSettings(next, clearImageText: false)
+    }
+    /// 设置入口把新识别起点和清除动作合并提交，防止起点保存失败后自动重新识别旧图。
+    public func updateCaptureSettings(_ next: SettingsSnapshot, clearImageText: Bool) throws -> SettingsSnapshot {
         try next.validate(); let current = try settings()
         guard next.retentionDays == current.retentionDays, next.quotaBytes == current.quotaBytes, next.revision == current.revision else { throw StoreError.stalePreview }
+        guard !clearImageText || imageTextReady else { throw StoreError.unavailable }
         var next = next; next.revision += 1
-        try mutate(quota: current.quotaBytes, allowOverQuota: true) { try Schema.writeSettings($0, next) }
+        do {
+            try mutate(quota: current.quotaBytes, allowOverQuota: true) { db in
+                try Schema.writeSettings(db, next)
+                if clearImageText { try db.exec("DELETE FROM image_text") }
+            }
+        } catch StoreError.postCommitUnavailable {
+            if clearImageText { imageTextChanged(clearing: true) }
+            throw StoreError.postCommitUnavailable
+        }
+        if clearImageText {
+            imageTextChanged(clearing: true)
+        } else if current.imageTextSearchSince != nil,
+                  next.imageTextSearchSince != current.imageTextSearchSince || (next.hideContents && !current.hideContents) {
+            imageTextEpoch = (imageTextEpoch ?? 0) + 1
+        }
         publish(.settings(next.revision)); return next
     }
     /// 订阅只传版本与状态，不在日志/事件里泄漏正文。
@@ -1228,16 +1452,24 @@ public actor HistoryStore: HistoryRepository {
         }
     }
 
+    /// 完整性失败后释放搜索摘要，恢复时重新构建候选集合。
     private func markCorrupt() {
+        invalidateSearchCache()
         if !unavailable { unavailable = true; publish(.unavailable(.corruptPayload)) }
     }
     /// 完整页级校验在actor内执行：期间写入排队等待而非因锁超时失败；读取错误抛出，
     /// 只有确认损坏才返回false并进入不可用流程，由维护任务低频调用，by AI.Coding。
     public func integrityCheck() throws -> Bool {
         try requireAvailable()
-        let ok = try strategy.read { try $0.scalarText("PRAGMA integrity_check") } == "ok"
-        if !ok { markCorrupt() }
-        return ok
+        do {
+            let result = try strategy.read { try $0.scalarText("PRAGMA integrity_check") }
+            guard !result.isEmpty else { throw StoreError.ioFailure }
+            if result == "ok" { return true }
+        } catch StoreError.corruptPayload {
+            // SQLite 也可能在准备或执行语句时直接返回 CORRUPT / NOTADB。
+        }
+        markCorrupt()
+        return false
     }
     private var thumbnailCache: [ClipID: Data] = [:]
     private var thumbnailOrder: [ClipID] = []
@@ -1275,21 +1507,33 @@ public actor HistoryStore: HistoryRepository {
 
     private struct UndoPacket {
         let expires: Instant
-        let tables: [String: [[String: SQLValue]]]
+        var tables: [String: [[String: SQLValue]]]
         let bytes: Int64
     }
     private var undoPacket: UndoPacket?
     private var undoExpiry: Task<Void, Never>?
+    /// 预览和事务内都整批校验，分段绑定 ID，避免全选时逐行读正文或超出参数上限。
+    private func requireVisible(_ db: SQLiteConnection, ids: [ClipID], settings: SettingsSnapshot, at: Instant) throws {
+        let unique = Array(Set(ids))
+        let (condition, filters, _) = searchCondition(.init(), settings: settings, at: at)
+        for start in stride(from: 0, to: unique.count, by: 512) {
+            let batch = unique[start..<min(start + 512, unique.count)]
+            let placeholders = batch.map { _ in "?" }.joined(separator: ",")
+            let count = try db.scalarInt("SELECT COUNT(*) FROM clips WHERE \(condition) AND id IN(\(placeholders))",
+                                         filters + batch.map(SQLValue.text))
+            guard count == batch.count else { throw StoreError.notFound }
+        }
+    }
     /// 分类保护在SQL与内存摘要中一致；永不过期仍遵循物理容量。
     private func removeExpired(_ db: SQLiteConnection, settings: SettingsSnapshot, at: Instant) throws {
         guard let cutoff = retentionCutoff(settings: settings, at: at) else { return }
-        try db.run("DELETE FROM clips WHERE \(ordinarySQL) AND lastCopiedAtMs<=?", [.integer(cutoff)])
+        try db.run("DELETE FROM clips WHERE \(ordinarySQL) AND \(captureTimeSQL)<=?", [.integer(cutoff)])
     }
     /// 局部保护变更只清理该次目标；全库定时清理仍使用原入口。
     private func removeExpired(_ db: SQLiteConnection, settings: SettingsSnapshot, at: Instant, ids: [ClipID]) throws {
         guard let cutoff = retentionCutoff(settings: settings, at: at) else { return }
         for id in Set(ids) {
-            try db.run("DELETE FROM clips WHERE id=? AND \(ordinarySQL) AND lastCopiedAtMs<=?", [.text(id), .integer(cutoff)])
+            try db.run("DELETE FROM clips WHERE id=? AND \(ordinarySQL) AND \(captureTimeSQL)<=?", [.text(id), .integer(cutoff)])
         }
     }
     /// 最后保护移除前仅计数，供用户确认，不读取正文。
@@ -1297,13 +1541,14 @@ public actor HistoryStore: HistoryRepository {
         guard let cutoff = retentionCutoff(settings: settings, at: at) else { return 0 }
         var count = 0
         for id in Set(ids) {
-            count += Int(try db.scalarInt("SELECT COUNT(*) FROM clips WHERE id=? AND lastCopiedAtMs<=? AND (?=1 OR isFavorite=0) AND NOT EXISTS(SELECT 1 FROM clip_categories WHERE clipID=clips.id AND categoryID<>?)", [.text(id), .integer(cutoff), .integer(removingFavorite ? 1 : 0), .text(removingCategory ?? "")]))
+            count += Int(try db.scalarInt("SELECT COUNT(*) FROM clips WHERE id=? AND \(captureTimeSQL)<=? AND (?=1 OR isFavorite=0) AND NOT EXISTS(SELECT 1 FROM clip_categories WHERE clipID=clips.id AND categoryID<>?)", [.text(id), .integer(cutoff), .integer(removingFavorite ? 1 : 0), .text(removingCategory ?? "")]))
         }
         return count
     }
     /// 查询参数绑定，日期为本地日历转换的半开区间；单分类使用人工顺序。
     private func searchCondition(_ request: SearchRequest, settings: SettingsSnapshot, at: Instant) -> (String, [SQLValue], String) {
-        var clauses = ["(? IS NULL OR (\(protectedSQL)) OR lastCopiedAtMs>?)"]
+        // 未过期的常见记录直接通过，只有已过期的记录才需要检查收藏或分类保护。
+        var clauses = ["(? IS NULL OR \(captureTimeSQL)>? OR (\(protectedSQL)))"]
         let cutoff = retentionCutoff(settings: settings, at: at)
         var values: [SQLValue] = [cutoff.map(SQLValue.integer) ?? .null, cutoff.map(SQLValue.integer) ?? .null]
         if request.favoritesOnly { clauses.append("isFavorite=1") }
@@ -1420,14 +1665,37 @@ public actor HistoryStore: HistoryRepository {
         try requireAvailable()
         return try strategy.read { db in try db.rows("SELECT sourceBundleID,MIN(sourceName) AS sourceName,MIN(sourceBasis) AS sourceBasis FROM clips GROUP BY COALESCE(sourceBundleID,'') ORDER BY sourceName").map { .init(bundleID: $0.text("sourceBundleID").isEmpty ? nil : $0.text("sourceBundleID"), name: $0.text("sourceName"), basis: $0.text("sourceBasis")) } }
     }
-    /// 预览和提交使用同一个只读估算；去重并排除不存在ID，不读取BLOB正文，by AI.Coding。
-    private func deletionEstimate(_ db: SQLiteConnection, ids: [ClipID]) throws -> (ids: [ClipID], protectedCount: Int, bytes: Int64?) {
+    /// 只有声明归属参与排除，预览、建立撤销包与恢复共用这一规则。
+    private func undoSourceExcluded(_ row: [String: SQLValue], settings: SettingsSnapshot) -> Bool {
+        row.text("sourceBasis") == "declared" && settings.excludedBundleIDs.contains(row.text("sourceBundleID"))
+    }
+    /// 预览和提交使用同一个只读估算。先检查整批在撤销窗口内能否恢复，再统计内存，不读取 BLOB 正文。
+    private func deletionEstimate(_ db: SQLiteConnection, ids: [ClipID], settings: SettingsSnapshot, at: Instant) throws
+        -> (ids: [ClipID], protectedCount: Int, bytes: Int64?, reason: String?) {
         var existing: [ClipID] = []; var protectedCount = 0
-        for id in Set(ids).sorted() {
-            guard let row = try db.rows("SELECT (\(protectedSQL)) AS isProtected FROM clips WHERE id=?", [.text(id)]).first else { continue }
-            existing.append(id); protectedCount += row.int("isProtected") == 1 ? 1 : 0
+        var excluded = 0, expiring = 0
+        let cutoff = retentionCutoff(settings: settings, at: at + 30_000)
+        let unique = Array(Set(ids))
+        for start in stride(from: 0, to: unique.count, by: 512) {
+            let batch = unique[start..<min(start + 512, unique.count)]
+            let placeholders = batch.map { _ in "?" }.joined(separator: ",")
+            let rows = try db.rows("""
+                SELECT id,sourceBasis,sourceBundleID,\(captureTimeSQL) AS captured,(\(protectedSQL)) AS isProtected
+                FROM clips WHERE id IN(\(placeholders))
+                """, batch.map(SQLValue.text))
+            for row in rows {
+                existing.append(row.text("id"))
+                if row.int("isProtected") == 1 { protectedCount += 1 }
+                else if let cutoff, row.int("captured") <= cutoff { expiring += 1 }
+                if undoSourceExcluded(row, settings: settings) { excluded += 1 }
+            }
         }
-        guard !existing.isEmpty, existing.count <= 4096 else { return (existing, protectedCount, nil) }
+        guard !existing.isEmpty else { return ([], 0, nil, nil) }
+        var reasons: [String] = []
+        if excluded > 0 { reasons.append("\(excluded)条记录的来源已被排除") }
+        if expiring > 0 { reasons.append("\(expiring)条记录已到期或将在30秒内到期") }
+        if existing.count > 4096 { reasons.append("超过4096条撤销上限") }
+        guard reasons.isEmpty else { return (existing, protectedCount, nil, reasons.joined(separator: "，")) }
         let placeholders = existing.map { _ in "?" }.joined(separator: ",")
         let values = existing.map(SQLValue.text)
         let blobCondition = "digest IN(SELECT blobDigest FROM representations WHERE clipID IN(" + placeholders + "))"
@@ -1436,26 +1704,30 @@ public actor HistoryStore: HistoryRepository {
         let texts = try db.scalarInt("SELECT COALESCE(SUM(length(CAST(plainText AS BLOB))+length(CAST(normalizedText AS BLOB))),0) FROM text_content WHERE clipID IN(" + placeholders + ")", values)
         let declarations = try db.scalarInt("SELECT COALESCE(SUM(length(CAST(declaredTypes AS BLOB))),0) FROM items WHERE clipID IN(" + placeholders + ")", values)
         let copies = try db.scalarInt("SELECT COALESCE(SUM(byteCount),0) FROM file_copies WHERE clipID IN(" + placeholders + ")", values)
-        let total = bytes + copies + metadata + texts + declarations + Int64(existing.count) * 8192
-        return (existing, protectedCount, total <= 50 * MiB ? total : nil)
+        let imageText = imageTextReady ? try db.scalarInt("SELECT COALESCE(SUM(length(CAST(normalizedText AS BLOB))),0) FROM image_text WHERE clipID IN(" + placeholders + ")", values) : 0
+        let total = bytes + copies + metadata + texts + declarations + imageText + Int64(existing.count) * 8192
+        guard total <= 50 * MiB else { return (existing, protectedCount, nil, "超过50MiB撤销预算") }
+        let used = try CommitStrategy.pageBytes(db) + CommitStrategy.bytes(strategy.staging) + CommitStrategy.bytes(strategy.root.appendingPathComponent("Exports"))
+        guard used <= settings.quotaBytes else { return (existing, protectedCount, nil, "当前存储已超出容量限制") }
+        return (existing, protectedCount, total, nil)
     }
-    /// 删除包只驻留内存；预览与提交共享预算，超限不读取大正文。
-    private func makeUndo(_ change: HistoryChange) throws -> UndoPacket? {
-        guard case .delete(let ids) = change else { return nil }
-        return try strategy.read { db in
-            let estimate = try deletionEstimate(db, ids: ids)
-            guard let bytes = estimate.bytes else { return nil }
-            let placeholders = estimate.ids.map { _ in "?" }.joined(separator: ",")
-            let values = estimate.ids.map(SQLValue.text)
-            let blobCondition = "digest IN(SELECT blobDigest FROM representations WHERE clipID IN(" + placeholders + "))"
-            var tables: [String: [[String: SQLValue]]] = [:]
-            tables["clips"] = try db.rows("SELECT * FROM clips WHERE id IN(" + placeholders + ")", values)
-            for table in ["items", "representations", "text_content", "clip_categories", "file_copies"] + (imageTextReady ? ["image_text"] : []) {
-                tables[table] = try db.rows("SELECT * FROM " + table + " WHERE clipID IN(" + placeholders + ")", values)
-            }
-            tables["blobs"] = try db.rows("SELECT * FROM blobs WHERE " + blobCondition, values)
-            return UndoPacket(expires: clock.now() + 30_000, tables: tables, bytes: bytes)
+    /// 删除包只驻留内存。确认期间跨过到期边界或新索引令预算超限时，旧令牌不能无提示地永久删除。
+    private func makeUndo(_ db: SQLiteConnection, ids: [ClipID], preview: ChangePreview, settings: SettingsSnapshot) throws -> UndoPacket? {
+        let at = clock.now()
+        let estimate = try deletionEstimate(db, ids: ids, settings: settings, at: at)
+        guard preview.affectedCount == estimate.ids.count,
+              preview.undoUnavailableReason == estimate.reason else { throw StoreError.stalePreview }
+        guard let bytes = estimate.bytes else { return nil }
+        let placeholders = estimate.ids.map { _ in "?" }.joined(separator: ",")
+        let values = estimate.ids.map(SQLValue.text)
+        let blobCondition = "digest IN(SELECT blobDigest FROM representations WHERE clipID IN(" + placeholders + "))"
+        var tables: [String: [[String: SQLValue]]] = [:]
+        tables["clips"] = try db.rows("SELECT * FROM clips WHERE id IN(" + placeholders + ")", values)
+        for table in ["items", "representations", "text_content", "clip_categories", "file_copies"] + (imageTextReady ? ["image_text"] : []) {
+            tables[table] = try db.rows("SELECT * FROM " + table + " WHERE clipID IN(" + placeholders + ")", values)
         }
+        tables["blobs"] = try db.rows("SELECT * FROM blobs WHERE " + blobCondition, values)
+        return UndoPacket(expires: at + 30_000, tables: tables, bytes: bytes)
     }
     /// 到期主动释放内存正文，不能只隐藏撤销入口。
     private func clearUndo(expires: Instant) { if undoPacket?.expires == expires { undoPacket = nil }; undoExpiry = nil }
@@ -1469,11 +1741,11 @@ public actor HistoryStore: HistoryRepository {
         let settings = try settings(), at = clock.now()
         try mutate(quota: settings.quotaBytes, growth: packet.bytes) { db in
             for row in packet.tables["clips"] ?? [] {
-                if settings.excludedBundleIDs.contains(row.text("sourceBundleID")), row.text("sourceBasis") == "declared" { throw StoreError.policyChanged }
+                if undoSourceExcluded(row, settings: settings) { throw StoreError.policyChanged }
                 guard try db.scalarInt("SELECT COUNT(*) FROM clips WHERE contentHash=? OR id=?", [.text(row.text("contentHash")), .text(row.text("id"))]) == 0 else { throw StoreError.stalePreview }
                 let memberships = (packet.tables["clip_categories"] ?? []).filter { $0.text("clipID") == row.text("id") }
                 let protected = try memberships.contains { try db.scalarInt("SELECT COUNT(*) FROM categories WHERE id=?", [.text($0.text("categoryID"))]) > 0 }
-                let withinRetention = retentionCutoff(settings: settings, at: at).map { row.int("lastCopiedAtMs") > $0 } ?? true
+                let withinRetention = retentionCutoff(settings: settings, at: at).map { captureTime(row) > $0 } ?? true
                 guard row.int("isFavorite") == 1 || protected || withinRetention else { throw StoreError.notFound }
             }
             for table in ["clips", "items", "blobs", "representations", "text_content", "clip_categories", "file_copies", "image_text"] {
@@ -1498,7 +1770,8 @@ public actor HistoryStore: HistoryRepository {
             (try db.rows("SELECT DISTINCT type FROM representations WHERE clipID=? ORDER BY type", [.text(id)]).map { $0.text("type") },
              try db.scalarText("SELECT contentHash FROM clips WHERE id=?", [.text(id)]))
         }
-        return ClipExportAccess(database: strategy.databaseURL, id: id, revision: metadata.revision, types: types, contentHash: hash, clock: clock)
+        let copies = metadata.hasFileReferences ? metadata.summary.fileCopyVersions ?? [:] : nil
+        return ClipExportAccess(database: strategy.databaseURL, id: id, revision: metadata.revision, types: types, contentHash: hash, fileCopies: copies, clock: clock)
     }
     /// 导出仅占用自有临时空间，拒绝超配额，不淘汰历史；10分钟内文件租约保留。
     public func writeExport(_ data: Data, id: ClipID, revision: Int64, fileExtension: String = "png") throws -> URL {

@@ -27,6 +27,32 @@ public enum SearchNormalizer {
     }
 }
 public enum BasicTextDecoder {
+    private static let blank = CharacterSet.whitespacesAndNewlines.union(.init(charactersIn: "\u{200B}\u{200C}\u{200D}\u{2060}\u{FEFF}"))
+    /// 只判断是否存在可见正文，保留原文两端空白和零宽字符。
+    static func isBlank(_ value: String) -> Bool {
+        value.unicodeScalars.allSatisfy { blank.contains($0) }
+    }
+    /// 采集与存储共用表示优先级，空白表示不遮住同项链接或富文本。
+    public static func preferredText(in item: PasteboardItemValue, using extract: (Representation) -> String?) -> String? {
+        preferredText(fallback: item.plainText, using: extract) { type in
+            item.representations.first(where: { $0.type == type })
+        }
+    }
+    /// 导出共用同一优先顺序，仅在前一种表示没有有效内容时继续读盘。
+    public static func preferredText(fallback: String?, using extract: (Representation) -> String?,
+                                     load: (String) throws -> Representation?) rethrows -> String? {
+        var whitespace: String?
+        var undecodable = false
+        for type in [SupportedType.fileURL, SupportedType.string, SupportedType.url, SupportedType.rtf, SupportedType.html] {
+            guard let representation = try load(type) else { continue }
+            guard let text = extract(representation) else { undecodable = true; continue }
+            if !isBlank(text) { return text }
+            if whitespace == nil { whitespace = text }
+        }
+        if let text = fallback, !isBlank(text) { return text }
+        // 无法解码的原始表示仍有恢复价值，不能断言该项全部为空白。
+        return undecodable ? nil : (whitespace ?? fallback)
+    }
     /// 基础格式纯文字解码；RTF 由 Mac 层注入无网络解码器。
     public static func extract(_ representation: Representation) -> String? {
         // 文件名和路径参与字面检索，索引仅来自引用，不读取文件内容。

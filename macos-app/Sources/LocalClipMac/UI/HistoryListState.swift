@@ -29,16 +29,18 @@ import LocalClipCore
         let value = Snapshot(itemCount: list.items.count, selectedCount: selectedIDs.count, selectedIDs: selectedIDs,
             selectedID: list.selectedID, selectedItem: list.items.first { $0.id == list.selectedID },
             selectedMetadata: metadata, loading: list.loading, hasMore: list.cursor != nil,
-            textCapability: .init(ids: selectedIDs, fingerprints: Dictionary(uniqueKeysWithValues:
-                list.items.filter { selectedIDs.contains($0.id) }.map { ($0.id, $0.contentFingerprint ?? "") })))
+            textCapability: .init(ids: selectedIDs, fingerprints: Dictionary(
+                list.items.lazy.filter { selectedIDs.contains($0.id) }.map { ($0.id, $0.contentFingerprint ?? "") },
+                uniquingKeysWith: { first, _ in first })))
         if value != snapshot { snapshot = value }
     }
 }
 
-/// 只给空状态订阅：换范围查询未返回时不显示旧提示，失败时不冒充空历史，by AI.Coding。
+/// 查询状态独立发布，换词与收集跨页结果时只更新受影响的操作入口。
 @MainActor final class HistoryQueryStatus: ObservableObject {
     @Published private(set) var switching = false
     @Published private(set) var failed = false
+    @Published var collecting = false
     func update(switching: Bool? = nil, failed: Bool? = nil) {
         if let switching, switching != self.switching { self.switching = switching }
         if let failed, failed != self.failed { self.failed = failed }

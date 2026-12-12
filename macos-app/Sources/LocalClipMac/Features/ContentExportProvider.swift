@@ -4,10 +4,13 @@ import UniformTypeIdentifiers
 import SwiftUI
 import LocalClipCore
 import Synchronization
+import Darwin
 
 @MainActor final class ContentExportProvider {
     /// 内部令牌只供本进程分类；每个真实项目有独立公开提供者。图片与文字项提供文件承诺，链接与文件引用沿用系统原生拖放，by AI.Coding。
-    static func writers(ids: [ClipID], store: HistoryStore, token: String, register: (ClipExportAccess) -> Void, clock: any ClipClock = SystemClock(), registerSession: (ImageDragSession) -> Void = { _ in }) async throws -> [any NSPasteboardWriting] {
+    static func writers(ids: [ClipID], store: HistoryStore, token: String, register: (ClipExportAccess) -> Void,
+                        clock: any ClipClock = SystemClock(), registerSession: (ImageDragSession) -> Void = { _ in },
+                        expectedFingerprints: [ClipID: String] = [:], onStaleFile: @escaping @MainActor @Sendable () -> Void = {}) async throws -> [any NSPasteboardWriting] {
         var result: [(any NSPasteboardWriting)?] = []
         var promises: [FilePromise] = []
         var pending: [(slot: Int, promise: FilePromise, types: [String], eager: [String: Data])] = []
@@ -20,21 +23,22 @@ import Synchronization
             let access = try await store.exportAccess(id: id)
             register(access)
             let summary = try await store.metadata(id: id, at: clock.now()).summary
+            if let expected = expectedFingerprints[id], summary.outputFingerprint != expected { throw StoreError.stalePreview }
             let base = ContentInspector.exportBaseName(title: summary.title, copiedAt: summary.lastCopiedAt)
             let types = try await Task.detached { try access.itemTypes() }.value
             for (index, values) in types.enumerated() {
                 // 开启代码文件智能粘贴时，代码文件只提供正文与文件承诺、不提供文件URL：
                 // 编辑器/IDE插入正文而不是打开文件，Finder按承诺复制原文件，by AI.Coding。
                 if smartCode, codeBytes < CodeFileReader.totalLimit, values.contains(SupportedType.fileURL),
-                   let code = await Task.detached(operation: { codeFile(access: access, index: index) }).value,
-                   codeBytes + code.text.utf8.count <= CodeFileReader.totalLimit {
-                    codeBytes += code.text.utf8.count
+                   let code = await Task.detached(operation: { CodeDragData(access: access, index: index, onStale: onStaleFile) }).value,
+                   codeBytes + code.contents.text.utf8.count <= CodeFileReader.totalLimit {
+                    codeBytes += code.contents.text.utf8.count
                     let ext = code.url.pathExtension
                     let plan = Plan(fileType: UTType(filenameExtension: ext)?.identifier ?? UTType.data.identifier, fileExtension: ext,
                                     format: .original(type: SupportedType.fileURL, fileExtension: ext))
-                    let promise = FilePromise(access: access, index: index, types: values, store: store, plan: plan, base: base, sourceFile: code.url)
+                    let promise = FilePromise(access: access, index: index, types: values, store: store, plan: plan, base: base, sourceFile: code)
                     promises.append(promise)
-                    pending.append((result.count, promise, [], [SupportedType.string: Data(code.text.utf8)])); result.append(nil)
+                    pending.append((result.count, promise, [SupportedType.string], [:])); result.append(nil)
                     continue
                 }
                 guard let plan = try await plan(access: access, index: index, types: values) else {
@@ -63,11 +67,12 @@ import Synchronization
     static func promiseProvider(for writer: any NSPasteboardWriting) -> NSFilePromiseProvider? {
         writer as? NSFilePromiseProvider
     }
-    /// 原生会话写好各项后，仅为原图/URL注册公开的延迟数据提供者；不接管承诺元数据，by AI.Coding。
+    /// 原生会话写好各项后，按实际索取时的有效性提供图片与代码正文，不接管承诺元数据。
     static func installImageDataProviders(_ writers: [any NSPasteboardWriting], on board: NSPasteboard) throws {
-        guard writers.contains(where: { ($0 as? FileWriter)?.imageData != nil }) else { return }
+        guard writers.contains(where: { ($0 as? FileWriter)?.imageData != nil || ($0 as? FileWriter)?.codeData != nil }) else { return }
         guard let items = board.pasteboardItems, items.count == writers.count else { throw StoreError.ioFailure }
         for (writer, item) in zip(writers, items) {
+            if let data = (writer as? FileWriter)?.codeData, !item.setDataProvider(data, forTypes: [.string]) { throw StoreError.ioFailure }
             if let data = (writer as? FileWriter)?.imageData,
                !item.setDataProvider(data, forTypes: (publicTypes(data.types) + [SupportedType.fileURL]).map { NSPasteboard.PasteboardType($0) }) {
                 throw StoreError.ioFailure
@@ -105,11 +110,10 @@ import Synchronization
     }
     /// 优先已保存的纯文字表示；只有RTF/HTML时本地解码，不加载外部资源。
     nonisolated static func plainText(access: ClipExportAccess, index: Int, types: [String]) throws -> String? {
-        if types.contains(SupportedType.string) { return String(decoding: try access.itemData(index: index, type: SupportedType.string), as: UTF8.self) }
-        for type in [SupportedType.rtf, SupportedType.html] where types.contains(type) {
-            if let text = ContentDecoder.extract(.init(type, try access.itemData(index: index, type: type))) { return text }
+        try BasicTextDecoder.preferredText(fallback: nil, using: ContentDecoder.extract) { type in
+            guard type != SupportedType.fileURL, types.contains(type) else { return nil }
+            return .init(type, try access.itemData(index: index, type: type))
         }
-        return nil
     }
     /// HTML或RTF完整源码（不超过验证预算）只用于判断代码排版标记（等宽字体、pre/code）。
     nonisolated static func markupSource(access: ClipExportAccess, index: Int, types: [String]) throws -> String? {
@@ -124,6 +128,12 @@ import Synchronization
         case .original(let type, _): return try access.itemData(index: index, type: type)
         case .plain: guard let text = try plainText(access: access, index: index, types: types) else { throw StoreError.corruptPayload }; return Data(text.utf8)
         }
+    }
+    /// 保存面板只记下表示类型，用户确认后按原记录版本重新读取网址。
+    nonisolated static func webLocationData(access: ClipExportAccess, type: String) throws -> Data {
+        let value = String(decoding: try access.itemData(index: 0, type: type), as: UTF8.self)
+        guard let link = type == SupportedType.url ? value : ClipboardPayload.webLink(value)?.absoluteString else { throw StoreError.corruptPayload }
+        return try PropertyListSerialization.data(fromPropertyList: ["URL": link], format: .xml, options: 0)
     }
 }
 /// 同步跟踪延迟回调与会话结束；禁止取消后新建文件，外部接收后继续保留路径，by AI.Coding。
@@ -206,12 +216,49 @@ private final class ImageDataProvider: NSObject, NSPasteboardItemDataProvider, S
         return value
     }
 }
-/// 可整份读出正文的代码文件引用；非代码、过大、二进制或已移动时返回nil，保持原文件拖放，by AI.Coding。
-private func codeFile(access: ClipExportAccess, index: Int) -> (url: URL, text: String)? {
-    guard let data = try? access.itemData(index: index, type: SupportedType.fileURL),
-          let url = PasteboardItemValue([.init(SupportedType.fileURL, data)]).fileURL,
-          let text = try? CodeFileReader.read([url]) else { return nil }
-    return (url, text)
+/// 文件承诺与正文绑定到同一文件身份。原路径被替换或历史失效后两种表示一起拒绝。
+private final class CodeDragData: NSObject, NSPasteboardItemDataProvider, Sendable {
+    let url: URL
+    let contents: CodeFileContents
+    private let access: ClipExportAccess
+    private let onStale: @MainActor @Sendable () -> Void
+    init?(access: ClipExportAccess, index: Int, onStale: @escaping @MainActor @Sendable () -> Void) {
+        guard let data = try? access.itemData(index: index, type: SupportedType.fileURL),
+              let url = PasteboardItemValue([.init(SupportedType.fileURL, data)]).fileURL,
+              let contents = try? CodeFileReader.snapshot([url]) else { return nil }
+        self.url = url; self.contents = contents; self.access = access; self.onStale = onStale
+    }
+    private func validate() throws {
+        do {
+            try access.checkValid()
+            guard contents.isCurrent() else { throw CodeFileReadError.changed }
+        } catch {
+            Task { @MainActor [onStale] in onStale() }
+            throw error
+        }
+    }
+    func textData() throws -> Data {
+        let data = Data(contents.text.utf8)
+        try validate()
+        return data
+    }
+    func pasteboard(_ board: NSPasteboard?, item: NSPasteboardItem, provideDataForType type: NSPasteboard.PasteboardType) {
+        if type == .string, let data = try? textData() { item.setData(data, forType: type) }
+    }
+    func copy(to target: URL) throws {
+        try validate()
+        // 同卷暂存保留原编码、文件属性。复制期间换文件时不发布，最终独占改名避免覆盖。
+        let manager = FileManager.default
+        let folder = target.deletingLastPathComponent().appendingPathComponent(".localclip-drag-" + UUID().uuidString)
+        try manager.createDirectory(at: folder, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? manager.removeItem(at: folder) }
+        let staged = folder.appendingPathComponent(url.lastPathComponent)
+        try manager.copyItem(at: url, to: staged)
+        try validate()
+        guard Darwin.renamex_np(staged.path, target.path, UInt32(RENAME_EXCL)) == 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+    }
 }
 /// 文字与链接的系统读取值；文件承诺写入者共用，保证拖进编辑器的内容与原有行为一致，by AI.Coding。
 private func exportValue(access: ClipExportAccess, index: Int, types: [String], token: String, type: NSPasteboard.PasteboardType) -> Any? {
@@ -242,6 +289,7 @@ private final class ClipWriter: NSObject, NSPasteboardWriting {
 @MainActor private final class FileWriter: NSFilePromiseProvider {
     let owner: FilePromise
     nonisolated let imageData: ImageDataProvider?
+    nonisolated let codeData: CodeDragData?
     nonisolated let access: ClipExportAccess
     nonisolated let index: Int
     nonisolated let types: [String]
@@ -249,7 +297,7 @@ private final class ClipWriter: NSObject, NSPasteboardWriting {
     nonisolated let eager: [String: Data]
     init(access: ClipExportAccess, index: Int, types: [String], token: String, eager: [String: Data], owner: FilePromise, imageData: ImageDataProvider?) {
         self.access = access; self.index = index; self.types = types; self.token = token; self.eager = eager; self.owner = owner
-        self.imageData = imageData
+        self.imageData = imageData; self.codeData = owner.sourceFile
         // initWithFileType:delegate:会动态调用子类init；Swift合成的未实现init会直接trap。
         // 使用AppKit头文件标记的指定初始化器，然后设置文件类型与弱delegate；owner保持强引用。
         super.init()
@@ -267,7 +315,10 @@ private final class ClipWriter: NSObject, NSPasteboardWriting {
         return publicTypes(types).contains(type.rawValue) ? .promised : super.writingOptions(forType: type, pasteboard: pasteboard)
     }
     override func pasteboardPropertyList(forType type: NSPasteboard.PasteboardType) -> Any? {
-        if let value = eager[type.rawValue] { return value }
+        if type == .string, let codeData { return try? codeData.textData() }
+        if let value = eager[type.rawValue] {
+            do { try access.checkValid(); return value } catch { return nil }
+        }
         if let imageData, type == .fileURL || publicTypes(types).contains(type.rawValue) { return imageData.value(for: type) }
         if type.rawValue == HistoryViewModel.categoryDragType || publicTypes(types).contains(type.rawValue) { return exportValue(access: access, index: index, types: types, token: token, type: type) }
         return super.pasteboardPropertyList(forType: type)
@@ -282,11 +333,11 @@ private final class ClipWriter: NSObject, NSPasteboardWriting {
     let base: String
     var number: Int?
     /// 代码文件承诺直接复制原文件，沿用原文件名，by AI.Coding。
-    let sourceFile: URL?
-    init(access: ClipExportAccess, index: Int, types: [String], store: HistoryStore, plan: ContentExportProvider.Plan, base: String, sourceFile: URL? = nil) {
+    let sourceFile: CodeDragData?
+    init(access: ClipExportAccess, index: Int, types: [String], store: HistoryStore, plan: ContentExportProvider.Plan, base: String, sourceFile: CodeDragData? = nil) {
         self.access = access; self.index = index; self.types = types; self.store = store; self.plan = plan; self.base = base; self.sourceFile = sourceFile
     }
-    var fileName: String { sourceFile?.lastPathComponent ?? ContentInspector.fileName(base: base, index: number, fileExtension: plan.fileExtension) }
+    var fileName: String { sourceFile?.url.lastPathComponent ?? ContentInspector.fileName(base: base, index: number, fileExtension: plan.fileExtension) }
     func filePromiseProvider(_ provider: NSFilePromiseProvider, fileNameForType fileType: String) -> String { fileName }
     private final class CompletionBox: @unchecked Sendable {
         let callback: (Error?) -> Void
@@ -303,9 +354,8 @@ private final class ClipWriter: NSObject, NSPasteboardWriting {
         // 悬空符号链接也占用名称；不跟随链接判冲突，沿用自动编号且不覆盖。
         if let source = sourceFile {
             do {
-                try access.checkValid()
                 guard let target = ContentInspector.availableURL(url, exists: { (try? FileManager.default.attributesOfItem(atPath: $0.path)) != nil }) else { throw CocoaError(.fileWriteFileExists) }
-                try FileManager.default.copyItem(at: source, to: target)
+                try source.copy(to: target)
                 box.callback(nil)
             } catch { box.callback(error) }
             return
@@ -462,17 +512,24 @@ struct HistoryDragBridge: NSViewRepresentable {
             }
             let distance = hypot(event.locationInWindow.x-down.locationInWindow.x, event.locationInWindow.y-down.locationInWindow.y)
             guard !dragged, !preparing, distance > 5 else { return nil }
+            guard model.canActOnResults, model.contains(pressedID) else { self.down = nil; self.pressedID = nil; return nil }
             dragged = true; preparing = true
             // 先截取实际卡片，再触发源卡片的提起动画；不展示不相关的通用图标。
             let image = preview(), frame = bounds
             let token = model.prepareDrag(pressedID), ids = model.orderedSelection
+            let fingerprints = model.outputFingerprints(for: ids)
+            let onStaleFile: @MainActor @Sendable () -> Void = { [weak model] in
+                model?.message = "拖出失败，记录或原文件已变化，请重新选择"
+            }
             Task { @MainActor in
                 defer { self.preparing = false }
                 do {
                     // 下一次准备先等上一轮回收，避免复用路径后被旧清理任务删除，by AI.Coding。
                     await model.waitForDragCleanup()
-                    let writers = try await ContentExportProvider.writers(ids: ids, store: model.store, token: token, register: model.registerDragAccess, clock: model.previewClock, registerSession: model.registerDragSession)
-                    guard Self.active === self, self.down === down, self.window != nil,
+                    let writers = try await ContentExportProvider.writers(ids: ids, store: model.store, token: token,
+                        register: model.registerDragAccess, clock: model.previewClock, registerSession: model.registerDragSession,
+                        expectedFingerprints: fingerprints, onStaleFile: onStaleFile)
+                    guard model.canActOnResults, Self.active === self, self.down === down, self.window != nil,
                           NSEvent.pressedMouseButtons & 1 != 0, !writers.isEmpty else { model.finishDrag(cancelled: true); return }
                     let values = writers.enumerated().map { index, writer in
                         let item = NSDraggingItem(pasteboardWriter: writer)

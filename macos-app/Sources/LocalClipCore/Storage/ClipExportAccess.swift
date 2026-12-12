@@ -12,9 +12,11 @@ public final class ClipExportAccess: Sendable {
     public func checkValid() throws { let db = try SQLiteConnection(database, readonly: true); defer { try? db.close() }; try validate(db) }
     private let database: URL
     private let contentHash: String
+    private let fileCopies: [Int64: String]?
     /// 拖放租约和可见性共用存储时钟，虚拟时间不被系统时间穿透，by AI.Coding。
-    init(database: URL, id: ClipID, revision: Int64, types: [String], contentHash: String, clock: any ClipClock = SystemClock()) {
+    init(database: URL, id: ClipID, revision: Int64, types: [String], contentHash: String, fileCopies: [Int64: String]? = nil, clock: any ClipClock = SystemClock()) {
         self.database = database; self.id = id; self.revision = revision; self.types = types; self.contentHash = contentHash
+        self.fileCopies = fileCopies
         self.clock = clock; expires = clock.now() + 600_000
     }
     /// 每个项目独立延迟读取，版本复查后才向目标返回真实格式。
@@ -81,14 +83,16 @@ public final class ClipExportAccess: Sendable {
             throw error
         }
     }
+    /// 延迟输出复用历史的采集期限，不能因应用内使用置前延长租约。
     private func validate(_ db: SQLiteConnection) throws {
         guard active.withLock({ $0 }), clock.now() < expires else { throw StoreError.notFound }
         // 拖放验证不可变内容身份；无关采集或设置提交不使当前记录失效。
         guard try db.scalarInt("PRAGMA user_version") == Schema.version else { throw StoreError.stalePreview }
         guard try db.scalarText("SELECT contentHash FROM clips WHERE id=?", [.text(id)]) == contentHash else { throw StoreError.notFound }
+        if let fileCopies, try CachedFileCopy.versions(db, id: id) != fileCopies { throw StoreError.stalePreview }
         let settings = try Schema.readSettings(db)
         let cutoff = retentionCutoff(settings: settings, at: clock.now())
-        guard try db.scalarInt("SELECT COUNT(*) FROM clips WHERE id=? AND (? IS NULL OR (\(protectedSQL)) OR lastCopiedAtMs>?)",
+        guard try db.scalarInt("SELECT COUNT(*) FROM clips WHERE id=? AND (? IS NULL OR (\(protectedSQL)) OR \(captureTimeSQL)>?)",
                                [.text(id), cutoff.map(SQLValue.integer) ?? .null, cutoff.map(SQLValue.integer) ?? .null]) == 1 else { throw StoreError.notFound }
     }
 }

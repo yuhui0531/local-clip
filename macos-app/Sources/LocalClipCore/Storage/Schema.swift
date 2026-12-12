@@ -2,6 +2,8 @@
 import Foundation
 enum Schema {
     static let version: Int64 = 6
+    /// 到期统计和删除按收藏状态及保留期限范围查找，表达式与实际过滤条件共用。
+    static let retentionIndexSQL = "CREATE INDEX IF NOT EXISTS retention_expiry ON clips(isFavorite,\(captureTimeSQL))"
     /// 初次建库完整执行；未知版本拒绝而非盲目覆盖。
     static func create(_ db: SQLiteConnection, settings: SettingsSnapshot) throws {
         try db.exec("""
@@ -11,7 +13,8 @@ enum Schema {
           copyCount INTEGER NOT NULL CHECK(copyCount>=1),kind TEXT NOT NULL,
           isFavorite INTEGER NOT NULL CHECK(isFavorite IN(0,1)),
           sourceBundleID TEXT,sourceName TEXT NOT NULL,sourceBasis TEXT NOT NULL,
-          previewText TEXT NOT NULL,title TEXT,normalizedTitle TEXT,manualPosition INTEGER NOT NULL DEFAULT 0);
+          previewText TEXT NOT NULL,title TEXT,normalizedTitle TEXT,manualPosition INTEGER NOT NULL DEFAULT 0,
+          lastCapturedAtMs INTEGER,legacyRetentionAtMs INTEGER);
         CREATE TABLE items(clipID TEXT NOT NULL REFERENCES clips(id) ON DELETE CASCADE,
           itemIndex INTEGER NOT NULL CHECK(itemIndex>=0), declaredTypes TEXT NOT NULL,
           PRIMARY KEY(clipID,itemIndex));
@@ -37,6 +40,7 @@ enum Schema {
         CREATE INDEX blob_references ON representations(blobDigest);
         PRAGMA user_version=\(version);
         """)
+        try db.exec(retentionIndexSQL)
         try createCategories(db)
         try db.exec(imageTextSQL)
         try db.exec(fileCopiesSQL)
@@ -84,10 +88,14 @@ enum Schema {
         let document = String(decoding: try JSONEncoder().encode(settings), as: UTF8.self)
         try db.run("INSERT OR REPLACE INTO settings VALUES(1,?,?)", [.integer(version), .text(document)])
     }
-    /// 当前模型完整解码；不接受其他版本。
-    static func readSettings(_ db: SQLiteConnection) throws -> SettingsSnapshot {
+    /// 迁移前和每次读取均按写入规则校验，异常值不能参与自动到期或容量淘汰。
+    static func readSettings(_ db: SQLiteConnection, expectedVersion: Int64 = version, allowSmallQuota: Bool = false) throws -> SettingsSnapshot {
         guard let row = try db.rows("SELECT * FROM settings WHERE singletonID=1").first,
-              row.int("schemaVersion") == version else { throw StoreError.incompatibleSchema }
-        return try JSONDecoder().decode(SettingsSnapshot.self, from: Data(row.text("document").utf8))
+              row.int("schemaVersion") == expectedVersion else { throw StoreError.incompatibleSchema }
+        guard let settings = try? JSONDecoder().decode(SettingsSnapshot.self, from: Data(row.text("document").utf8)) else {
+            throw StoreError.invalidSettings
+        }
+        try settings.validate(allowSmallQuota: allowSmallQuota)
+        return settings
     }
 }

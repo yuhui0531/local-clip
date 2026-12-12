@@ -12,12 +12,8 @@ public enum ContentDecoder {
         var snapshot = snapshot
         for index in snapshot.payload.items.indices {
             let item = snapshot.payload.items[index]
-            // 文件引用优先以路径展示；原始URL字节仍作为独立表示保存。
-            for type in [SupportedType.fileURL, SupportedType.string, SupportedType.url, SupportedType.rtf, SupportedType.html] {
-                if let value = item.representations.first(where: { $0.type == type }), let text = extract(value) {
-                    snapshot.payload.items[index].plainText = text; break
-                }
-            }
+            // 仅更新供展示与索引使用的文字，原始表示逐项保留。
+            snapshot.payload.items[index].plainText = BasicTextDecoder.preferredText(in: item, using: extract)
         }
         return snapshot
     }

@@ -52,10 +52,10 @@ public struct HistoryView: View {
                         categoryNavigation(compact: compact)
                     }
                     // 状态槽与多选操作条共用同一位置；导航区和搜索在多选时保持可用，by AI.Coding。
-                    HistoryToolbarStatus(model: model, footer: model.listState.footerState, input: model.queryState, compact: compact)
+                    HistoryToolbarStatus(model: model, footer: model.listState.footerState, input: model.queryState, status: model.listState.queryStatus, compact: compact)
                     HStack(spacing: 2) {
                         themeButton
-                        HistoryMoreMenu(model: model, footer: model.listState.footerState)
+                        HistoryMoreMenu(model: model, footer: model.listState.footerState, status: model.listState.queryStatus)
                         ToolbarIconButton(symbol: model.pinned ? "pin.fill" : "pin", iconSize: 12, tint: model.pinned ? .accentColor : nil, help: model.pinned ? "取消置顶" : "置顶（失焦不隐藏）", label: model.pinned ? "取消置顶" : "置顶") { model.pinned.toggle(); model.panelInteractionChanged?() }
                         ToolbarIconButton(symbol: "xmark", help: "关闭 · Esc") { model.closePanel?(true) }
                     }
@@ -319,7 +319,7 @@ private struct HistoryStrip: View {
             } else {
                 // 换筛选整组重建滚动区，新列表首帧就在最左侧，不先按旧偏移绘制再跳回，by AI.Coding。
                 // 新结果直接替换，不与退出中的空提示交叉淡入，by AI.Coding。
-                HistoryScroller(strip: self, list: list, epoch: list.snapshot.scrollEpoch).id(list.snapshot.scrollEpoch)
+                HistoryScroller(strip: self, list: list, status: list.queryStatus, epoch: list.snapshot.scrollEpoch).id(list.snapshot.scrollEpoch)
             }
         }.frame(maxWidth: .infinity).frame(height: cardHeight + 20).clipped()
         // 隐藏状态用明确占位替代整层模糊，避免正文轮廓泄露及持续模糊合成，by AI.Coding。
@@ -350,13 +350,14 @@ private struct HistoryScroller: View {
     let strip: HistoryStrip
     /// 列表就地刷新必须重算本视图，不能依赖父视图传入的值相等判断。
     @ObservedObject var list: HistoryListState
+    @ObservedObject var status: HistoryQueryStatus
     let epoch: Int
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var scrollPosition = ScrollPosition(edge: .leading)
     @State private var scrollWheelState = HistoryScrollWheel.State()
     var body: some View {
         let snapshot = list.snapshot
-        let positions = Dictionary(uniqueKeysWithValues: zip(snapshot.selectionOrder, 1...))
+        let positions = Dictionary(zip(snapshot.selectionOrder, 1...), uniquingKeysWith: { first, _ in first })
         let selectionKey = snapshot.selectedIDs.hashValue
         let hasNonText = snapshot.items.contains { positions[$0.id] != nil && ($0.kind == .image || $0.kind == .mixed) }
         return ScrollViewReader { proxy in
@@ -374,6 +375,7 @@ private struct HistoryScroller: View {
                             detailPending: strip.detailPending && snapshot.selectedID == item.id, showsQuickBadge: strip.quickBadges,
                             pickOrder: positions.count >= 2 ? position : nil, selectionKey: position == nil ? 0 : selectionKey
                         ).equatable().id(item.id)
+                            .disabled(status.switching).allowsHitTesting(!status.switching)
                             .transition(.opacity.combined(with: .scale(scale: 0.92)))
                             // 详情贴着所选卡片弹出，而不是远在底栏右侧的按钮，by AI.Coding。
                             // 详情内容备好后才弹出，弹出即最终尺寸，by AI.Coding。
@@ -464,13 +466,20 @@ private struct HistoryToolbarStatus: View {
     @ObservedObject var model: HistoryViewModel
     @ObservedObject var footer: HistoryFooterState
     @ObservedObject var input: HistoryQueryState
+    @ObservedObject var status: HistoryQueryStatus
     let compact: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     var body: some View {
         let multi = footer.snapshot.selectedCount > 1
         let entry = model.statusEntry(queryEmpty: input.literal.isEmpty)
         ZStack(alignment: .trailing) {
-            if multi { HistoryMultiSelectBar(model: model, value: footer.snapshot, failure: entry?.level == .failure, compact: compact).transition(.opacity) }
+            if status.collecting {
+                Button("取消加载 · Esc", action: model.cancelBulkSelection).buttonStyle(.link)
+                    .help("正在读取剩余结果，取消后保留原选择")
+            } else if multi {
+                HistoryMultiSelectBar(model: model, value: footer.snapshot, failure: entry?.level == .failure, compact: compact)
+                    .disabled(status.switching).transition(.opacity)
+            }
             else { HistoryStatusSlot(model: model, entry: entry, compact: compact).transition(.opacity) }
         }.frame(width: compact ? nil : multi ? 300 : 260, alignment: .trailing)
             .animation(reduceMotion ? nil : .easeInOut(duration: 0.12), value: multi)
@@ -638,6 +647,7 @@ struct SelectedRecordAvailability: Equatable {
 private struct HistoryMoreMenu: View {
     @ObservedObject var model: HistoryViewModel
     @ObservedObject var footer: HistoryFooterState
+    @ObservedObject var status: HistoryQueryStatus
     @State private var canCopyText = false
     var body: some View {
         let value = footer.snapshot
@@ -657,7 +667,7 @@ private struct HistoryMoreMenu: View {
                 Divider()
                 Button("详情") { model.showingDetail.toggle() }.disabled(!available.detail)
                 Button("编辑内容") { if let id = value.selectedID { model.beginContentEdit(id) } }.disabled(!available.edit)
-            }.disabled(!available.any)
+            }.disabled(!available.any || status.switching || status.collecting)
             Divider()
             Button(model.recordingPaused ? "开始监控" : "停止监控", action: model.toggleRecording)
             Divider()

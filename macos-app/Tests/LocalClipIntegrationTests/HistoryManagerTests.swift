@@ -56,6 +56,26 @@ import LocalClipCore
         try await until { model.total == 11 }
         #expect(model.rows.count == 11)
     }
+    @Test(arguments: ["after:7d", "before:7d", "week"])
+    func pagingAndSelectAllRetainDisplayedDateBounds(_ query: String) async throws {
+        let (model, _, clock, newest, root) = try await make(30)
+        defer { model.stop(); try? FileManager.default.removeItem(at: root) }
+        // 首条采集恰好在 after 的闭边界，或第 27 条恰好在 before 的开边界。
+        clock.advance(7 * dayMS - (query == "before:7d" ? 4 : 30))
+        let expected = query == "before:7d" ? Array(newest.suffix(26)) : newest
+        if query == "week" { model.time = .week } else { model.literal = query }
+        try await until { !model.loading && model.total == expected.count }
+        for page in [0, 1] {
+            if page != 0 { model.go(toPage: page); try await until { !model.loading } }
+            let visible = Array(expected.dropFirst(page * 25).prefix(25))
+            #expect(model.total == expected.count && model.rows.map(\.id) == visible)
+            clock.advance(1)
+            model.selectAllMatching()
+            try await until { !model.selectingAll }
+            #expect(model.targetIDs == expected && model.selection == Set(visible))
+            #expect(newest.allSatisfy { model.isChecked($0) == expected.contains($0) })
+        }
+    }
     @Test func scopeAndCategoryMemberships() async throws {
         let (model, store, _, newest, root) = try await make(5)
         defer { model.stop(); try? FileManager.default.removeItem(at: root) }
@@ -194,7 +214,7 @@ import LocalClipCore
         let category = try await store.createCategory(name: "C", colorHex: "007AFF")
         _ = try await store.apply(try await store.preview(.category(newest, category.id, true)).token)
         try await until { model.memberships[newest[0]] == [category.id] }
-        model.time = .week; try await until { model.total == 60 }
+        model.time = .week; try await until { !model.loading && model.total == 60 }
         clock.autoAdvance = true
         model.selection = [newest[0], newest[1]]
         model.selectAllMatching()
@@ -211,6 +231,7 @@ import LocalClipCore
         defer { try? FileManager.default.removeItem(at: root) }
         model.selectAllMatching(); model.go(toPage: 1)
         #expect(!model.selectingAll)
+        try await until { !model.loading }
         model.selectAllMatching(); model.stop()
         #expect(!model.selectingAll)
         try await Task.sleep(for: .milliseconds(300))
@@ -517,17 +538,66 @@ import LocalClipCore
     #endif
     // R3 提交前版本复核：全选收集后变化而事件尚未处理时，提交中止并提示重选，不降级为本页操作。
     @Test func staleSelectAllAbortsCommit() async throws {
-        let (model, store, _, newest, root) = try await make(60)
+        let (model, store, clock, newest, root) = try await make(60)
         defer { model.stop(); try? FileManager.default.removeItem(at: root) }
         model.selectAllMatching()
         try await until { model.allMatching?.count == 60 }
-        let ids = model.targetIDs, other = newest[0]
-        blocking { _ = try await store.apply(try await store.preview(.favorites([other], true)).token) }
+        // 另一连接不发送本模型的事件，可稳定制造“版本已变但订阅尚未收到”的间隙。
+        let ids = model.targetIDs, other = try HistoryStore(location: root, clock: clock)
+        _ = try await other.apply(other.preview(.favorites([newest[0]], true)).token)
         model.setFavorite(ids, true)
         try await until { model.toast?.text == "全选结果已过期，请重新选择" }
         #expect(try await favoriteCount(store) == 1 && model.allMatching == nil && model.selection.isEmpty)
     }
     #if DEBUG
+    @Test(arguments: ["query", "edit", "offPageEdit", "unchanged"])
+    func copyRevalidatesDisplayedQueryAndFingerprint(_ scenario: String) async throws {
+        let raw = RawBoard(), gate = Gate()
+        let (model, store, clock, newest, root) = try await make(26, raw: raw)
+        defer { gate.open(); model.history.paste.outputPreparedForTesting = nil; model.stop(); try? FileManager.default.removeItem(at: root) }
+        if scenario == "offPageEdit" {
+            model.selectAllMatching()
+            try await until { model.allMatching?.count == 26 }
+        } else { model.selection = [newest[0]] }
+        model.history.paste.outputPreparedForTesting = { await gate.wait() }
+        model.copy(model.targetIDs)
+        try await until { gate.arrivals == 1 }
+        if scenario == "query" { model.literal = "row-1" }
+        else if scenario != "unchanged" {
+            let id = scenario == "offPageEdit" ? newest[25] : newest[0]
+            let other = try HistoryStore(location: root, clock: clock)
+            let original = try await store.loadPayload(id: id, at: clock.now())
+            try await other.updateText(id: id, text: "edited", expectedFingerprint: original.fingerprint)
+        }
+        gate.open()
+        try await until { gate.passed == 1 && !model.history.paste.isPerforming && model.toast != nil }
+        if scenario == "unchanged" { #expect(raw.items.first?[SupportedType.string] == Data("row-25".utf8)) }
+        else { #expect(raw.items.isEmpty) }
+    }
+    @Test(arguments: ["revision", "ocr"])
+    func selectAllRejectsChangeSincePublishedPage(_ change: String) async throws {
+        let (model, store, clock, newest, root) = try await make(30)
+        defer { model.stop(); try? FileManager.default.removeItem(at: root) }
+        let (id, digest) = try await picture(store, clock, 7)
+        try await enableImageText(model, store, count: 31)
+        model.literal = "row-"
+        try await until { !model.loading && model.total == 30 }
+        model.selection = [newest[0]]
+        if change == "ocr" {
+            #expect(try await store.saveImageText(.init(clipID: id, itemIndex: 0), digest: digest, text: "row-ocr"))
+        } else {
+            // 变更只影响页外一行，首屏 ID 和总数都不变。
+            let other = try HistoryStore(location: root, clock: clock)
+            _ = try await other.apply(other.preview(.favorites([newest[29]], true)).token)
+        }
+        model.selectAllMatching()
+        try await until { !model.selectingAll && !model.refreshing }
+        #expect(model.selection.isEmpty && model.targetIDs.isEmpty && model.allMatching == nil && model.toast?.failed == true)
+        #expect(model.total == (change == "ocr" ? 31 : 30))
+        model.selectAllMatching()
+        try await until { !model.selectingAll }
+        #expect(model.targetIDs.count == model.total && model.targetIDs.contains(id) == (change == "ocr"))
+    }
     // R4 窗口打开期间出现的新来源进入列表；来源筛选与 app: 结果一致；未知来源不退化为全库查询，已知来源采集不重读来源。
     @Test func newSourceAppearsAndUnknownAppBlocks() async throws {
         let raw = RawBoard()
@@ -572,13 +642,14 @@ import LocalClipCore
         for expected in [120, 0] {
             model.selectAllMatching()
             try await until { model.allMatching?.count == 120 }
-            var reads = 0
+            var reads = 0, searches = 0
             let detailLoads = model.detailLoads
-            model.readHook = { _, _ in reads += 1 }
+            model.readHook = { kind, _ in reads += 1; if kind == .search { searches += 1 } }
             #expect(model.handleKey(code: 2, flags: .command, editing: false))
             #expect(reads == 0 && model.detailLoads == detailLoads)
+            // 首次写入仅改变页外目标，须等新版本发布，不能用一直为真的本页收藏状态作为屏障。
+            try await until { searches > 0 && !model.refreshing && model.allMatching == nil && model.toast != nil }
             model.readHook = nil
-            try await until { model.allMatching == nil && model.toast != nil }
             #expect(try await favoriteCount(store) == expected)
             try await until { model.rows.allSatisfy { $0.isFavorite == (expected == 120) } }
         }
@@ -680,15 +751,16 @@ import LocalClipCore
                 #expect(ids.count == 1_000 && Set(ids).count == 1_000 && model.selectionSummary.count == 1_000)
                 model.clearSelection()
             }
-            // 第5批搜索前挂起，取消后放行；等待任务本身结束。
+            // 第5批分类读取前挂起，取消后放行；等待任务本身结束。
             let gate = Gate()
             var searches = 0, memberships = 0
             model.readHook = { kind, _ in
-                if kind == .search { searches += 1; if searches == 5 { await gate.wait() } } else if kind == .memberships { memberships += 1 }
+                if kind == .search { searches += 1 } else if kind == .memberships { memberships += 1; if memberships == 5 { await gate.wait() } }
             }
             model.selectAllMatching()
             try await until { gate.arrivals == 1 }
             let task = try #require(model.selectAllTaskForTesting)
+            #expect(searches == 1 && memberships == 5)
             let atCancel = (searches, memberships)
             model.clearSelection()
             let cancelled = ContinuousClock.now
@@ -697,6 +769,7 @@ import LocalClipCore
             let exit = ms(ContinuousClock.now - cancelled)
             print("manager-perf select-all-cancel literal=\"\(literal)\" exit_ms=\(String(format: "%.1f", exit)) at_cancel=\(atCancel) after_exit=\((searches, memberships))")
             #expect(!model.selectingAll && model.allMatching == nil && model.targetIDs.isEmpty)
+            #expect(searches == atCancel.0 && memberships == atCancel.1)
             model.readHook = nil
         }
     }
@@ -737,6 +810,7 @@ import LocalClipCore
         let undo = await store.undoAvailable()
         #expect(try await store.categoryMemberships(picked).isEmpty && !undo)
         model.readHook = nil
+        try await until { !model.refreshing && model.total == (imageText ? 121 : 120) }
         model.selectAllMatching()
         try await until { !model.selectingAll }
         #expect(model.allMatching?.count == (imageText ? 121 : 120))
@@ -789,22 +863,65 @@ import LocalClipCore
         #expect(model.selection == Set(newest) && model.toast == nil && model.allMatching == nil)
     }
     // UX 跨页全选时可见行都显示勾选；取消一行退回本页其余记录；“选择本页全部”切换本页。
-    @Test func checkboxesReflectSelectAllAndPage() async throws {
-        let (model, _, _, newest, root) = try await make(30)
+    @Test(arguments: [0, 24, 25]) func checkboxesReflectSelectAllAndPage(previous: Int) async throws {
+        let (model, store, _, newest, root) = try await make(30)
         defer { model.stop(); try? FileManager.default.removeItem(at: root) }
         #expect(!model.pageChecked)
-        model.setPageChecked(true)
-        #expect(model.selection == Set(newest[0..<25]) && model.pageChecked)
+        if previous > 0 { model.setPageChecked(true) }
+        if previous == 24 { model.setChecked(newest[0], false) }
+        #expect(model.selection.count == previous)
         model.selectAllMatching()
         try await until { model.allMatching?.count == 30 }
         #expect(model.rows.allSatisfy { model.isChecked($0.id) } && model.pageChecked)
+        #expect(model.selection == Set(newest[0..<25]))
+        let drag = model.dragToken(for: newest[1])
         model.setChecked(newest[0], false)
         #expect(model.allMatching == nil && model.selection == Set(newest[1..<25]) && !model.isChecked(newest[0]))
+        #expect(model.selectAllID == nil && model.selectionSummary.count == 24)
+        #expect(model.targetIDs == Array(newest[1..<25]))
+        #expect(model.dragToken(for: newest[1]) != drag)
+        let preview = try await store.preview(.delete(model.targetIDs))
+        #expect(preview.operation == .delete(Array(newest[1..<25])) && preview.affectedCount == 24)
         model.setChecked(newest[0], true)
         #expect(model.pageChecked)
         model.setPageChecked(false)
         #expect(model.selection.isEmpty && model.allMatching == nil)
     }
+    #if DEBUG
+    @Test func changingSelectAllDuringPreviewPreservesNewTargets() async throws {
+        let (model, store, _, newest, root) = try await make(30)
+        defer { model.stop(); try? FileManager.default.removeItem(at: root) }
+        model.selectAllMatching()
+        try await until { model.allMatching?.count == 30 }
+        model.setFavorite(model.targetIDs, true, selectAll: model.selectAllID)
+        model.setChecked(newest[0], false)
+        try await until { !model.surfaceOperationPending }
+        #expect(model.targetIDs == Array(newest[1..<25]))
+        #expect(try await favoriteCount(store) == 0)
+    }
+    @Test func uncheckingAfterSelectAllNarrowsCategoryDragAndFavorites() async throws {
+        let (model, store, _, newest, root) = try await make(30)
+        defer { model.stop(); try? FileManager.default.removeItem(at: root) }
+        #expect(try await afterChange(model) { await model.createCategory("选择核验") } == nil)
+        let category = try #require(model.history.categories.first)
+        model.setPageChecked(true); model.setChecked(newest[0], false)
+        model.selectAllMatching()
+        try await until { model.allMatching?.count == 30 }
+        model.tableSelected([newest[0]], checkboxClick: true)
+        let expected = Set(newest[1..<25])
+        #expect(model.drop([model.dragToken(for: newest[2])], into: category.id))
+        try await until { model.selectionSummary.categories[category.id] == 24 }
+        let memberships = try await store.categoryMemberships(newest)
+        #expect(Set(memberships.keys) == expected)
+        model.setFavorite(model.targetIDs, true)
+        try await until { model.selectionSummary.favorites == 24 }
+        let favorites = try await store.search(.init(favorites: true))
+        #expect(Set(favorites.items.map(\.id)) == expected)
+        var settings = model.history.settings; settings.hideContents = true
+        model.history.guiApplySettings(settings)
+        #expect(model.targetIDs.isEmpty && model.detail == nil)
+    }
+    #endif
     // UX 勾选列连击被表格当作行点击：按勾选切换，保留其余勾选；普通行点击照常改选。
     @Test func checkboxDoubleClickTogglesInsteadOfReplacing() async throws {
         let (model, _, _, newest, root) = try await make(5)
@@ -1035,6 +1152,7 @@ import LocalClipCore
         #expect(model.drop([stale], into: category.id))
         try await until { model.toast?.text == "全选结果已过期，请重新选择" }
         #expect(try await store.categoryMemberships(newest).isEmpty)
+        try await until { !model.refreshing && model.total == 61 }
         model.selectAllMatching()
         try await until { model.allMatching?.count == 61 }
         let all = try #require(model.allMatching)
@@ -1055,12 +1173,6 @@ import LocalClipCore
         passed += 1
     }
     func open() { isOpen = true; waiters.forEach { $0.resume() }; waiters = [] }
-}
-/// 阻塞当前线程完成存储写入，期间主线程上的事件订阅无法先行处理。
-private func blocking(_ work: @escaping @Sendable () async throws -> Void) {
-    let done = DispatchSemaphore(value: 0)
-    Task.detached { try? await work(); done.signal() }
-    done.wait()
 }
 private final class ManagerClock: ClipClock, @unchecked Sendable {
     private let lock = NSLock()

@@ -676,7 +676,7 @@ private actor SuspendingPinnedStore: HistoryRepository {
         defer { try? FileManager.default.removeItem(at: root) }
 
         var settings = SettingsSnapshot()
-        settings.smartCodeFilePaste = true
+        settings.smartCodeFilePaste = true; settings.smartPasteEditorBundleIDs = ["local.target"]
         let store = try HistoryStore(location: root.appendingPathComponent("Store"), initialSettings: settings)
         let raw = RawBoard()
         let board = MacPasteboardClient(access: raw)

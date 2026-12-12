@@ -147,9 +147,11 @@ import Testing
         try await wait { recorder.excluded }
         history.updateSettings { $0.hideContents = true }
         try await wait { !recorder.isVisible && history.settings.hideContents }
+        #expect(model.targetIDs.isEmpty && model.detail == nil)
         #expect(!model.toggleQuickLook())
         history.updateSettings { $0.hideContents = false }
         try await wait { !history.settings.hideContents }
+        #expect(model.selection == [ids[0]] && !recorder.isVisible)
         #expect(model.toggleQuickLook()); model.stop()
         try await Task.sleep(for: .milliseconds(100))
         #expect(!recorder.isVisible)

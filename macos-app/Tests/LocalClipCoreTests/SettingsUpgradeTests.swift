@@ -4,6 +4,50 @@ import Testing
 @testable import LocalClipCore
 
 struct SettingsUpgradeTests {
+    @Test(arguments: ["retentionDays", "quotaBytes", "revision", "panelHeight"])
+    func malformedSettingsPreventMaintenanceWithoutChangingHistory(_ field: String) async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try HistoryStore(location: root), now = SystemClock().now()
+        let id = insertedID(try await store.ingest(fixture("preserved"), at: now))
+        let url = root.appendingPathComponent("History/history.sqlite")
+        let db = try SQLiteConnection(url)
+        var settings = SettingsSnapshot()
+        switch field {
+        case "quotaBytes": settings.quotaBytes = 99 * MiB
+        case "revision": settings.revision = .max
+        case "panelHeight": settings.panelHeight = -5
+        default: settings.retentionDays = -1
+        }
+        try Schema.writeSettings(db, settings); try db.close()
+        let before = try Data(contentsOf: url)
+        await #expect(throws: StoreError.invalidSettings) { try await store.expire(at: now) }
+        #expect(throws: StoreError.invalidSettings) { try HistoryStore(location: root) }
+        #expect(try Data(contentsOf: url) == before)
+        let check = try SQLiteConnection(url, readonly: true)
+        #expect(try check.scalarText("SELECT id FROM clips") == id)
+        try check.close()
+    }
+
+    @Test func integrityDistinguishesUnreadableDatabaseFromCorruptedPayload() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try HistoryStore(location: root), history = root.appendingPathComponent("History")
+        let moved = root.appendingPathComponent("offline")
+        try FileManager.default.moveItem(at: history, to: moved)
+        await #expect(throws: StoreError.ioFailure) { try await store.integrityCheck() }
+        try FileManager.default.moveItem(at: moved, to: history)
+        #expect(try await store.integrityCheck())
+        let events = await store.events()
+        try Data(repeating: 0x7f, count: 4_096).write(to: history.appendingPathComponent("history.sqlite"))
+        try #require(try await !store.integrityCheck())
+        var iterator = events.makeAsyncIterator()
+        guard case .unavailable(.corruptPayload) = await iterator.next() else {
+            Issue.record("损坏需要触发不可用通知"); return
+        }
+        await #expect(throws: StoreError.postCommitUnavailable) { try await store.settings() }
+    }
+
     /// 显式列出持久化字段，避免用当前编码器生成输入而掩盖字段改名或默认值覆盖。
     private func document(enabled: Bool) -> [String: Any] {
         ["appearanceValue": enabled ? "dark" : "light", "compactLayoutValue": enabled,

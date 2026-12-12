@@ -57,11 +57,72 @@ public enum RichContent {
     }
     /// 原图按需解码，超过像素上限不分配巨大位图；与缩略图一致按顺序尝试，某一格式损坏不遮蔽其它有效格式，by AI.Coding。
     public static func fullImage(_ payload: ClipboardPayload) -> Data? {
-        payload.items.flatMap(\.representations).lazy.filter { [SupportedType.png, SupportedType.tiff, SupportedType.jpeg].contains($0.type) }.map(\.data).first { data in
-            guard let source = CGImageSourceCreateWithData(data as CFData, nil), let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
-                  let width = properties[kCGImagePropertyPixelWidth] as? Int, let height = properties[kCGImagePropertyPixelHeight] as? Int else { return false }
-            return width > 0 && height > 0 && Int64(width) * Int64(height) <= 40_000_000
+        guard case .image(let data) = embeddedImage(payload) else { return nil }
+        return data
+    }
+    enum PreviewImage: Sendable {
+        case image(Data), tooManyPixels(PixelSize), notImage, unavailable
+    }
+    static func embeddedImage(_ payload: ClipboardPayload) -> PreviewImage {
+        var failure = PreviewImage.unavailable
+        for item in payload.items {
+            for rep in item.representations where [SupportedType.png, SupportedType.jpeg, SupportedType.tiff].contains(rep.type) {
+                guard !Task.isCancelled else { return .unavailable }
+                switch inspect(rep.data) {
+                case .image: return .image(rep.data)
+                case .tooManyPixels(let size): failure = .tooManyPixels(size)
+                case .notImage, .unavailable: continue
+                }
+            }
         }
+        return failure
+    }
+    private static func inspect(_ data: Data) -> PreviewImage {
+        guard !Task.isCancelled,
+              let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
+              ThumbnailRenderer.isImageFileSource(source) else { return .notImage }
+        guard let size = ThumbnailRenderer.pixelSize(source) else { return .unavailable }
+        return size.exceedsPreviewLimit ? .tooManyPixels(size) : .image(data)
+    }
+
+    /// 列表缩略图经过缩放和重编码。只有原件或已校验的副本能提供预览中的实际尺寸与字节数。
+    static func previewImageFile(_ url: URL, savedCopy: ClipExportAccess?) -> Data? {
+        guard case .image(let data) = readImageFile(url, savedCopy: savedCopy, index: 0) else { return nil }
+        return data
+    }
+    static func readImageFile(_ url: URL, savedCopy: ClipExportAccess?, index: Int,
+                              imageFallback: PasteboardItemValue? = nil) -> PreviewImage {
+        guard !Task.isCancelled else { return .unavailable }
+        if let version = FileReferencePreviewVersion.read([url]) {
+            let options = [kCGImageSourceShouldCache: false] as CFDictionary
+            guard let source = CGImageSourceCreateWithURL(url as CFURL, options),
+                  ThumbnailRenderer.isImageFileSource(source) else { return .notImage }
+            guard let pixels = ThumbnailRenderer.pixelSize(source) else { return .unavailable }
+            guard !pixels.exceedsPreviewLimit else { return .tooManyPixels(pixels) }
+            guard let size = version.files.first?.size, size > 0, size <= 50 * MiB,
+                  let handle = try? FileHandle(forReadingFrom: url) else { return .unavailable }
+            defer { try? handle.close() }
+            var data = Data()
+            data.reserveCapacity(Int(size))
+            while data.count < size {
+                guard !Task.isCancelled,
+                      let block = try? handle.read(upToCount: min(256 * 1024, Int(size) - data.count)),
+                      !block.isEmpty else { return .unavailable }
+                data.append(block)
+            }
+            guard !Task.isCancelled, version.isCurrent() else { return .unavailable }
+            return inspect(data)
+        }
+        guard !Task.isCancelled else { return .unavailable }
+        if let data = try? savedCopy?.savedFileData(index: index) {
+            let result = inspect(data)
+            switch result {
+            case .tooManyPixels, .image: return result
+            case .notImage, .unavailable: break
+            }
+        }
+        guard let imageFallback else { return .unavailable }
+        return embeddedImage(.init([imageFallback]))
     }
 }
 struct RichTextPreview: NSViewRepresentable {
@@ -98,11 +159,16 @@ enum FilePreviewContent: Equatable, Sendable {
     static func classify(_ url: URL, hasSavedCopy: Bool = false, allowsSaveAs: Bool = false,
                          imageFallback: PasteboardItemValue? = nil) -> Self {
         func unavailable(_ message: String) -> Self {
-            if let imageFallback, let data = RichContent.fullImage(.init([imageFallback])) {
-                return .image(data, failure: message)
+            if let imageFallback {
+                switch RichContent.embeddedImage(.init([imageFallback])) {
+                case .image(let data): return .image(data, failure: message)
+                case .tooManyPixels(let pixels): return .failure(pixels.previewLimitMessage)
+                case .notImage, .unavailable: break
+                }
             }
             return .failure(message)
         }
+        guard !Task.isCancelled else { return .failure("已取消预览") }
         guard url.isFileURL else { return .failure("不是本地文件引用，无法预览") }
         var directory: ObjCBool = false
         guard FileManager.default.fileExists(atPath: url.path, isDirectory: &directory) else {
@@ -116,6 +182,14 @@ enum FilePreviewContent: Equatable, Sendable {
         guard FileManager.default.isReadableFile(atPath: url.path), let handle = try? FileHandle(forReadingFrom: url), (try? handle.close()) != nil else {
             return unavailable("没有读取权限：macOS 阻止 LocalClip 读取此位置（例如其他应用的数据目录）。可在“系统设置 › 隐私与安全性”中授权后重试。")
         }
+        // 文件可能被替换，或只有文件分支可用。交给系统预览前必须按实际格式再检查一次。
+        guard !Task.isCancelled else { return .failure("已取消预览") }
+        if let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary),
+           ThumbnailRenderer.isImageFileSource(source) {
+            guard let pixels = ThumbnailRenderer.pixelSize(source) else { return .failure("无法读取图片尺寸，无法预览。") }
+            if pixels.exceedsPreviewLimit { return .failure(pixels.previewLimitMessage) }
+        }
+        guard !Task.isCancelled else { return .failure("已取消预览") }
         // PDF按内容识别（含全ASCII的PDF），SVG显示图形；与卡片预览规则一致，不把它们当源码显示。
         if url.pathExtension.lowercased() == "svg" || CGPDFDocument(url as CFURL) != nil { return .quickLook }
         guard TextFilePreview.isCandidate(url.path), let text = TextFilePreview.read(url, limit: textLimit) else { return .quickLook }
@@ -130,11 +204,17 @@ enum FilePreviewContent: Equatable, Sendable {
     var previewWindow: NSWindow? { get }
     func show(_ values: [QuickPreview.Item], parent: NSWindow?, excludeFromSharing: Bool)
     func show(_ values: [QuickPreview.Item], clipID: ClipID?, parent: NSWindow?, excludeFromSharing: Bool)
+    func show(_ first: QuickPreview.Item, source: QuickSwitcherPreview, parent: NSWindow?, excludeFromSharing: Bool)
+    func previewPixelSize(parent: NSWindow?) -> Int
     func close()
     func setSharing(excluded: Bool)
 }
 extension ClipPreviewPresenting {
     var previewWindow: NSWindow? { nil }
+    func previewPixelSize(parent: NSWindow?) -> Int { Int.max }
+    func show(_ first: QuickPreview.Item, source: QuickSwitcherPreview, parent: NSWindow?, excludeFromSharing: Bool) {
+        show([first], clipID: source.index.metadata.summary.id, parent: parent, excludeFromSharing: excludeFromSharing)
+    }
     func show(_ values: [QuickPreview.Item], clipID: ClipID?, parent: NSWindow?, excludeFromSharing: Bool) {
         show(values, parent: parent, excludeFromSharing: excludeFromSharing)
     }
@@ -147,6 +227,12 @@ extension ClipPreviewPresenting {
         case image(NSImage, bytes: Int)
         case text(title: String, subtitle: String, content: String)
     }
+    /// 保持与原项目相同的下标，混合记录中的文字项不能导致后续图片错位。
+    private static func originalImages(_ payload: ClipboardPayload) async -> [Data?] {
+        let bytes = await PreviewReader.shared.originalImages(payload)
+        return Task.isCancelled ? [] : bytes
+    }
+
     /// 两处入口共享文件/纯图片规则、40MP限制及多图顺序；后台只返回可发送的图片字节。
     static func loadItems(_ detail: ClipDetail) async -> [Item] {
         if let urls = detail.payload.fileURLs {
@@ -155,22 +241,51 @@ extension ClipPreviewPresenting {
             }
         }
         guard detail.summary.kind == .image else { return [] }
-        let bytes = await Task.detached(priority: .userInitiated) {
-            detail.payload.items.compactMap { RichContent.fullImage(.init([$0])) }
-        }.value
-        return bytes.compactMap { data in NSImage(data: data).map { Item.image($0, bytes: data.count) } }
+        let bytes = await originalImages(detail.payload)
+        return bytes.compactMap { data in
+            guard !Task.isCancelled, let data, let image = NSImage(data: data) else { return nil }
+            return .image(image, bytes: data.count)
+        }
     }
-    /// 快速切换浮层空格预览：文件与图片沿用 loadItems，文本/链接/混合内容同样复用 QuickPreview 窗口，by AI.Coding。
-    static func loadPreviewItems(_ detail: ClipDetail) async -> [Item] {
+    /// 快速切换的自动和空格预览使用相同内容。原件不可用时直接读副本，不生成恢复文件。
+    static func loadPreviewItems(_ detail: ClipDetail, savedCopy: ClipExportAccess? = nil) async -> [Item] {
+        guard !Task.isCancelled else { return [] }
+        if detail.payload.items.count == 1, let item = detail.payload.items.first, let url = item.fileURL {
+            let result = try? await PreviewReader.shared.image(item, file: true, copy: savedCopy, index: 0, maxPixelSize: .max)
+            guard !Task.isCancelled else { return [] }
+            switch result {
+            case .pixels(let image, let size, let bytes):
+                return [.image(QuickSwitcherPreview.bitmap(image, originalSize: size), bytes: bytes)]
+            case .tooManyPixels(let pixels):
+                return [.text(title: url.lastPathComponent, subtitle: pixels.label, content: pixels.previewLimitMessage)]
+            case .unavailable, nil: break
+            }
+        }
         let media = await loadItems(detail)
         if !media.isEmpty { return media }
+        let title = detail.summary.title ?? HistoryView.kindName(detail.summary.kind)
+        let subtitle = [HistoryView.sourceName(detail.summary.source), HistoryViewModel.bytes(detail.payload.byteCount)]
+            .filter { !$0.isEmpty }.joined(separator: " · ")
+        if detail.summary.kind == .mixed {
+            // 图文可在同一项，也可分属多项。每项按原顺序保留原图和非空正文。
+            let images = await originalImages(detail.payload)
+            guard !Task.isCancelled else { return [] }
+            var result: [Item] = []
+            for (item, data) in zip(detail.payload.items, images) {
+                guard !Task.isCancelled else { return [] }
+                if let data, let image = NSImage(data: data) { result.append(.image(image, bytes: data.count)) }
+                let text = item.plainText ?? RichContent.attributed(item).string
+                if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    result.append(.text(title: title, subtitle: subtitle, content: text))
+                }
+            }
+            if !result.isEmpty { return result }
+        }
+        guard !Task.isCancelled else { return [] }
         let plain = detail.payload.plainText
             ?? detail.payload.items.map { RichContent.attributed($0).string }.joined(separator: "\n")
         let content = plain.isEmpty ? detail.summary.preview : plain
         guard !content.isEmpty else { return [] }
-        let title = detail.summary.title ?? HistoryView.kindName(detail.summary.kind)
-        let subtitle = [HistoryView.sourceName(detail.summary.source), HistoryViewModel.bytes(detail.payload.byteCount)]
-            .filter { !$0.isEmpty }.joined(separator: " · ")
         return [.text(title: title, subtitle: subtitle, content: content)]
     }
     /// 正文与编辑器共用的着色范围上限；超出部分保持纯文字，长文件滚动与选择不受影响。
@@ -179,6 +294,10 @@ extension ClipPreviewPresenting {
     var onPin: ((ClipID) -> Void)?
     private var currentClipID: ClipID?
     private var items: [Item] = []
+    private var source: QuickSwitcherPreview?
+    private var itemCount: Int { source?.pages.count ?? items.count }
+    private var prefetch: Task<Void, Never>?
+    private var neighbor: (offset: Int, item: Item)?
     private var index = 0
     private var window: PreviewWindow?
     private var loading: Task<Void, Never>?
@@ -188,7 +307,7 @@ extension ClipPreviewPresenting {
     private let next = NSButton(title: "下一项", target: nil, action: nil)
     private let pinButton = NSButton(title: "钉住", target: nil, action: nil)
     private let body = NSView()
-    private lazy var quickLook: QLPreviewView = QLPreviewView(frame: .zero, style: .normal)!
+    private var quickLook: QLPreviewView?
     private var imageView: ImageScrollView?
     private var appearance: NSKeyValueObservation?
     var isVisible: Bool { window?.isVisible == true }
@@ -199,35 +318,53 @@ extension ClipPreviewPresenting {
     func show(_ values: [Item], parent: NSWindow?, excludeFromSharing: Bool) {
         show(values, clipID: nil, parent: parent, excludeFromSharing: excludeFromSharing)
     }
+    func previewPixelSize(parent: NSWindow?) -> Int {
+        let frame: NSRect
+        if let window, isVisible { frame = window.frame }
+        else if let parent, let screen = parent.screen {
+            frame = QuickSwitcherPositioner.previewFrame(beside: parent.frame, in: screen.visibleFrame)
+        } else { frame = NSRect(x: 0, y: 0, width: 760, height: 560) }
+        let scale = parent?.backingScaleFactor ?? window?.backingScaleFactor ?? 2
+        return max(1, Int(ceil(max(frame.width, frame.height) * scale)))
+    }
+    func show(_ first: Item, source: QuickSwitcherPreview, parent: NSWindow?, excludeFromSharing: Bool) {
+        self.source = source
+        present([first], clipID: source.index.metadata.summary.id, parent: parent, excludeFromSharing: excludeFromSharing)
+    }
     func show(_ values: [Item], clipID: ClipID?, parent: NSWindow?, excludeFromSharing: Bool) {
         guard !values.isEmpty else { return }
+        source = nil
+        present(values, clipID: clipID, parent: parent, excludeFromSharing: excludeFromSharing)
+    }
+    private func present(_ values: [Item], clipID: ClipID?, parent: NSWindow?, excludeFromSharing: Bool) {
         let reopening = !isVisible
         items = values; index = 0; currentClipID = clipID
         let window = self.window ?? makeWindow()
+        if reopening, !place(window, parent: parent) { close(); return }
         window.sharingType = excludeFromSharing ? .none : .readOnly
         if let parent, window.parent !== parent {
             window.parent?.removeChildWindow(window)
             window.level = parent.level; window.collectionBehavior = parent.collectionBehavior
             parent.addChildWindow(window, ordered: .above)
         }
-        displayItem()
-        if reopening { place(window, parent: parent) }
+        displayItem(values[0])
+        if source != nil { items.removeAll() }
         window.orderFront(nil)
     }
     /// 关闭后若预览曾是key窗口，把键盘交还历史面板，避免焦点落空触发面板收起。
     func close() {
-        loading?.cancel(); loading = nil; appearance = nil; currentClipID = nil
+        clearBody()
+        source = nil; items.removeAll(); index = 0; currentClipID = nil
         guard let window else { return }
         let parent = window.parent, wasKey = window.isKeyWindow
         parent?.removeChildWindow(window)
         window.orderOut(nil)
-        quickLook.previewItem = nil; imageView?.image = nil; items.removeAll()
         if wasKey, let parent, parent.isVisible { parent.makeKey() }
     }
     private func makeWindow() -> PreviewWindow {
         let window = PreviewWindow(contentRect: NSRect(x: 0, y: 0, width: 760, height: 560), styleMask: [.titled, .closable, .resizable, .nonactivatingPanel], backing: .buffered, defer: false)
         window.title = "LocalClip 预览"; window.isReleasedWhenClosed = false; window.hidesOnDeactivate = false
-        window.becomesKeyOnlyIfNeeded = true; window.minSize = NSSize(width: 360, height: 260)
+        window.becomesKeyOnlyIfNeeded = true
         window.onDismiss = { [weak self] in self?.close() }
         caption.lineBreakMode = .byTruncatingMiddle; caption.font = .systemFont(ofSize: 13, weight: .medium)
         info.lineBreakMode = .byTruncatingMiddle; info.font = .systemFont(ofSize: 11); info.textColor = .secondaryLabelColor
@@ -247,8 +384,17 @@ extension ClipPreviewPresenting {
         self.window = window; return window
     }
     /// 放在面板上方的可见区域；空间不足时整屏居中，图片按原始比例取合适大小。
-    private func place(_ window: NSWindow, parent: NSWindow?) {
-        guard let screen = parent?.screen ?? NSScreen.main else { window.center(); return }
+    private func place(_ window: NSWindow, parent: NSWindow?) -> Bool {
+        let minimum = QuickSwitcherPositioner.preferredMinimumPreview
+        window.minSize = minimum
+        guard let screen = parent?.screen ?? NSScreen.main else { window.center(); return true }
+        if let parent = parent as? QuickSwitcherPanel {
+            let frame = QuickSwitcherPositioner.previewFrame(beside: parent.frame, in: screen.visibleFrame)
+            guard !frame.isEmpty else { return false }
+            window.minSize = NSSize(width: min(frame.width, minimum.width), height: min(frame.height, minimum.height))
+            window.setFrame(frame, display: false)
+            return true
+        }
         var area = screen.visibleFrame
         if let parent, parent.isVisible, area.maxY - parent.frame.maxY - 16 >= 300 { area.origin.y = parent.frame.maxY + 8; area.size.height = screen.visibleFrame.maxY - area.minY }
         var size = NSSize(width: 760, height: 560)
@@ -256,74 +402,136 @@ extension ClipPreviewPresenting {
             size = NSSize(width: max(360, image.size.width + 24), height: max(260, image.size.height + 70))
         }
         size.width = min(size.width, area.width - 40); size.height = min(size.height, area.height - 20)
-        window.setFrame(NSRect(x: area.midX - size.width / 2, y: area.midY - size.height / 2, width: size.width, height: size.height), display: true)
+        window.setFrame(NSRect(x: area.midX - size.width / 2, y: area.midY - size.height / 2, width: size.width, height: size.height), display: false)
+        return true
     }
     private func setBody(_ view: NSView) {
         guard view.superview !== body else { return }
         body.subviews.forEach { $0.removeFromSuperview() }
         view.frame = body.bounds; view.autoresizingMask = [.width, .height]; body.addSubview(view)
     }
-    private func displayItem() {
-        guard items.indices.contains(index) else { return }
-        loading?.cancel(); loading = nil; appearance = nil
-        previous.isHidden = items.count < 2; next.isHidden = items.count < 2
-        previous.isEnabled = index > 0; next.isEnabled = index < items.count - 1
+    private func clearBody() {
+        loading?.cancel(); loading = nil
+        prefetch?.cancel(); prefetch = nil; neighbor = nil
+        appearance?.invalidate(); appearance = nil
+        imageView?.onZoom = nil; imageView?.image = nil; imageView = nil
+        quickLook?.previewItem = nil; quickLook?.close(); quickLook = nil
+        body.subviews.forEach { $0.removeFromSuperview() }
+        caption.stringValue = ""; info.stringValue = ""
+    }
+    private func displayItem(_ page: Item? = nil, direction: Int = 0) {
+        guard (0..<itemCount).contains(index) else { return }
+        let cached = neighbor?.offset == index ? neighbor?.item : nil
+        clearBody()
+        previous.isHidden = itemCount < 2; next.isHidden = itemCount < 2
+        previous.isEnabled = index > 0; next.isEnabled = index < itemCount - 1
         pinButton.isHidden = currentClipID == nil || onPin == nil
-        let prefix = items.count > 1 ? "\(index + 1)/\(items.count) · " : ""
-        switch items[index] {
+        let prefix = itemCount > 1 ? "\(index + 1)/\(itemCount) · " : ""
+        if let source, page == nil {
+            setBody(message("正在读取…"))
+            loadPage(source, zooming: nil, cached: cached, direction: direction)
+            return
+        }
+        switch page ?? items[index] {
         case .image(let image, let bytes):
-            let pixels = image.representations.first.map { "\($0.pixelsWide)×\($0.pixelsHigh) 像素" } ?? ""
+            let pixels = source != nil ? "\(Int(image.size.width))×\(Int(image.size.height)) 像素"
+                : image.representations.first.map { "\($0.pixelsWide)×\($0.pixelsHigh) 像素" } ?? ""
             caption.stringValue = prefix + "图片"; info.stringValue = [pixels, HistoryViewModel.bytes(Int64(bytes)), "双击切换适应窗口/实际大小，触控板捏合缩放"].filter { !$0.isEmpty }.joined(separator: " · ")
             let view = imageView ?? ImageScrollView(); imageView = view
             setBody(view); view.image = image
+            if let source, let rep = image.representations.first,
+               rep.pixelsWide < Int(image.size.width) || rep.pixelsHigh < Int(image.size.height) {
+                view.onZoom = { [weak self, weak view] in
+                    guard let self, let view else { return }
+                    view.onZoom = nil
+                    self.prefetch?.cancel(); self.prefetch = nil; self.neighbor = nil
+                    self.loadPage(source, zooming: view)
+                }
+            }
         case .file(let url, let hasSavedCopy, let imageFallback):
             caption.stringValue = prefix + url.lastPathComponent
             info.stringValue = url.deletingLastPathComponent().path
             setBody(message("正在读取…"))
             let current = index
-            let allowsSaveAs = items.count == 1
+            let allowsSaveAs = itemCount == 1
             loading = Task { [weak self] in
                 // 文件状态与大小在后台读取，慢卷不阻塞主线程。
-                let (content, size) = await Task.detached(priority: .userInitiated) {
-                    (FilePreviewContent.classify(url, hasSavedCopy: hasSavedCopy, allowsSaveAs: allowsSaveAs, imageFallback: imageFallback),
-                     (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize).map { HistoryViewModel.bytes(Int64($0)) })
-                }.value
+                let (content, size) = await PreviewReader.shared.classify(url, hasSavedCopy: hasSavedCopy, allowsSaveAs: allowsSaveAs, fallback: imageFallback)
                 guard let self, !Task.isCancelled, self.index == current else { return }
+                if let source = self.source {
+                    guard let settings = try? await source.validate() else {
+                        if !Task.isCancelled { self.close() }
+                        return
+                    }
+                    guard !Task.isCancelled else { return }
+                    if settings.excludeFromSharing { self.setSharing(excluded: true) }
+                }
                 if let size { self.info.stringValue = size + " · " + self.info.stringValue }
                 switch content {
-                case .quickLook: self.setBody(self.quickLook); self.quickLook.previewItem = url as NSURL
+                case .quickLook:
+                    guard let quickLook = QLPreviewView(frame: .zero, style: .normal) else {
+                        self.setBody(self.message("系统文件预览不可用")); return
+                    }
+                    self.quickLook = quickLook; self.setBody(quickLook); quickLook.previewItem = url as NSURL
                 case .failure(let text): self.setBody(self.message(text))
                 case .image(let data, let failure):
                     guard let image = NSImage(data: data) else { self.setBody(self.message(failure)); return }
                     let view = self.imageView ?? ImageScrollView(); self.imageView = view
                     self.setBody(view); view.image = image
                 case .text(let text, let language, let truncated):
-                    let view = CodeTextView.make(text: text, editable: false)
-                    self.setBody(view)
                     if truncated { self.info.stringValue += " · 仅显示前 \(HistoryViewModel.bytes(Int64(FilePreviewContent.textLimit)))" }
-                    guard let highlight = await SyntaxHighlighter.detail.highlight(text, languageHint: language, limit: Self.highlightLimit),
-                          !Task.isCancelled, self.index == current, let textView = view.documentView as? NSTextView else { return }
-                    CodeTextView.apply(highlight, to: textView)
-                    // 深浅色切换时按新外观重新着色。
-                    self.appearance = textView.observe(\.effectiveAppearance) { textView, _ in
-                        MainActor.assumeIsolated { CodeTextView.apply(highlight, to: textView) }
-                    }
+                    self.displayText(text, language: language)
                 }
             }
         case .text(let title, let subtitle, let content):
             caption.stringValue = prefix + title
             info.stringValue = subtitle
-            let view = CodeTextView.make(text: content, editable: false)
-            setBody(view)
-            let current = index
-            loading = Task { [weak self] in
-                guard let self,
-                      let highlight = await SyntaxHighlighter.detail.highlight(content, languageHint: nil, limit: Self.highlightLimit),
-                      !Task.isCancelled, self.index == current, let textView = view.documentView as? NSTextView else { return }
-                CodeTextView.apply(highlight, to: textView)
-                self.appearance = textView.observe(\.effectiveAppearance) { textView, _ in
-                    MainActor.assumeIsolated { CodeTextView.apply(highlight, to: textView) }
+            displayText(content, language: nil)
+        }
+    }
+    private func displayText(_ text: String, language: String?) {
+        let view = CodeTextView.make(text: text, editable: false)
+        setBody(view)
+        let current = index
+        loading = Task { [weak self, weak view] in
+            guard !Task.isCancelled,
+                  let highlight = await SyntaxHighlighter.detail.highlight(text, languageHint: language, limit: Self.highlightLimit),
+                  let self, !Task.isCancelled, self.index == current, let textView = view?.documentView as? NSTextView else { return }
+            CodeTextView.apply(highlight, to: textView)
+            self.appearance = textView.observe(\.effectiveAppearance) { textView, _ in
+                MainActor.assumeIsolated { CodeTextView.apply(highlight, to: textView) }
+            }
+        }
+    }
+    private func loadPage(_ source: QuickSwitcherPreview, zooming view: ImageScrollView?, cached: Item? = nil, direction: Int = 0) {
+        let current = index
+        let maxPixels = view == nil ? previewPixelSize(parent: window?.parent) : Int.max
+        loading = Task { [weak self, weak view] in
+            do {
+                let item: Item
+                if let cached { item = cached }
+                else { item = try await source.load(current, maxPixelSize: maxPixels) }
+                let settings = try await source.validate()
+                guard let self, !Task.isCancelled, self.index == current else { return }
+                if settings.excludeFromSharing { self.setSharing(excluded: true) }
+                self.loading = nil
+                if let view, case .image(let image, _) = item, image.size == view.image?.size {
+                    view.replaceResolution(image)
+                } else {
+                    self.displayItem(item)
+                    // 发生实际翻页后才按方向预取一张内嵌图片。外部文件随时可变，不预取。
+                    let next = current + direction
+                    if direction != 0, source.pages.indices.contains(next), case .image = source.pages[next] {
+                        self.prefetch = Task(priority: .utility) { [weak self] in
+                            guard let adjacent = try? await source.load(next, maxPixelSize: maxPixels),
+                                  case .image = adjacent, !Task.isCancelled, self?.index == current else { return }
+                            self?.neighbor = (next, adjacent)
+                        }
+                    }
                 }
+            } catch {
+                guard !Task.isCancelled else { return }
+                self?.close()
             }
         }
     }
@@ -334,8 +542,8 @@ extension ClipPreviewPresenting {
                                      label.widthAnchor.constraint(lessThanOrEqualTo: box.widthAnchor, constant: -40)])
         return box
     }
-    @objc private func previousItem() { index = max(0, index - 1); displayItem() }
-    @objc private func nextItem() { index = min(items.count - 1, index + 1); displayItem() }
+    @objc private func previousItem() { index = max(0, index - 1); displayItem(direction: -1) }
+    @objc private func nextItem() { index = min(itemCount - 1, index + 1); displayItem(direction: 1) }
     @objc func pinCurrentItem() {
         guard let id = currentClipID, let onPin else { return }
         onPin(id)
@@ -347,6 +555,19 @@ extension ClipPreviewPresenting {
         pinButton.isHidden = currentClipID == nil || onPin == nil
     }
     var pinButtonHiddenForTesting: Bool { pinButton.isHidden }
+    #if DEBUG
+    /// 只装载正文，不创建窗口、注册事件监听或调用系统展示端。
+    func displayForTesting(_ item: Item) -> NSView? {
+        source = nil; items = [item]; index = 0
+        displayItem(item)
+        return body.subviews.first
+    }
+    var hasContentForTesting: Bool {
+        !body.subviews.isEmpty || !caption.stringValue.isEmpty || !info.stringValue.isEmpty ||
+        appearance != nil || imageView != nil || quickLook != nil || source != nil || !items.isEmpty ||
+        loading != nil || prefetch != nil || neighbor != nil
+    }
+    #endif
     /// Space/Esc/关闭按钮统一走owner的关闭，文本视图获得焦点时也不吞掉Space，by AI.Coding。
     final class PreviewWindow: NSPanel {
         var onDismiss: () -> Void = {}
@@ -394,9 +615,17 @@ extension ClipPreviewPresenting {
 @MainActor final class ImageScrollView: NSScrollView {
     private let imageView = NSImageView()
     private var fitting = true
+    var onZoom: (() -> Void)?
+    private var replacing = false
+    func replaceResolution(_ original: NSImage) {
+        replacing = true
+        image = original
+        replacing = false
+    }
     var image: NSImage? {
         didSet {
             imageView.image = image
+            guard !replacing else { return }
             imageView.frame = NSRect(origin: .zero, size: image?.size ?? .zero)
             fitting = true; fit()
         }
@@ -412,7 +641,11 @@ extension ClipPreviewPresenting {
     }
     required init?(coder: NSCoder) { nil }
     override func setFrameSize(_ newSize: NSSize) { super.setFrameSize(newSize); if fitting { fit() } }
-    override func magnify(with event: NSEvent) { fitting = false; super.magnify(with: event) }
+    override func magnify(with event: NSEvent) {
+        fitting = false
+        super.magnify(with: event)
+        if magnification > fitScale { onZoom?() }
+    }
     private var fitScale: CGFloat {
         guard let size = image?.size, size.width > 0, size.height > 0, bounds.width > 0, bounds.height > 0 else { return 1 }
         return min(1, bounds.width / size.width, bounds.height / size.height)
@@ -420,7 +653,7 @@ extension ClipPreviewPresenting {
     private func fit() { magnification = fitScale }
     @objc private func toggleZoom() {
         fitting.toggle()
-        if fitting || abs(fitScale - 1) < 0.01 { fitting = true; fit() } else { magnification = 1 }
+        if fitting || abs(fitScale - 1) < 0.01 { fitting = true; fit() } else { magnification = 1; onZoom?() }
     }
     private final class CenteringClipView: NSClipView {
         override func constrainBoundsRect(_ proposed: NSRect) -> NSRect {

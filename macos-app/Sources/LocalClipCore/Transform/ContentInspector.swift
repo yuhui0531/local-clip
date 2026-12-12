@@ -405,8 +405,10 @@ public enum ContentInspector {
     static func jwtInspection(_ value: String, now: Date) -> Inspection? {
         guard let parts = jwtParts(value, complete: true), let header = base64urlData(parts[0]), let payload = base64urlData(parts[1]),
               let claims = try? JSONSerialization.jsonObject(with: payload) as? [String: Any] else { return nil }
-        var rows: [Inspection.Row] = [.init("Header", TextTransform.reflowJSON(String(decoding: header, as: UTF8.self), pretty: true), block: true),
-                                      .init("Payload", TextTransform.reflowJSON(String(decoding: payload, as: UTF8.self), pretty: true), block: true)]
+        // 解码后仍受格式化输出预算约束，过大时放弃整个检查器而非截断内容。
+        guard let headerText = try? TextTransform.reflowJSON(String(decoding: header, as: UTF8.self), pretty: true),
+              let payloadText = try? TextTransform.reflowJSON(String(decoding: payload, as: UTF8.self), pretty: true) else { return nil }
+        var rows: [Inspection.Row] = [.init("Header", headerText, block: true), .init("Payload", payloadText, block: true)]
         let local = DateFormatter(); local.locale = Locale(identifier: "en_US_POSIX"); local.timeZone = .current; local.dateFormat = "yyyy-MM-dd HH:mm:ss"
         for (key, label) in [("iat", "签发"), ("nbf", "生效"), ("exp", "过期")] {
             guard let seconds = (claims[key] as? NSNumber)?.doubleValue else { continue }

@@ -21,13 +21,14 @@ enum AppSurface: Hashable { case cards, settings, manager }
     /// 主界面释放时兜底清除所有草稿持有者。
     func removeAll(_ surface: AppSurface) { drafts = drafts.filter { $0.value.0 != surface } }
     /// 未修改的输入不阻止窗口切换。
-    func hasChanges(_ surface: AppSurface) -> Bool { drafts.values.contains { $0.0 == surface && $0.1.dirty() } }
+    func hasChanges(_ surface: AppSurface? = nil) -> Bool { drafts.values.contains { (surface == nil || $0.0 == surface) && $0.1.dirty() } }
     /// 一次确认只保护原请求，期间的新请求直接拒绝；保存失败保留原界面。
-    func resolve(_ surface: AppSurface, choose: (String) async -> Choice) async -> Bool {
+    func resolve(_ surface: AppSurface?, choose: (String) async -> Choice) async -> Bool {
         guard !resolving else { return false }
         resolving = true
         defer { resolving = false }
-        let pending = drafts.values.filter { $0.0 == surface && $0.1.dirty() }.map(\.1)
+        // 退出时统一确认所有草稿，避免分别放弃其中一份后又取消退出。
+        let pending = drafts.values.filter { (surface == nil || $0.0 == surface) && $0.1.dirty() }.map(\.1)
         guard !pending.isEmpty else { return true }
         switch await choose(pending.map(\.title).joined(separator: "、")) {
         case .cancel: return false

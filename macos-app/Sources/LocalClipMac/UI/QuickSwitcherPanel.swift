@@ -25,6 +25,7 @@ struct QuickSwitcherPlacement: Equatable {
 enum QuickSwitcherPositioner {
     static let margin: CGFloat = 8
     static let gap: CGFloat = 6
+    static let preferredMinimumPreview = NSSize(width: 360, height: 260)
 
     static func place(panelSize: NSSize,
                       caretRect: NSRect?,
@@ -59,6 +60,30 @@ enum QuickSwitcherPositioner {
         )
         let frame = clampedFrame(origin: centeredOrigin, size: size, in: fallbackVisible)
         return QuickSwitcherPlacement(frame: frame, source: .screenCenter)
+    }
+
+    /// 尽量将大预览放到列表旁，保留鼠标在列表行之间移动的空间。
+    static func previewFrame(beside panel: NSRect, in screen: NSRect) -> NSRect {
+        let bounds = screen.insetBy(dx: margin, dy: margin)
+        guard !bounds.isEmpty else { return .zero }
+        let right = bounds.maxX - panel.maxX - gap
+        let left = panel.minX - bounds.minX - gap
+        let above = bounds.maxY - panel.maxY - gap
+        let below = panel.minY - bounds.minY - gap
+        let width = min(760, bounds.width)
+        let height = min(560, bounds.height)
+        let w = max(0, min(width, max(left, right)))
+        let h = max(0, min(height, max(above, below)))
+        // 首选左右，其次上下。四面都放不下常规尺寸时取面积较大的一侧，不覆盖列表。
+        if w >= preferredMinimumPreview.width || (h < preferredMinimumPreview.height && w * height >= width * h) {
+            guard w > 0 else { return .zero }
+            let x = right >= left ? panel.maxX + gap : panel.minX - gap - w
+            let y = min(max(panel.midY - height / 2, bounds.minY), bounds.maxY - height)
+            return NSRect(x: x, y: y, width: w, height: height)
+        }
+        let y = above >= below ? bounds.maxY - h : bounds.minY
+        let x = min(max(panel.midX - width / 2, bounds.minX), bounds.maxX - width)
+        return NSRect(x: x, y: y, width: width, height: h)
     }
 
     private static func validCaretRect(_ rect: NSRect?) -> NSRect? {
@@ -125,6 +150,7 @@ enum QuickSwitcherPositioner {
         isOpaque = false
         backgroundColor = .clear
         hasShadow = true
+        acceptsMouseMovedEvents = true
         isMovable = false
         isMovableByWindowBackground = false
         isReleasedWhenClosed = false
@@ -145,6 +171,7 @@ enum QuickSwitcherPositioner {
     @Published var confirmOnModifierRelease = true
     @Published var targetName = ""
     @Published var shortcutLabel = ""
+    @Published var previewID: ClipID?
 
     var items: [ClipSummary] { listState.current.items }
     var selectedID: ClipID? { listState.current.selectedID }
@@ -206,6 +233,7 @@ struct QuickSwitcherView: View {
                         highlighted: isHighlighted,
                         pickOrder: pickOrder,
                         thumbnail: state.hideContents ? nil : images.thumbnails[item.id],
+                        onHoverChange: { onHover(item.id, $0) },
                         hidden: state.hideContents
                     ) {
                         let event = NSApp.currentEvent
@@ -213,12 +241,11 @@ struct QuickSwitcherView: View {
                         let clickCount = event?.clickCount ?? 1
                         onRowClick(item.id, flags, clickCount)
                     }
-                    .onHover { onHover(item.id, $0) }
                 }
             }
 
             HStack(spacing: LCStyle.Spacing.xs) {
-                Text(footerHint(pickedCount: pickedCount))
+                Text(footerHint(pickedCount: pickedCount, snapshot: snapshot.items, selected: snapshot.selectedID))
                     .font(.system(size: LCStyle.FontSize.caption))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
@@ -234,7 +261,7 @@ struct QuickSwitcherView: View {
         .padding(1)
     }
 
-    private func footerHint(pickedCount: Int) -> String {
+    private func footerHint(pickedCount: Int, snapshot: [ClipSummary], selected: ClipID?) -> String {
         if pickedCount >= 2 {
             return state.confirmOnModifierRelease
                 ? "松开修饰键合并粘贴 \(pickedCount) 项 · 点选调整 · Esc 取消"
@@ -245,9 +272,14 @@ struct QuickSwitcherView: View {
                 ? "松开修饰键粘贴已选 1 项 · 点选追加 · Esc 取消"
                 : "↩ 粘贴已选 1 项 · ⌘点选追加 · Esc 取消"
         }
-        return state.confirmOnModifierRelease
-            ? "再按下一项 · ⇧上一项 · 1–9 直选 · 空格预览 · 松开粘贴"
-            : "↑/↓ 或 1–9 选择 · 空格预览 · ↩ 粘贴 · Esc 取消"
+        let action = state.confirmOnModifierRelease ? "松开粘贴" : "↩ 粘贴"
+        guard let index = snapshot.firstIndex(where: { $0.id == selected }) else { return "请选择一项 · Esc 取消" }
+        let prefix = "\(action)第 \(index + 1) 项"
+        if let preview = state.previewID, preview != selected,
+           let page = snapshot.firstIndex(where: { $0.id == preview }) {
+            return "\(prefix) · 正在预览第 \(page + 1) 项 · Esc 取消"
+        }
+        return "\(prefix) · 1–9 直选 · 空格预览 · Esc 取消"
     }
 }
 
@@ -258,6 +290,7 @@ private struct QuickSwitcherRow: View {
     let highlighted: Bool
     let pickOrder: Int?
     let thumbnail: NSImage?
+    let onHoverChange: (Bool) -> Void
     let hidden: Bool
     let onAction: () -> Void
 
@@ -384,7 +417,12 @@ private struct QuickSwitcherRow: View {
             .contentShape(RoundedRectangle(cornerRadius: LCStyle.Radius.control + 2, style: .continuous))
         }
         .buttonStyle(.plain)
-        .onHover { hovering = $0 }
+        .background {
+            SwitcherRowTracking { entered in
+                hovering = entered
+                onHoverChange(entered)
+            }
+        }
         .accessibilityLabel(accessibilityText)
         .accessibilityAddTraits(highlighted || pickOrder != nil ? [.isSelected] : [])
         .accessibilityValue(hidden ? "" : pickOrder.map { "第 \($0) 个选中" } ?? "")
@@ -393,5 +431,33 @@ private struct QuickSwitcherRow: View {
     private var rowBackground: Color {
         if highlighted { return Color.accentColor.opacity(0.12) }
         return hovering ? Color.primary.opacity(0.05) : Color.clear
+    }
+}
+
+
+/// 非激活面板中也监听整行的进出事件；透明跟踪视图不拦截点击。
+struct SwitcherRowTracking: NSViewRepresentable {
+    var changed: (Bool) -> Void
+
+    func makeNSView(context: Context) -> TrackingView { TrackingView() }
+    func updateNSView(_ view: TrackingView, context: Context) { view.changed = changed }
+
+    final class TrackingView: NSView {
+        var changed: ((Bool) -> Void)?
+        private var area: NSTrackingArea?
+
+        override func updateTrackingAreas() {
+            super.updateTrackingAreas()
+            if area == nil {
+                let tracking = NSTrackingArea(rect: .zero, options: [.activeAlways, .inVisibleRect, .mouseEnteredAndExited],
+                                              owner: self, userInfo: nil)
+                addTrackingArea(tracking)
+                area = tracking
+            }
+        }
+
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+        override func mouseEntered(with event: NSEvent) { changed?(true) }
+        override func mouseExited(with event: NSEvent) { changed?(false) }
     }
 }

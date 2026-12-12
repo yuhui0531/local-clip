@@ -16,7 +16,7 @@ import LocalClipCore
         let file = root.appendingPathComponent(kind.contains("code") || kind.contains("directory") ? "sample.swift" : "sample." + kind)
         if kind == "swift-directory" { try FileManager.default.createDirectory(at: file, withIntermediateDirectories: true) }
         else if kind != "missing-code-nontext" { try Data("original".utf8).write(to: file) }
-        var settings = SettingsSnapshot(); settings.smartCodeFilePaste = true
+        var settings = SettingsSnapshot(); settings.smartCodeFilePaste = true; settings.smartPasteEditorBundleIDs = ["local.target"]
         let store = try HistoryStore(location: root.appendingPathComponent("store"), initialSettings: settings)
         let original = ClipboardPayload([.init([.init(SupportedType.fileURL, Data(file.absoluteString.utf8))])])
         guard case .inserted(let id) = try await store.ingest(.init(payload: original), at: SystemClock().now()) else { Issue.record("fixture"); return }
@@ -80,7 +80,7 @@ import LocalClipCore
         defer { try? FileManager.default.removeItem(at: root) }
         let file = root.appendingPathComponent("test.swift"); try Data("let value = 42".utf8).write(to: file)
         let clock = CommentClock()
-        var settings = SettingsSnapshot(); settings.smartCodeFilePaste = true; settings.retentionDays = 1
+        var settings = SettingsSnapshot(); settings.smartCodeFilePaste = true; settings.smartPasteEditorBundleIDs = ["local.target"]; settings.retentionDays = 1
         let store = try HistoryStore(location: root.appendingPathComponent("store"), clock: clock, initialSettings: settings)
         let original = ClipboardPayload([.init([.init(SupportedType.fileURL, Data(file.absoluteString.utf8))])])
         guard case .inserted(let id) = try await store.ingest(.init(payload: original), at: clock.now()) else { Issue.record("fixture"); return }

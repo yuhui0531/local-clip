@@ -5,7 +5,6 @@ import LocalClipCore
 struct SmartPastePlan {
     let target: TargetToken
     let targetKind: PasteTargetKind
-    let editorOptInBundleID: String?
     let contents: CodeFileContents
     let originalPayload: ClipboardPayload
     let originalFingerprint: String
@@ -15,7 +14,7 @@ struct SmartPastePlan {
     func revalidate(settings: SettingsSnapshot, targetIsSame: Bool, targetIdentityReady: Bool,
                     fileIdentityCurrent: Bool, clipboardUnchanged: Bool) -> Bool {
         guard case .text = targetKind else { return false }
-        let editorStillAuthorized = editorOptInBundleID.map { settings.smartPasteEditorBundleIDs.contains($0) } ?? true
+        let editorStillAuthorized = !target.bundleID.isEmpty && settings.smartPasteEditorBundleIDs.contains(target.bundleID)
         return settings.smartCodeFilePaste && editorStillAuthorized && targetIsSame && targetIdentityReady && fileIdentityCurrent && clipboardUnchanged
     }
 }
@@ -23,6 +22,8 @@ struct SmartPastePlan {
 @MainActor public final class PasteCoordinator {
     /// 权限回退原因供状态层准确识别，不能按文案片段误清除其他错误，by AI.Coding。
     static let permissionFallbackReason = "请授予当前LocalClip辅助功能权限，之后在目标应用重新打开历史"
+    static let changedContentReason = "内容已修改，请重新选择"
+    static let missingContentReason = "内容已删除或到期，请重新选择"
     /// 读取当前进程真实权限；状态刷新不触发授权引导或补发粘贴。
     var pastePermissionGranted: Bool { applications.permitted }
     private let board: any PasteboardClient
@@ -31,7 +32,11 @@ struct SmartPastePlan {
     private let capture: CaptureCoordinator
     private let clock: any ClipClock
     private let finder = FinderFileService()
-    private var performing = false
+    private(set) var isPerforming = false
+    #if DEBUG
+    var codeReadForTesting: (() async throws -> Void)?
+    var outputPreparedForTesting: (() async throws -> Void)?
+    #endif
     public private(set) var smartPasteNotice: String?
     /// 参数为是否淡出；粘贴与队列触发的关闭立即隐藏，by AI.Coding。
     public var closePanel: ((Bool) -> Void)?
@@ -41,15 +46,19 @@ struct SmartPastePlan {
         self.board = board; self.applications = applications; self.store = store; self.capture = capture; self.clock = clock
     }
     /// 输出格式与操作动作正交；写失败或剪贴板变更不虚报已复制。
-    public func perform(_ request: PasteRequest, copyFilesToFinder: Bool = false) async -> PasteResult {
-        guard !performing else { return .failed("正在处理，请稍后") }
-        performing = true; smartPasteNotice = nil; defer { performing = false }
+    public func perform(_ request: PasteRequest, copyFilesToFinder: Bool = false,
+                        expectedFingerprints: [ClipID: String] = [:],
+                        isCurrent: @MainActor () -> Bool = { true }) async -> PasteResult {
+        guard !isPerforming else { return .failed("正在处理，请稍后") }
+        isPerforming = true; smartPasteNotice = nil; defer { isPerforming = false }
+        let session = pasteSession(for: request.target)
         do {
             try Task.checkCancellation()
             let initialCount = board.changeCount
             var records: [ClipboardPayload] = []
             do {
-                try await OutputBudget.preflight(request.ids, store: store, at: clock.now(), transform: request.transform != nil)
+                try await OutputBudget.preflight(request.ids, store: store, at: clock.now(), transform: request.transform != nil,
+                                                 expectedFingerprints: expectedFingerprints)
                 for id in request.ids {
                     try Task.checkCancellation()
                     records.append(try await store.loadPayload(id: id, at: clock.now()))
@@ -63,7 +72,14 @@ struct SmartPastePlan {
             // 转换不与代码文件智能粘贴叠加；先按纯文本合并再转换，在关闭面板前完成，失败时面板保持打开，by AI.Coding。
             if request.transform != nil, records.contains(where: \.hasFileReferences) { return .failed("文件记录无法转换") }
             let smartFiles = request.transform == nil && request.join == .newline && settings.smartCodeFilePaste && !records.isEmpty && records.allSatisfy { $0.fileURLs != nil }
-            let worker = Task.detached { try OutputComposer.combine(records, format: request.transform != nil ? .plainText : smartFiles ? .original : request.format, join: request.join) }
+            let worker = Task.detached {
+                // 文本和链接可原地编辑，核对实际字节可防止编辑后又改回。图片和文件引用无需重复哈希。
+                for (id, payload) in zip(request.ids, records) {
+                    if let expected = expectedFingerprints[id], payload.kind == .text || payload.kind == .url,
+                       payload.fingerprint != expected { throw StoreError.stalePreview }
+                }
+                return try OutputComposer.combine(records, format: request.transform != nil ? .plainText : smartFiles ? .original : request.format, join: request.join)
+            }
             let combined = try await withTaskCancellationHandler { try await worker.value } onCancel: { worker.cancel() }
             let raw: ClipboardPayload
             if let transform = request.transform {
@@ -72,7 +88,7 @@ struct SmartPastePlan {
                 raw = try await Task.detached { try OutputComposer.transform(combined, transform, language: language) }.value
             } else { raw = combined }
             let smartPasteEligible = smartFiles && request.action == .directPaste && !copyFilesToFinder
-                && applications.permitted && request.target != nil
+                && session.permitted && request.target.map { !$0.bundleID.isEmpty && settings.smartPasteEditorBundleIDs.contains($0.bundleID) } == true
             var fileIdentity: Result<CodeFileReader.IdentitySnapshot, CodeFileReadError>?
             if smartPasteEligible, let urls = raw.fileURLs {
                 do { fileIdentity = .success(try await Task.detached { try CodeFileReader.identitySnapshot(urls) }.value) }
@@ -80,24 +96,42 @@ struct SmartPastePlan {
                 catch { fileIdentity = .failure(.unavailable) }
             }
             let fingerprint = await Task.detached { raw.fingerprint }.value
+            #if DEBUG
+            try await outputPreparedForTesting?()
+            #endif
             return try await writeAndSend(raw, fingerprint: fingerprint, request: request, expectedChangeCount: initialCount,
+                                          applications: session, expectedFingerprints: expectedFingerprints,
                                           copyFilesToFinder: copyFilesToFinder, fileIdentity: fileIdentity,
-                                          started: settings.timingEnabled ? started : nil)
+                                          started: settings.timingEnabled ? started : nil, isCurrent: isCurrent)
         } catch is OutputBudget { return .failed(OutputBudget.message) }
         catch let error as TransformError { return .failed(error.message) }
         catch StoreError.corruptPayload { return .failed(request.transform != nil ? "所选内容包含无文本项目，无法转换" : request.join != .newline ? "所选内容包含无文本项目，无法合并" : "所选内容包含无文本项目，不能纯文本输出；请使用原格式") }
-        catch StoreError.notFound { return .failed("内容已删除或到期，请重新选择") }
+        catch StoreError.notFound { return .failed(Self.missingContentReason) }
+        catch StoreError.stalePreview { return .failed(Self.changedContentReason) }
         catch { return .failed("复制失败，请重试") }
+    }
+    private func pasteSession(for target: TargetToken?) -> any ApplicationClient {
+        guard let target, let provider = applications as? any PasteSessionProviding else { return applications }
+        return provider.pasteSession(for: target)
+    }
+    private func revalidate(_ ids: [ClipID], expectedFingerprints: [ClipID: String]) async throws {
+        for id in ids {
+            let metadata = try await store.metadata(id: id, at: clock.now())
+            if let expected = expectedFingerprints[id], metadata.summary.outputFingerprint != expected { throw StoreError.stalePreview }
+        }
     }
     /// 历史载荷与已识别文字共用写入、焦点恢复及发送前的收据核对，by AI.Coding。
     private func writeAndSend(_ raw: ClipboardPayload, fingerprint originalFingerprint: String, request: PasteRequest,
-                              expectedChangeCount: Int, copyFilesToFinder: Bool = false,
+                              expectedChangeCount: Int, applications: any ApplicationClient, expectedFingerprints: [ClipID: String] = [:],
+                              copyFilesToFinder: Bool = false,
                               fileIdentity: Result<CodeFileReader.IdentitySnapshot, CodeFileReadError>? = nil,
-                              started: ContinuousClock.Instant? = nil) async throws -> PasteResult {
+                              started: ContinuousClock.Instant? = nil,
+                              isCurrent: @MainActor () -> Bool = { true }) async throws -> PasteResult {
         var converted = false
         var smartPlan: SmartPastePlan?
         // 计算期间删除/到期时不允许恢复。取值再次验证，UI不直接触碰存储。
-        for id in request.ids { _ = try await store.metadata(id: id, at: clock.now()) }
+        try await revalidate(request.ids, expectedFingerprints: expectedFingerprints)
+        guard isCurrent() else { return .failed("查询已变化，请重新选择") }
         guard board.changeCount == expectedChangeCount else { return .failed("剪贴板已变化，请重新选择") }
         try Task.checkCancellation()
         var receipt = board.write(raw, fingerprint: originalFingerprint); capture.recordOwnWrite(receipt)
@@ -115,7 +149,7 @@ struct SmartPastePlan {
         if let started { StageTiming.record("output_write", since: started, count: raw.items.count) }
         guard receipt.successful else { return .failed("复制失败，请重试") }
         if copyFilesToFinder, let sources = raw.fileURLs {
-            return await copyFiles(sources, request: request, receipt: receipt)
+            return await copyFiles(sources, request: request, receipt: receipt, expectedFingerprints: expectedFingerprints)
         }
         if request.action == .copy { return board.matches(receipt) ? .copied : .failed("剪贴板已变化，请重新选择") }
         // 权限失败留在面板显示原因，不能先关闭面板让用户以为粘贴无响应。
@@ -159,33 +193,38 @@ struct SmartPastePlan {
             try await Task.sleep(for: .milliseconds(20))
         }
         guard focusReady else { return safeFallback((applications.pasteFailureReason ?? "原目标焦点未恢复") + "，请手动粘贴") }
-        // 焦点恢复后只分类一次；后续异步边界只复查焦点身份与前台应用，by AI.Coding。
+        // 文件正文读取前、写入前和发送前分别核对名单和实时控件，不信任之前的文本角色。
+        func canConvert(_ settings: SettingsSnapshot) -> Bool {
+            settings.smartCodeFilePaste && settings.smartPasteEditorBundleIDs.contains(target.bundleID)
+                && applications.permitted && applications.isFrontmost(target) && applications.isPasteFocusReady(target)
+                && applications.pasteTargetKind(target, smartPasteEditorBundleIDs: settings.smartPasteEditorBundleIDs) == .text
+        }
         let pasteSettings = try await store.settings()
-        if let fileIdentity, let urls = raw.fileURLs,
-           pasteSettings.smartCodeFilePaste,
-           case .text = applications.pasteTargetKind(target, smartPasteEditorBundleIDs: pasteSettings.smartPasteEditorBundleIDs) {
+        if let fileIdentity, let urls = raw.fileURLs, canConvert(pasteSettings), board.matches(receipt) {
             do {
                 let sourceIdentity = try fileIdentity.get()
                 if sourceIdentity.isCurrent() {
                     let contents = try await Task.detached(priority: .userInitiated) { try CodeFileReader.snapshot(urls) }.value
+                    #if DEBUG
+                    try await codeReadForTesting?()
+                    #endif
                     guard sourceIdentity.matches(contents) else { throw CodeFileReadError.changed }
                     let textPayload = self.textPayload(contents.text)
                     let textFingerprint = await Task.detached { textPayload.fingerprint }.value
                     let plan = SmartPastePlan(target: target, targetKind: .text,
-                                              editorOptInBundleID: pasteSettings.smartPasteEditorBundleIDs.contains(target.bundleID) ? target.bundleID : nil,
                                               contents: contents,
                                               originalPayload: raw, originalFingerprint: originalFingerprint,
                                               textPayload: textPayload, textFingerprint: textFingerprint)
                     smartPlan = plan
                     let currentFiles = await Task.detached { contents.isCurrent() && sourceIdentity.isCurrent() }.value
-                    for id in request.ids { _ = try await store.metadata(id: id, at: clock.now()) }
+                    try await revalidate(request.ids, expectedFingerprints: expectedFingerprints)
                     let currentSettings = try await store.settings()
                     guard board.matches(receipt) else { return .failed("剪贴板已变化，请重新选择") }
                     let currentTarget = applications.target()
                     let sameTarget = currentTarget.map { $0.pid == plan.target.pid && $0.bundleID == plan.target.bundleID && $0.launchedAt == plan.target.launchedAt } ?? false
                     let identityReady = applications.permitted && applications.isAlive(target) && applications.isFrontmost(target) && applications.isPasteFocusReady(target)
                     if !identityReady { return safeFallback("目标已变化，请确认输入位置后手动粘贴") }
-                    if plan.revalidate(settings: currentSettings, targetIsSame: sameTarget,
+                    if canConvert(currentSettings), plan.revalidate(settings: currentSettings, targetIsSame: sameTarget,
                                        targetIdentityReady: identityReady, fileIdentityCurrent: currentFiles,
                                        clipboardUnchanged: board.matches(receipt)) {
                         converted = true
@@ -199,13 +238,11 @@ struct SmartPastePlan {
                 // 普通非代码文件不是降级失败；候选代码的读取/大小错误仍提示。
                 if error != .unsupported { smartPasteNotice = error.message }
             }
-            catch is CancellationError { throw CancellationError() }
-            catch { smartPasteNotice = "已保留原文件：文件无法读取" }
         }
         do {
             // 焦点等待期间删除的记录不能重新发往目标，by AI.Coding。
             try Task.checkCancellation()
-            for id in request.ids { _ = try await store.metadata(id: id, at: clock.now()) }
+            try await revalidate(request.ids, expectedFingerprints: expectedFingerprints)
             if let plan = smartPlan, case .success(let sourceIdentity) = fileIdentity {
                 let currentFiles = await Task.detached { plan.contents.isCurrent() && sourceIdentity.isCurrent() }.value
                 let currentSettings = try await store.settings()
@@ -215,9 +252,9 @@ struct SmartPastePlan {
                 let sameTarget = currentTarget.map { $0.pid == plan.target.pid && $0.bundleID == plan.target.bundleID && $0.launchedAt == plan.target.launchedAt } ?? false
                 let identityReady = applications.permitted && applications.isAlive(target) && applications.isFrontmost(target) && applications.isPasteFocusReady(target)
                 if !identityReady { return safeFallback("目标已变化，请确认输入位置后手动粘贴") }
-                if !plan.revalidate(settings: currentSettings, targetIsSame: sameTarget,
+                if converted, !canConvert(currentSettings) || !plan.revalidate(settings: currentSettings, targetIsSame: sameTarget,
                                     targetIdentityReady: identityReady, fileIdentityCurrent: currentFiles,
-                                    clipboardUnchanged: board.matches(receipt)), converted {
+                                    clipboardUnchanged: board.matches(receipt)) {
                     guard restoreFiles() else { return .failed("剪贴板已变化或复制失败，请重新选择") }
                 }
             }
@@ -234,7 +271,7 @@ struct SmartPastePlan {
             if converted, board.matches(receipt) {
                 let valid = await Task { @MainActor in
                     do {
-                        for id in request.ids { _ = try await self.store.metadata(id: id, at: self.clock.now()) }
+                        try await self.revalidate(request.ids, expectedFingerprints: expectedFingerprints)
                         return true
                     } catch { return false }
                 }.value
@@ -248,13 +285,13 @@ struct SmartPastePlan {
     }
     /// 识别结果在发起时记住的剪贴板和目标上输出，by AI.Coding。
     public func pasteText(_ text: String, target: TargetToken?, expectedChangeCount: Int) async -> PasteResult {
-        guard !performing else { return .failed("正在处理，请稍后") }
-        performing = true; smartPasteNotice = nil; defer { performing = false }
+        guard !isPerforming else { return .failed("正在处理，请稍后") }
+        isPerforming = true; smartPasteNotice = nil; defer { isPerforming = false }
         let payload = textPayload(text)
         do {
             return try await writeAndSend(payload, fingerprint: payload.fingerprint,
                                           request: .init(ids: [], format: .plainText, action: .directPaste, target: target),
-                                          expectedChangeCount: expectedChangeCount)
+                                          expectedChangeCount: expectedChangeCount, applications: pasteSession(for: target))
         } catch { return .failed("粘贴失败，请重试") }
     }
     private func textPayload(_ text: String) -> ClipboardPayload {
@@ -270,7 +307,7 @@ struct SmartPastePlan {
         return receipt.successful ? .copied : .failed("复制失败，请重试")
     }
     /// Finder文件复制通过实际文件操作报告结果，不把Command-V发送当成复制完成。
-    private func copyFiles(_ sources: [URL], request: PasteRequest, receipt: WriteReceipt) async -> PasteResult {
+    private func copyFiles(_ sources: [URL], request: PasteRequest, receipt: WriteReceipt, expectedFingerprints: [ClipID: String]) async -> PasteResult {
         guard let target = request.target, target.bundleID == "com.apple.finder", applications.isAlive(target) else {
             return fallback("请打开Finder文件夹后重试", receipt: receipt)
         }
@@ -297,7 +334,8 @@ struct SmartPastePlan {
         guard applications.isAlive(target), applications.isFrontmost(target), board.matches(receipt) else {
             return fallback("目标或剪贴板已变化，请重新选择", receipt: receipt)
         }
-        do { for id in request.ids { _ = try await store.metadata(id: id, at: clock.now()) } }
+        do { try await revalidate(request.ids, expectedFingerprints: expectedFingerprints) }
+        catch StoreError.stalePreview { return .failed(Self.changedContentReason) }
         catch { return .failed("内容已删除或到期，未复制文件") }
         guard case .success(let current) = await finder.destination(), current == destination,
               applications.isFrontmost(target), board.matches(receipt) else {

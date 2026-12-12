@@ -59,7 +59,7 @@ import LocalClipCore
     func switchSurfaceForTesting(_ surface: AppSurface?) { requestSurface(surface) }
     #endif
     func configureSurfacesForTesting(_ history: HistoryViewModel, onSubmission: ((ContinuousClock.Instant) -> Void)? = nil) {
-        model = history; hiddenSurfaceTest = true
+        model = history; captureCoordinator = history.capture; hiddenSurfaceTest = true
         historySubmissionForTesting = onSubmission
         history.closePanel = { [weak self] animated in
             if animated { self?.requestSurface(nil) } else { self?.dismissHistory(animated: false) }
@@ -87,6 +87,7 @@ import LocalClipCore
     /// 独立快捷键唤出的快速切换浮层控制器，by AI.Coding。
     private var quickSwitcher: QuickSwitcherController?
     private var activatedObserver: NSObjectProtocol?
+    private var sleepObserver: NSObjectProtocol?
     private var wakeObserver: NSObjectProtocol?
     private var screenObserver: NSObjectProtocol?
     private var panelScreenID: NSNumber?
@@ -168,9 +169,13 @@ import LocalClipCore
             let sources = SourceApplicationObserver(changeCount: { access.count })
             sourceObserver = sources
             let board = MacPasteboardClient(access: access, inferFrontmostForEvents: true, observedSource: { sources.source(for: $0) })
+            // 缺省交由原生采集器优先使用事件；保留本机明确关闭的兼容设置。
             let useLocalEvents = CFPreferencesCopyValue("UsePasteboardChangeEvents" as CFString,
-                kCFPreferencesCurrentApplication, kCFPreferencesCurrentUser, kCFPreferencesCurrentHost) as? Bool ?? false
+                kCFPreferencesCurrentApplication, kCFPreferencesCurrentUser, kCFPreferencesCurrentHost) as? Bool
             let capture = CaptureCoordinator(board: board, store: store, preferChangeEvents: useLocalEvents)
+            if !Self.isolatedRun, UpdateInstaller.isUpdateLaunch {
+                capture.beforeMonitoring = { try await UpdateInstaller.confirmStartup() }
+            }
             captureCoordinator = capture
             // 前台暂停按实际区间收尾，不把展示用的来源推断当作可靠排除标记。
             sources.onDeactivate = { [weak capture] in capture?.applicationDidDeactivate($0) }
@@ -224,8 +229,8 @@ import LocalClipCore
                 onBeforePresent: { [weak self] in
                     if self?.panelPresented == true { self?.dismissHistory(animated: false) }
                 },
-                onPaste: { [weak self] ids, target, format in
-                    await self?.pasteFromQuickSwitcher(ids: ids, target: target, format: format) ?? .failed("应用尚未就绪")
+                onPaste: { [weak self] clips, target, format in
+                    await self?.pasteFromQuickSwitcher(clips: clips, target: target, format: format) ?? .failed("应用尚未就绪")
                 },
                 onFeedback: { [weak self] message, failed in self?.showPasteFeedback(message, failed: failed) }
             )
@@ -255,8 +260,7 @@ import LocalClipCore
                     startMaintenance(for: model)
                     // 上次进程崩溃遗留的已登记Finder复制暂存；后台执行，不阻塞回执与采集。
                     Task.detached(priority: .utility) { CopyStagingJournal.recover(copyJournal) }
-                    // 先确认真实存储恢复，再给安装器回执；权限引导可能等待用户，不能阻塞回执，by AI.Coding。
-                    if !Self.isolatedRun { UpdateInstaller.acknowledgeStartup(); UpdateChecker.shared.startupFinished() }
+                    if !Self.isolatedRun { UpdateChecker.shared.startupFinished() }
                     if !hotkeys.register(model.settings.shortcut) { model.message = "快捷键注册冲突，菜单栏仍可使用" }
                     if let quick = model.settings.quickSwitcherShortcut, !hotkeys.registerQuickSwitch(quick) {
                         model.message = "快速切换快捷键注册冲突，请在设置 › 粘贴中更换"
@@ -323,6 +327,8 @@ import LocalClipCore
     }
 
     private func handleStorageStartupFailure(_ error: any Error) {
+        // 更新启动失败时由仍持有会话锁的安装器处理回滚，不能在待还原的数据目录中重试。
+        if !Self.isolatedRun, UpdateInstaller.isUpdateLaunch { quitApplication(nil); return }
         switch promptToRetryStorage(error) {
         case .retry:
             // 结束本次模态调用后再进入启动流程，连续重试不叠加调用栈，by AI.Coding。
@@ -339,6 +345,8 @@ import LocalClipCore
             return "数据库版本与当前 LocalClip 不兼容。请使用支持该版本的 LocalClip。"
         case .corruptPayload:
             return "数据库完整性检查未通过。请检查或备份数据目录后重试。"
+        case .invalidSettings:
+            return "历史库中的设置无效，已停止采集和自动清理。请先备份整个数据目录，再修复设置或恢复已知正常的备份。"
         case .diskFull:
             return "磁盘空间不足，无法打开数据库。请释放磁盘空间后重试。"
         default:
@@ -461,12 +469,14 @@ import LocalClipCore
         // 参照应用菜单：关于与更新在最前，设置其次，状态与常用操作居中，退出最后；每项均配 SF Symbols，by AI.Coding。
         let about = menu.addItem(withTitle: "关于 LocalClip", action: #selector(showAbout), keyEquivalent: ""); about.target = self
         about.image = Self.statusMenuIcon("info.circle")
-        // 有新版本时更新项占据检查更新的位置，不额外加项，by AI.Coding。
+        // 即使已有待安装的版本，也允许手动检查是否已有更新的签名包。
         if let release = UpdateChecker.shared.available {
             let title = UpdateChecker.shared.phase == .ready ? "安装并重启 · \(release.version)…" : "更新 \(release.version)…"
             let update = menu.addItem(withTitle: title, action: #selector(openUpdate), keyEquivalent: ""); update.target = self
             update.image = Self.statusMenuIcon("arrow.down.circle")
-        } else {
+            update.isEnabled = !UpdateChecker.shared.checking && UpdateChecker.shared.phase != .installing
+        }
+        if UpdateChecker.shared.available == nil || UpdateChecker.shared.phase == .ready {
             let check = menu.addItem(withTitle: "", action: #selector(checkForUpdates), keyEquivalent: ""); check.target = self
             check.image = Self.statusMenuIcon("arrow.triangle.2.circlepath")
             updateCheckItem(check)
@@ -553,6 +563,11 @@ import LocalClipCore
                 switch updates.phase {
                 case .ready:
                     alert.messageText = "LocalClip \(release.version) 已下载"
+                    if let result = updates.manualResult {
+                        alert.informativeText = result
+                        alert.addButton(withTitle: "好")
+                        break
+                    }
                     alert.informativeText = "安装后自动重启，历史与设置会保留。"
                     alert.addButton(withTitle: "安装并重启"); alert.addButton(withTitle: "稍后")
                     primary = { Task { await updates.installAndRestart() } }
@@ -591,6 +606,11 @@ import LocalClipCore
     private var statusMenuTitle: String { "LocalClip · " + HistoryView.statusLabel(model?.capture.state ?? "准备中") }
     /// 暂停与继续入口复用统一菜单图标，状态更新不改变图标占位，by AI.Coding。
     private func updateCaptureItem(_ item: NSMenuItem) {
+        item.isEnabled = model != nil
+        guard model != nil else {
+            item.title = "正在准备监控…"; item.image = Self.statusMenuIcon("clock")
+            return
+        }
         let paused = model?.recordingPaused == true
         item.title = paused ? "开始监控" : "停止监控"
         item.image = Self.statusMenuIcon(paused ? "play.circle" : "pause.circle")
@@ -598,7 +618,7 @@ import LocalClipCore
     /// 队列快捷键在其他应用中按下：以当前前台应用为目标，先记住其焦点再粘贴；面板在前台时不粘贴到自身，by AI.Coding。
     /// retry：浮窗“重试当前项”；浮窗不激活，前台仍是用户的目标应用。
     private func pasteQueueNext(retry: Bool = false) {
-        guard let model else { return }
+        guard let model, model.pasteQueueActive, !model.pasteQueueBusy, !model.paste.isPerforming else { return }
         let target = applications.target()
         if let target { lastExternal = target; applications.rememberFocus(for: target) }
         model.pasteQueueNext(target: target, retry: retry)
@@ -607,23 +627,33 @@ import LocalClipCore
     /// 钉住卡片内复制：沿用统一输出与使用记录管线，by AI.Coding。
     private func copyPinnedClip(_ id: ClipID) async -> PasteResult {
         guard let model else { return .failed("应用尚未就绪") }
-        let result = await model.output(.init(ids: [id], format: model.settings.defaultFormat, action: .copy))
+        guard let fingerprint = pinnedClips?.summary(for: id)?.outputFingerprint else { return .failed("请等待卡片加载完成") }
+        let result = await model.output(.init(ids: [id], format: model.settings.defaultFormat, action: .copy),
+                                        expectedFingerprints: [id: fingerprint])
         model.notifyPasteResult(result, includeCopy: true)
         return result
     }
     /// 钉住卡片内粘贴：非激活浮窗不抢前台，粘贴前像队列一样重新记录当前前台应用与焦点，by AI.Coding。
     private func pastePinnedClip(_ id: ClipID) async -> PasteResult {
         guard let model else { return .failed("应用尚未就绪") }
+        guard !model.paste.isPerforming else { return .failed("正在粘贴，请稍后重试") }
         let target = applications.target()
         if let target { lastExternal = target; applications.rememberFocus(for: target) }
-        let result = await model.output(.init(ids: [id], format: model.settings.defaultFormat, action: .directPaste, target: target))
+        guard let fingerprint = pinnedClips?.summary(for: id)?.outputFingerprint else { return .failed("请等待卡片加载完成") }
+        let result = await model.output(.init(ids: [id], format: model.settings.defaultFormat, action: .directPaste, target: target),
+                                        expectedFingerprints: [id: fingerprint])
         model.notifyPasteResult(result, includeCopy: true)
         return result
     }
     /// 快速切换浮层粘贴：沿用统一输出与使用记录管线，多选时按点击顺序合并粘贴，by AI.Coding。
-    private func pasteFromQuickSwitcher(ids: [ClipID], target: TargetToken?, format: OutputFormat?) async -> PasteResult {
+    private func pasteFromQuickSwitcher(clips: [ClipSummary], target: TargetToken?, format: OutputFormat?) async -> PasteResult {
         guard let model else { return .failed("应用尚未就绪") }
-        let result = await model.output(.init(ids: ids, format: format ?? model.settings.defaultFormat, action: .directPaste, target: target, join: .newline))
+        var fingerprints: [ClipID: String] = [:]
+        for clip in clips { fingerprints[clip.id] = clip.outputFingerprint }
+        guard fingerprints.count == clips.count else { return .failed("记录已变化，请重新选择") }
+        let result = await model.output(.init(ids: clips.map(\.id), format: format ?? model.settings.defaultFormat,
+                                              action: .directPaste, target: target, join: .newline),
+                                        expectedFingerprints: fingerprints)
         model.notifyPasteResult(result, includeCopy: true)
         return result
     }
@@ -775,14 +805,27 @@ import LocalClipCore
         } else {
             hotkeys.unregisterQuickSwitch()
         }
-        // 已显示的队列浮窗、钉住卡片、快速切换浮层与历史面板同时生效，不等下一次更新，by AI.Coding。
-        Self.applySharing(model.settings.excludeFromSharing, to: [panel, queuePanel, managerWindow, quickSwitcher?.window] + (pinnedClips?.windows ?? []))
+        updateWindowSharing(model.settings.excludeFromSharing)
         pinnedClips?.applySettings(model.settings)
         quickSwitcher?.applySettings(model.settings)
         model.actualPanelHeight = model.settings.panelHeight; placePanel(to: panel?.screen)
     }
+    func updateWindowSharing(_ exclude: Bool) {
+        Self.applySharing(exclude, to: [panel, queuePanel, settingsWindow, managerWindow, feedbackPanel, quickSwitcher?.window] + (pinnedClips?.windows ?? []))
+    }
     static func applySharing(_ exclude: Bool, to windows: [NSWindow?]) {
-        for window in windows { window?.sharingType = exclude ? .none : .readOnly }
+        for window in windowFamily(windows) { window.sharingType = exclude ? .none : .readOnly }
+    }
+    private static func windowFamily(_ windows: [NSWindow?]) -> [NSWindow] {
+        var pending = windows.compactMap { $0 }, visited = Set<ObjectIdentifier>()
+        var result: [NSWindow] = []
+        while let window = pending.popLast() {
+            guard visited.insert(ObjectIdentifier(window)).inserted else { continue }
+            result.append(window)
+            pending.append(contentsOf: window.childWindows ?? [])
+            if let sheet = window.attachedSheet { pending.append(sheet) }
+        }
+        return result
     }
     /// 隐藏历史和其详情，不激活旧目标，也不改变系统剪贴板。
     private func dismissHistory(animated: Bool = true, resetSession: Bool = true, forPaste: Bool = false) {
@@ -883,7 +926,9 @@ import LocalClipCore
         return text.isEditable || text.selectedRange().length > 0
     }
     /// 所有退出入口共用系统终止请求，测试替换请求而不终止任何真实应用，by AI.Coding。
-    @objc func quitApplication(_ sender: Any?) { requestTermination() }
+    @objc func quitApplication(_ sender: Any?) {
+        if terminationTask == nil { requestTermination() }
+    }
     /// 面板快捷键入口不依赖隐藏的状态项，by AI.Coding。
     func handleQuitShortcut(_ event: NSEvent) -> Bool {
         let flags = event.modifierFlags.intersection([.command, .option, .control, .shift])
@@ -917,6 +962,7 @@ import LocalClipCore
     static func copiesRecordFromSearch(_ event: NSEvent, responder: NSResponder?, model: HistoryViewModel) -> Bool {
         guard event.modifierFlags.intersection([.command, .option, .control, .shift]) == [.command], event.keyCode == 8,
               isHistorySearchEditor(responder), (responder as? NSTextView)?.hasMarkedText() != true, model.selectedID != nil else { return false }
+        guard model.canActOnResults else { return true }
         model.perform(action: .copy); return true
     }
     /// 状态槽焦点提示的归类：搜索编辑器、结果响应者，其余控件不提示，by AI.Coding。
@@ -944,7 +990,7 @@ import LocalClipCore
         guard editor?.hasMarkedText() != true,
               editor?.isEditable != true || isHistorySearchEditor(responder) else { return false }
         // 搜索结果尚未更新时不对旧记录执行新开放的快捷键。
-        if isHistorySearchEditor(responder), model.historyBusy { return true }
+        guard model.canActOnResults else { return true }
         switch event.keyCode {
         case 5: model.jumpToHistory()
         case 31: model.openSelected()
@@ -1002,6 +1048,7 @@ import LocalClipCore
             feedback.isOpaque = false; feedback.backgroundColor = .clear; feedback.hasShadow = true
             feedback.isReleasedWhenClosed = false; feedback.hidesOnDeactivate = false; feedback.ignoresMouseEvents = true
             feedback.level = .statusBar; feedback.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
+            feedback.sharingType = model?.settings.excludeFromSharing == true ? .none : .readOnly
             feedbackPanel = feedback
         }
         let host = NSHostingView(rootView: PasteFeedbackView(message: message, failed: failed))
@@ -1038,7 +1085,7 @@ import LocalClipCore
 
     /// 已有确认不接受排队；草稿确认期间冻结原目标。普通动画则允许随时改向。
     private func requestSurface(_ destination: AppSurface?, reveal ids: [ClipID] = [], historyToggleBegan: ContinuousClock.Instant? = nil) {
-        guard let model, !model.surfaceEdits.resolving else { return }
+        guard let model, terminationTask == nil, !model.surfaceEdits.resolving else { return }
         let windows = [managerWindow, settingsWindow, panel].compactMap { $0 }
         let contentEditor = manager?.editor ?? (model.contentEditorPresented ? model.contentEditor : nil)
         let editingWindow = manager?.editor != nil ? managerWindow : panel
@@ -1067,22 +1114,11 @@ import LocalClipCore
         surfaceTask?.cancel()
         surfaceTask = Task { [weak self] in
             // 连续同步请求可能在任务开始前取消旧任务，旧任务连确认也不得发起。
-            guard let self, !Task.isCancelled, request == self.surfaceRequestID else { return }
+            guard let self, self.terminationTask == nil, !Task.isCancelled, request == self.surfaceRequestID else { return }
             if let origin, origin != destination {
                 let owner = editingSheet ?? self.window(for: origin)
-                let contentDraftID = UUID()
-                if let contentEditor {
-                    model.surfaceEdits.register(contentDraftID, surface: origin, draft: .init(title: "内容修改", dirty: { contentEditor.hasChanges }, save: {
-                        guard let saving = contentEditor.save(to: model.store) else { return false }
-                        let saved = await saving.value
-                        if saved {
-                            if self.manager?.editor === contentEditor { self.manager?.editor = nil }
-                            model.finishSavedContentEdit(contentEditor)
-                        }
-                        return saved
-                    }, discard: {}))
-                }
-                defer { model.surfaceEdits.remove(contentDraftID) }
+                let contentDraftID = self.registerEditor(contentEditor, in: origin, model: model)
+                defer { if let contentDraftID { model.surfaceEdits.remove(contentDraftID) } }
                 let sourceWindow = self.window(for: origin)
                 sourceWindow?.ignoresMouseEvents = true
                 let accepted = await model.surfaceEdits.resolve(origin) { title in
@@ -1102,11 +1138,31 @@ import LocalClipCore
             await self.prepareSurface(destination, reveal: ids, request: request, historyToggleBegan: historyToggleBegan)
         }
     }
+    private func registerEditor(_ editor: ClipContentEditorState?, in surface: AppSurface, model: HistoryViewModel) -> UUID? {
+        guard let editor else { return nil }
+        let id = UUID()
+        model.surfaceEdits.register(id, surface: surface, draft: .init(title: "内容修改", dirty: { editor.hasChanges }, save: {
+            guard let saving = editor.save(to: model.store), await saving.value else { return false }
+            if self.manager?.editor === editor { self.manager?.editor = nil }
+            model.finishSavedContentEdit(editor)
+            return true
+        }, discard: {}))
+        return id
+    }
     /// 未提交编辑的保存结果决定是否继续；取消后恢复原来的第一响应者。
-    private func confirmLeaving(_ title: String, owner: NSWindow, closing: Bool) async -> SurfaceEdits.Choice {
+    private func confirmLeaving(_ title: String, owner: NSWindow?, closing: Bool) async -> SurfaceEdits.Choice {
         #if DEBUG
         if let surfaceChoiceForTesting { return await surfaceChoiceForTesting(title) }
         #endif
+        guard let owner, owner.isVisible else {
+            guard presentsSurfaces, terminationTask != nil else { return .cancel }
+            let alert = NSAlert()
+            alert.window.sharingType = model?.settings.excludeFromSharing == true ? .none : .readOnly
+            alert.messageText = "\(title)尚未保存"
+            alert.addButton(withTitle: "保存并退出"); alert.addButton(withTitle: "放弃修改")
+            alert.addButton(withTitle: "取消退出").keyEquivalent = "\u{1b}"
+            switch alert.runModal() { case .alertFirstButtonReturn: return .save; case .alertSecondButtonReturn: return .discard; default: return .cancel }
+        }
         let responder = owner.firstResponder
         // 底栏面板不能承载系统Sheet：系统会为较高的确认框移动父窗，产生整条面板弹跳。
         if owner === panel {
@@ -1320,8 +1376,16 @@ import LocalClipCore
                 self.scheduleFocusDismissal(externalInteraction: true)
             }
         }
+        sleepObserver = NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.model?.capture.prepareForSleep() }
+        }
         wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor in guard let model = self?.model else { return }; model.capture.rebaseline(); model.capture.updatePolicy(model.settings); self?.pinnedClips?.revalidateExpirations(); await model.maintenance() }
+            MainActor.assumeIsolated {
+                guard let model = self?.model else { return }
+                model.capture.resumeAfterWake()
+                self?.pinnedClips?.revalidateExpirations()
+                Task { await model.maintenance() }
+            }
         }
     }
     /// 仅面板本地按键；Esc优先关闭，其余组合输入交给输入法，不使用全局监听。
@@ -1338,6 +1402,7 @@ import LocalClipCore
             // 本地Cmd-Q先于历史/IME分支，也适用于只有设置窗口或菜单图标隐藏时，by AI.Coding。
             if self.handleQuitShortcut(event) { return nil }
             if let eventWindow = event.window, eventWindow.ignoresMouseEvents { return nil }
+            if self.terminationTask != nil { return event }
             // 子确认窗自行处理Return/Esc/Tab，不能落入卡片重命名或内容编辑的快捷键分支。
             if event.window is SurfaceConfirmation.Panel { return event }
             // 钉住的悬浮卡片与快速切换浮层各自独立处理本地按键，不由历史面板劫持，by AI.Coding。
@@ -1428,13 +1493,17 @@ import LocalClipCore
             // Tab/Shift-Tab和已聚焦控件的激活键交给原生焦点链，避免Space误开预览、Return误粘贴。
             if event.keyCode == 48 { return event }
             if Self.preservesFocusedControlKeys(event, firstResponder: panel.firstResponder, resultsResponder: panel) { return event }
-            if flags == [.shift], [UInt16(36),76].contains(event.keyCode) { model.perform(.plainText, action: .directPaste); return nil }
+            if flags == [.shift], [UInt16(36),76].contains(event.keyCode) {
+                if model.canActOnResults { model.perform(.plainText, action: .directPaste) }
+                return nil
+            }
             let carbon = Self.carbonModifiers(flags)
             if carbon == model.settings.boardModifiers {
                 if event.keyCode == 123 || event.keyCode == 124 { model.switchBoard(event.keyCode == 123 ? -1 : 1); return nil }
                 if event.keyCode == 45 { model.editCategory(); return nil }
             }
             if carbon == model.settings.quickModifiers, let number = [UInt16(18),19,20,21,23,22,26,28,25].firstIndex(of: event.keyCode), model.items.indices.contains(number) {
+                guard model.canActOnResults else { return nil }
                 model.select(model.items[number].id); model.perform(action: .directPaste); return nil
             }
             // ⌘, 是macOS打开设置的通用快捷键，面板内同样生效，by AI.Coding。
@@ -1446,8 +1515,8 @@ import LocalClipCore
             if Self.handleRecordCommand(event, responder: panel.firstResponder, model: model) { return nil }
             if flags == [.command] && !editing {
                 switch event.keyCode {
-                case 0: model.selectAllResults(); return nil
-                case 8: model.perform(action: .copy); return nil
+                case 0: if model.canActOnResults { model.selectAllResults() }; return nil
+                case 8: if model.canActOnResults { model.perform(action: .copy) }; return nil
                 case 6: model.undoDeletion(); return nil
                 default: return event
                 }
@@ -1458,7 +1527,7 @@ import LocalClipCore
                 model.focusSearchSynchronously(); return event
             }
             if !editing {
-                if event.keyCode == 49 { model.toggleQuickLook(); return nil }
+                if event.keyCode == 49 { if model.canActOnResults { model.toggleQuickLook() }; return nil }
                 if event.keyCode == 115 || event.keyCode == 119 { model.edgeSelection(event.keyCode == 119, extend: flags.contains(.shift)); return nil }
                 if flags.contains(.shift), [UInt16(123),124,125,126].contains(event.keyCode) { model.extendNavigation([UInt16(123),126].contains(event.keyCode) ? -1 : 1); return nil }
             }
@@ -1466,11 +1535,11 @@ import LocalClipCore
                 // 搜索框即使为空也只处理文字编辑；切到结果区后才允许删除历史。
                 if editing { return event }
                 // 隐藏内容时不盲删不可见记录，普通复制/粘贴契约保持，by AI.Coding。
-                guard !event.isARepeat, model.canDisplayContents else { return nil }
+                guard !event.isARepeat, model.canDisplayContents, model.canActOnResults else { return nil }
                 model.deleteSelected(); return nil
             }
             switch event.keyCode {
-            case 36, 76: if editing { model.focusResults?() } else { model.perform() }; return nil
+            case 36, 76: if editing { model.focusResults?() } else if model.canActOnResults { model.perform() }; return nil
             case 125, 126:
                 let delta = event.keyCode == 125 ? 1 : -1
                 if flags.isEmpty, Self.isHistorySearchEditor(panel.firstResponder) { model.navigateFromSearch(delta) }
@@ -1484,15 +1553,54 @@ import LocalClipCore
         }
     }
     public func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        decideTermination { sender.reply(toApplicationShouldTerminate: $0) }
+    }
+
+    /// 菜单、系统接替和更新安装均由 AppKit 进入此处。异步确认期间只保留首次退出请求的回执。
+    func decideTermination(reply: @escaping (Bool) -> Void) -> NSApplication.TerminateReply {
         if terminationTask != nil { return .terminateLater }
-        guard let capture = captureCoordinator, capture.hasPendingWork else { return .terminateNow }
+        guard model?.surfaceEdits.resolving != true, model?.surfaceOperationPending != true,
+              model?.contentEditor?.saving != true, manager?.surfaceOperationPending != true,
+              model?.confirmingChange != true, surfaceConfirmation == nil else {
+            relaunchRequested = false
+            return .terminateCancel
+        }
+        let hasDrafts = model?.surfaceEdits.hasChanges() == true || model?.contentEditor?.hasChanges == true ||
+            manager?.editor?.hasChanges == true
+        guard hasDrafts || captureCoordinator?.hasPendingWork == true else { return .terminateNow }
         terminationTask = Task {
-            await capture.drainForTermination {
-                terminationTask = nil
-                sender.reply(toApplicationShouldTerminate: true)
+            // 确认、保存和采集收尾之间不再允许改动已核对的草稿。新确认窗自行接收输入。
+            let owners = Self.windowFamily([panel, managerWindow, settingsWindow]).map { ($0, $0.ignoresMouseEvents) }
+            owners.forEach { $0.0.ignoresMouseEvents = true }
+            @MainActor func finish(_ accepted: Bool) {
+                owners.forEach { $0.0.ignoresMouseEvents = $0.1 }
+                if !accepted { self.relaunchRequested = false }
+                self.terminationTask = nil
+                reply(accepted)
+            }
+            guard await resolveTerminationDrafts() else { finish(false); return }
+            if let capture = captureCoordinator, capture.hasPendingWork {
+                await capture.drainForTermination { finish(true) }
+            } else {
+                finish(true)
             }
         }
         return .terminateLater
+    }
+
+    private func resolveTerminationDrafts() async -> Bool {
+        guard let model else { return true }
+        // 内容编辑可在面板失焦时暂时隐藏，退出仍须覆盖这份草稿。
+        let registrations = [registerEditor(model.contentEditor, in: .cards, model: model),
+                             registerEditor(manager?.editor, in: .manager, model: model)].compactMap { $0 }
+        defer { registrations.forEach { model.surfaceEdits.remove($0) } }
+        guard model.surfaceEdits.hasChanges() else { return true }
+        let owner = activeSurface.flatMap { window(for: $0) }
+        let sheet = owner?.attachedSheet
+        guard sheet == nil || (manager?.editor != nil && owner === managerWindow && sheet?.attachedSheet == nil) else { return false }
+        return await model.surfaceEdits.resolve(nil) { title in
+            await self.confirmLeaving(title, owner: sheet ?? owner, closing: true)
+        }
     }
 
     /// 退出释放系统注册；未完成写入靠原子提交协议恢复。
@@ -1514,6 +1622,7 @@ import LocalClipCore
         if let outsideClickMonitor { NSEvent.removeMonitor(outsideClickMonitor) }
         if let localClickMonitor { NSEvent.removeMonitor(localClickMonitor) }
         if let activatedObserver { NSWorkspace.shared.notificationCenter.removeObserver(activatedObserver) }
+        if let sleepObserver { NSWorkspace.shared.notificationCenter.removeObserver(sleepObserver) }
         if let wakeObserver { NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver) }
         if let screenObserver { NotificationCenter.default.removeObserver(screenObserver) }
     }
@@ -1542,7 +1651,12 @@ struct PasteQueueView: View {
                 Button("结束") { model.stopPasteQueue() }.controlSize(.small).accessibilityLabel("结束粘贴队列")
             }
             Text((model.pasteQueueAwaiting ? "当前项：" : "下一项：") + model.pasteQueueNextSummary).font(.system(size: 12)).lineLimit(1).truncationMode(.tail)
-            if model.pasteQueueAwaiting {
+            if model.pasteQueueModified {
+                HStack(spacing: 6) {
+                    Button("使用新版") { model.acceptModifiedQueueItem() }.disabled(!model.canDisplayContents)
+                    Button("跳过此项") { model.skipModifiedQueueItem() }
+                }.controlSize(.small).disabled(model.pasteQueueBusy)
+            } else if model.pasteQueueAwaiting {
                 // 等待确认：快捷键不再覆盖剪贴板，由用户选择重试或确认已手动粘贴，by AI.Coding。
                 HStack(spacing: 6) {
                     Button("重试当前项", action: retry)

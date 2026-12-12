@@ -2,6 +2,7 @@
 import AppKit
 import Carbon
 import Foundation
+import ImageIO
 import Testing
 @testable import LocalClipCore
 @testable import LocalClipMac
@@ -219,6 +220,37 @@ import Testing
         #expect(controller.selectedID == recentIDs[1])
     }
 
+    /// 浮层展示之后发生同 ID 编辑，不允许把未展示的新版内容发送到目标。
+    @Test func switcherBindsPasteToDisplayedVersion() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (store, _) = try await makeStoreWithItems(count: 2, root: root)
+        let board = QuickSwitcherFakePasteboard(), apps = QuickSwitcherFakeApplications()
+        let capture = CaptureCoordinator(board: board, store: store)
+        let paste = PasteCoordinator(board: board, applications: apps, store: store, capture: capture)
+        var result: PasteResult?
+        let controller = QuickSwitcherController(store: store, preview: FakeQuickSwitcherPreview(),
+            captureTarget: { apps.target() }, modifierFlagsProvider: { [.control, .command] },
+            onPaste: { clips, target, _ in
+                guard let row = clips.first, let fingerprint = row.outputFingerprint else { return .failed("无选择") }
+                let outcome = await paste.perform(.init(ids: [row.id], format: .original, action: .directPaste, target: target),
+                                                  expectedFingerprints: [row.id: fingerprint])
+                result = outcome
+                return outcome
+            })
+        controller.presentsWindows = false
+        defer { controller.stop() }
+        controller.invoke()
+        try await wait { controller.isPresented }
+        let id = try #require(controller.selectedID)
+        let previous = try await store.loadPayload(id: id, at: SystemClock().now())
+        try await store.updateText(id: id, text: "not displayed", expectedFingerprint: previous.fingerprint)
+        controller.confirmPaste()
+        try await wait { result != nil }
+        #expect(result == .failed(PasteCoordinator.changedContentReason))
+        #expect(board.changeCount == 0)
+    }
+
     /// 修饰键全部松开才经 PasteCoordinator.perform 粘贴；双修饰键仅松开一个不提前触发，by AI.Coding。
     @Test func modifierReleaseTriggersPasteCoordinatorOnlyWhenAllReleased() async throws {
         _ = NSApplication.shared
@@ -239,8 +271,10 @@ import Testing
             preview: FakeQuickSwitcherPreview(),
             captureTarget: { apps.target() },
             modifierFlagsProvider: { [.control, .command] },
-            onPaste: { ids, target, format in
-                let result = await paste.perform(.init(ids: ids, format: format ?? .original, action: .directPaste, target: target))
+            onPaste: { clips, target, format in
+                let ids = clips.map(\.id)
+                let result = await paste.perform(.init(ids: ids, format: format ?? .original, action: .directPaste, target: target),
+                                                 expectedFingerprints: Dictionary(uniqueKeysWithValues: clips.compactMap { clip in clip.outputFingerprint.map { (clip.id, $0) } }))
                 pasteResults.append(result)
                 return result
             }
@@ -282,7 +316,8 @@ import Testing
             preview: FakeQuickSwitcherPreview(),
             captureTarget: { TargetToken(pid: 100, bundleID: "local.fixture.app", launchedAt: 1) },
             modifierFlagsProvider: { [] },
-            onPaste: { ids, _, format in
+            onPaste: { clips, _, format in
+                let ids = clips.map(\.id)
                 pastedBatches.append((ids, format))
                 return .commandSent
             }
@@ -336,7 +371,8 @@ import Testing
             preview: FakeQuickSwitcherPreview(),
             captureTarget: { apps.target() },
             modifierFlagsProvider: { [.control, .command] },
-            onPaste: { ids, target, format in
+            onPaste: { clips, target, format in
+                let ids = clips.map(\.id)
                 pastedIDs = ids
                 return await paste.perform(.init(ids: ids, format: format ?? .original, action: .directPaste, target: target, join: .newline))
             }
@@ -400,7 +436,8 @@ import Testing
             preview: FakeQuickSwitcherPreview(),
             captureTarget: { TargetToken(pid: 100, bundleID: "local.fixture.app", launchedAt: 1) },
             modifierFlagsProvider: { [.control, .command] },
-            onPaste: { ids, _, _ in
+            onPaste: { clips, _, _ in
+                let ids = clips.map(\.id)
                 pastedBatches.append(ids)
                 return .commandSent
             }
@@ -465,7 +502,8 @@ import Testing
             preview: FakeQuickSwitcherPreview(),
             captureTarget: { TargetToken(pid: 100, bundleID: "local.fixture.app", launchedAt: 1) },
             modifierFlagsProvider: { heldFlags },
-            onPaste: { ids, _, _ in
+            onPaste: { clips, _, _ in
+                let ids = clips.map(\.id)
                 pastedBatches.append(ids)
                 return .commandSent
             }
@@ -572,40 +610,362 @@ import Testing
               case .inserted(let fileID) = try await store.ingest(.init(payload: imageFile), at: now) else {
             throw StoreError.ioFailure
         }
-        let controller = QuickSwitcherController(store: store, preview: FakeQuickSwitcherPreview(),
+        let fake = FakeQuickSwitcherPreview()
+        let controller = QuickSwitcherController(store: store, preview: fake,
             captureTarget: { nil }, onPaste: { _, _, _ in .commandSent })
         controller.presentsWindows = false
         defer { controller.stop() }
         controller.invoke()
         try await wait { controller.isPresented }
         #expect(controller.selectedID == fileID)
-        #expect(controller.images.enlargedID == nil)
+        #expect(!fake.isVisible)
         try await wait { controller.images.thumbnails.count == 2 }
-        try await wait { controller.images.enlargedID == fileID }
-        #expect((controller.images.panel?.contentView as? NSImageView)?.image === controller.images.thumbnails[fileID])
-        #expect(controller.images.panel?.isVisible == false)
+        try await wait { fake.isVisible && fake.shownClipID == fileID }
+        guard case .image(let image, let byteCount) = fake.shownItems.first else {
+            Issue.record("图片文件应显示内容预览"); return
+        }
+        #expect(byteCount == png.count)
+        #expect(image.representations.first?.pixelsWide == 1920)
+        #expect(controller.images.thumbnails[fileID]?.representations.first?.pixelsWide == 800)
+
+        // 短暂经过其他行不能关闭键盘选中项。停留计时到期后也不能冒出已离开的预览。
+        controller.hover(rawID, entered: true)
+        controller.hover(rawID, entered: false)
+        #expect(fake.isVisible && fake.shownClipID == fileID)
+        try await Task.sleep(for: .milliseconds(550))
+        #expect(fake.isVisible && fake.shownClipID == fileID)
 
         controller.selectNumber(3)
         #expect(controller.selectedID == textIDs[0])
-        #expect(controller.images.enlargedID == nil)
+        #expect(!fake.isVisible)
         controller.hover(rawID, entered: true)
         controller.hover(rawID, entered: false)
         controller.hover(fileID, entered: true)
-        try await wait { controller.images.enlargedID == fileID }
+        try await wait { fake.isVisible && fake.shownClipID == fileID }
         #expect(controller.selectedID == textIDs[0])
 
         controller.selectNumber(2)
-        #expect(controller.images.enlargedID == nil)
-        try await wait { controller.images.enlargedID == rawID }
+        #expect(!fake.isVisible)
+        try await wait { fake.isVisible && fake.shownClipID == rawID }
         controller.togglePreview()
-        try await wait { controller.isPreviewVisible }
-        #expect(controller.images.enlargedID == nil)
+        #expect(!fake.isVisible)
         var settings = try await store.settings()
+        controller.hover(fileID, entered: true)
         settings.hideContents = true
         controller.applySettings(settings)
+        try await Task.sleep(for: .milliseconds(550))
         #expect(controller.images.thumbnails.isEmpty)
-        #expect(controller.images.panel == nil)
-        #expect(!controller.isPreviewVisible)
+        #expect(!fake.isVisible)
+    }
+
+    @Test func pointerPassingOtherRowsKeepsManualPreviewAndRespectsKeyboard() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (store, ids) = try await makeStoreWithItems(count: 3, root: root)
+        let fake = FakeQuickSwitcherPreview()
+        let controller = QuickSwitcherController(store: store, preview: fake,
+            captureTarget: { nil }, onPaste: { _, _, _ in .commandSent })
+        controller.presentsWindows = false
+        defer { controller.stop() }
+        controller.invoke()
+        try await wait { controller.isPresented }
+        controller.togglePreview()
+        try await wait { fake.isVisible && fake.shownClipID == ids[0] }
+        controller.hover(ids[1], entered: true)
+        controller.hover(ids[1], entered: false)
+        #expect(fake.isVisible && fake.shownClipID == ids[0])
+        controller.hover(ids[1], entered: true)
+        controller.selectNumber(3)
+        try await wait { fake.isVisible && fake.shownClipID == ids[2] }
+        try await Task.sleep(for: .milliseconds(550))
+        #expect(fake.shownClipID == ids[2])
+        #expect(controller.selectedID == ids[2])
+    }
+
+    @Test func mixedPreviewIncludesOriginalImagesAndTextInItemOrder() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try HistoryStore(location: root)
+        let png = try ImageFixtures.image(width: 1200, height: 600)
+        let picture = Representation(SupportedType.png, png)
+        let payload = ClipboardPayload([
+            .init([picture]),
+            .init([.init(SupportedType.string, Data("middle".utf8))]),
+            .init([picture, .init(SupportedType.string, Data("last".utf8))])
+        ])
+        let now = SystemClock().now()
+        guard case .inserted(let id) = try await store.ingest(.init(payload: payload), at: now) else {
+            throw StoreError.ioFailure
+        }
+        let detail = try await store.detail(id: id, at: now)
+        let items = await QuickPreview.loadPreviewItems(detail)
+        let contents = items.map { item -> String in
+            switch item {
+            case .image(let image, _): return "image-\(image.representations.first?.pixelsWide ?? 0)"
+            case .text(_, _, let text): return text
+            case .file: return "file"
+            }
+        }
+        #expect(contents == ["image-1200", "middle", "image-1200", "last"])
+        let source = try await QuickSwitcherPreview(store: store, clock: SystemClock(), id: id)
+        try #require(source.pages.count == 4)
+        for (offset, expected) in contents.enumerated() {
+            switch try await source.load(offset, maxPixelSize: 300) {
+            case .image(let image, let bytes):
+                #expect(expected == "image-1200")
+                #expect(image.size == NSSize(width: 1200, height: 600))
+                #expect(image.representations.first?.pixelsWide == 300)
+                #expect(bytes == png.count)
+            case .text(_, _, let text): #expect(text == expected)
+            case .file: Issue.record("混合记录不应错位为文件")
+            }
+        }
+        guard case .image(let original, _) = try await source.load(2, maxPixelSize: .max) else {
+            Issue.record("放大时应重新按原始尺寸解码"); return
+        }
+        #expect(original.representations.first?.pixelsWide == 1200)
+    }
+
+    /// 真实 JPEG 以非图片后缀保存，覆盖两种入口、系统分类和翻页时的历史副本。
+    @Test func oversizedFileNeverReachesQuickLook() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try HistoryStore(location: root.appendingPathComponent("history"))
+        let file = root.appendingPathComponent("large.bin")
+        let bytes = try ImageFixtures.image(width: 8000, height: 6000, type: SupportedType.jpeg)
+        try bytes.write(to: file)
+        let item = PasteboardItemValue([.init(SupportedType.fileURL, Data(file.absoluteString.utf8))])
+        let now = SystemClock().now()
+        guard case .inserted(let id) = try await store.ingest(.init(payload: .init([item])), at: now) else {
+            throw StoreError.ioFailure
+        }
+        #expect(!PixelSize(width: 8000, height: 5000).exceedsPreviewLimit)
+        #expect(!PixelSize(width: 5000, height: 8000).exceedsPreviewLimit)
+        #expect(PixelSize(width: 53, height: 754_717).exceedsPreviewLimit) // 40,000,001
+        #expect(RichContent.previewImageFile(file, savedCopy: nil) == nil)
+        guard case .tooManyPixels = ThumbnailRenderer.render(fileAt: file),
+              case .failure(let reason) = FilePreviewContent.classify(file) else {
+            Issue.record("超限图片不能回退到 Quick Look"); return
+        }
+        #expect(reason.contains("40 MP"))
+        let detail = try await store.detail(id: id, at: now)
+        guard case .text(_, _, let warning) = await QuickPreview.loadPreviewItems(detail).first else {
+            Issue.record("详细预览不应把超限文件作为普通文件返回"); return
+        }
+        #expect(warning.contains("40 MP"))
+        let fake = FakeQuickSwitcherPreview()
+        let controller = QuickSwitcherController(store: store, preview: fake,
+            captureTarget: { nil }, onPaste: { _, _, _ in .commandSent })
+        controller.presentsWindows = false
+        defer { controller.stop() }
+        controller.invoke()
+        try await wait { controller.isPresented }
+        for manual in [false, true] {
+            if manual { controller.togglePreview() }
+            try await wait { fake.isVisible && fake.shownClipID == id }
+            guard case .text(_, let subtitle, let explanation) = fake.shownItems.first else {
+                Issue.record("预览端只能收到超限说明"); return
+            }
+            #expect(explanation.contains("40 MP") && subtitle.contains("8000"))
+            controller.togglePreview()
+            #expect(!fake.isVisible)
+        }
+        controller.cancel()
+        let other = root.appendingPathComponent("small.jpg")
+        try ImageFixtures.image(width: 100, height: 80, type: SupportedType.jpeg).write(to: other)
+        let first = PasteboardItemValue([.init(SupportedType.fileURL, Data(other.absoluteString.utf8))])
+        guard case .inserted(let multiple) = try await store.ingest(.init(payload: .init([first, item])), at: now + 1)
+        else { throw StoreError.ioFailure }
+        let source = try await QuickSwitcherPreview(store: store, clock: SystemClock(), id: multiple)
+        try #require(source.index.savedFileCopyIndexes.contains(1))
+        try FileManager.default.removeItem(at: file)
+        guard case .image = try await source.load(0, maxPixelSize: 400),
+              case .text(_, _, let reason) = try await source.load(1, maxPixelSize: 400) else {
+            Issue.record("翻页必须使用对应副本并遵守像素上限"); return
+        }
+        #expect(reason.contains("40 MP"))
+        #expect(try await store.dragFilesBytes() == 0)
+        let access = try await store.exportAccess(id: multiple)
+        #expect(try access.savedFileData(index: 1) == bytes)
+    }
+
+    @Test func rotatedImageKeepsOriginalDimensionsWhenDownsampled() async throws {
+        let data = try ImageFixtures.image(width: 400, height: 200, type: SupportedType.jpeg)
+        let source = try #require(CGImageSourceCreateWithData(data as CFData, nil))
+        let image = try #require(CGImageSourceCreateImageAtIndex(source, 0, nil))
+        let rotated = NSMutableData()
+        let output = try #require(CGImageDestinationCreateWithData(rotated, SupportedType.jpeg as CFString, 1, nil))
+        CGImageDestinationAddImage(output, image, [kCGImagePropertyOrientation: 6] as CFDictionary)
+        try #require(CGImageDestinationFinalize(output))
+        let item = PasteboardItemValue([.init(SupportedType.jpeg, rotated as Data)])
+        let preview = try await PreviewReader.shared.image(item, file: false, copy: nil, index: 0, maxPixelSize: 100)
+        guard case .pixels(let bitmap, let size, let bytes) = preview else {
+            Issue.record("旋转图片应能下采样"); return
+        }
+        #expect(size == PixelSize(width: 200, height: 400))
+        #expect(bitmap.width == 50 && bitmap.height == 100)
+        #expect(bytes == rotated.length)
+    }
+
+    @Test func mediaIndexReadsOnlyRequestedBlobAndChecksIdentityOnPageChange() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try HistoryStore(location: root)
+        let first = try ImageFixtures.image(width: 64, height: 48)
+        let last = try ImageFixtures.image(width: 32, height: 24)
+        let items = (0..<24).map { PasteboardItemValue([.init(SupportedType.png, $0 == 23 ? last : first)]) }
+        let now = SystemClock().now()
+        guard case .inserted(let id) = try await store.ingest(.init(payload: .init(items)), at: now)
+        else { throw StoreError.ioFailure }
+        // 末项损坏不影响索引、首图与列表缩略图。访问末项时必须失败。
+        let db = try SQLiteConnection(root.appendingPathComponent("History/history.sqlite"))
+        try db.run("UPDATE blobs SET payload=zeroblob(byteCount) WHERE digest=?", [.text(ContentFingerprint.hash(last))])
+        try db.close()
+        let source = try await QuickSwitcherPreview(store: store, clock: SystemClock(), id: id)
+        #expect(source.pages.count == 24)
+        guard case .image = try await source.load(0, maxPixelSize: 200),
+              case .image = await DerivedContentService(store: store).switcherThumbnail(for: source.index.metadata.summary)
+        else { Issue.record("首图读取不应依赖第 24 项"); return }
+        do {
+            _ = try await source.load(23, maxPixelSize: 200)
+            Issue.record("当前项摘要损坏必须拒绝读取")
+        } catch StoreError.corruptPayload {}
+        let cancelled = Task { @MainActor in
+            do {
+                _ = try await source.load(0, maxPixelSize: 200)
+                return false
+            } catch is CancellationError { return true }
+            catch { return false }
+        }
+        cancelled.cancel()
+        #expect(await cancelled.value)
+        let changed = try SQLiteConnection(root.appendingPathComponent("History/history.sqlite"))
+        try changed.run("UPDATE clips SET contentHash='changed' WHERE id=?", [.text(id)])
+        try changed.close()
+        do {
+            _ = try await source.load(1, maxPixelSize: 200)
+            Issue.record("指纹变化后旧预览不能继续翻页")
+        } catch StoreError.stalePreview {}
+    }
+
+    @Test func imageFilePreviewUsesOriginalJPEGAndVerifiedCopyWhenMissing() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try HistoryStore(location: root.appendingPathComponent("history"))
+        let fixture = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("../../Fixtures/manual/sample.jpg")
+        let original = try Data(contentsOf: fixture)
+        let file = root.appendingPathComponent("photo.jpg")
+        try original.write(to: file)
+        let payload = ClipboardPayload([.init([.init(SupportedType.fileURL, Data(file.absoluteString.utf8))])])
+        let now = SystemClock().now()
+        guard case .inserted(let id) = try await store.ingest(.init(payload: payload), at: now) else {
+            throw StoreError.ioFailure
+        }
+        let detail = try await store.detail(id: id, at: now)
+        try #require(detail.savedFileCopyIndexes.contains(0))
+        let access = try await store.exportAccess(id: id)
+        for missing in [false, true] {
+            if missing { try FileManager.default.removeItem(at: file) }
+            let items = await QuickPreview.loadPreviewItems(detail, savedCopy: access)
+            guard case .image(let image, let count) = items.first else {
+                Issue.record("原件或副本应保留完整图片"); return
+            }
+            #expect(image.representations.first?.pixelsWide == 1920)
+            #expect(image.representations.first?.pixelsHigh == 1080)
+            #expect(count == original.count)
+        }
+    }
+
+    @Test func pointerEntryPreviewsFullTextWithoutClickingOrChangingPasteTarget() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (store, _) = try await makeStoreWithItems(count: 1, root: root)
+        let content = String(repeating: "这是一段需要展开阅读全文的剪贴板记录。\n", count: 90) + "正文结束"
+        let text = ClipboardPayload([.init([.init(SupportedType.string, Data(content.utf8))], plainText: content)])
+        let file = root.appendingPathComponent("example.txt")
+        try Data("文件内容".utf8).write(to: file)
+        let reference = ClipboardPayload([.init([.init(SupportedType.fileURL, Data(file.absoluteString.utf8))])])
+        let now = SystemClock().now()
+        guard case .inserted(let textID) = try await store.ingest(.init(payload: text), at: now - 1),
+              case .inserted(let fileID) = try await store.ingest(.init(payload: reference), at: now) else {
+            throw StoreError.ioFailure
+        }
+        let fake = FakeQuickSwitcherPreview()
+        let controller = QuickSwitcherController(store: store, preview: fake,
+            captureTarget: { nil }, onPaste: { _, _, _ in .commandSent })
+        controller.presentsWindows = false
+        defer { controller.stop() }
+        controller.invoke()
+        try await wait { controller.isPresented }
+        try await wait { fake.isVisible && fake.shownClipID == fileID }
+        guard case .file(let url, _, _) = fake.shownItems.first else {
+            Issue.record("文件记录应进入文件预览"); return
+        }
+        #expect(url == file)
+        let host = try #require(controller.window?.contentView)
+        host.layoutSubtreeIfNeeded()
+        func trackingRows(_ view: NSView) -> [SwitcherRowTracking.TrackingView] {
+            if let row = view as? SwitcherRowTracking.TrackingView { return [row] }
+            return view.subviews.flatMap { trackingRows($0) }
+        }
+        let rows = trackingRows(host).sorted {
+            $0.convert($0.bounds, to: nil).midY > $1.convert($1.bounds, to: nil).midY
+        }
+        try #require(rows.count == controller.items.count)
+        let index = try #require(controller.items.firstIndex { $0.id == textID })
+        let row = rows[index]
+        #expect(row.bounds.width > 300 && row.bounds.height > 20)
+        row.updateTrackingAreas()
+        #expect(row.trackingAreas.contains { $0.options.contains([.activeAlways, .mouseEnteredAndExited, .inVisibleRect]) })
+        #expect(row.hitTest(.zero) == nil)
+        let event = try #require(NSEvent.enterExitEvent(with: .mouseEntered, location: .zero,
+            modifierFlags: [], timestamp: 0, windowNumber: 0, context: nil, eventNumber: 1,
+            trackingNumber: 0, userData: nil))
+        #expect(QuickSwitcherController.dwellDelay == .milliseconds(500))
+        let entered = ContinuousClock.now
+        row.mouseEntered(with: event)
+        #expect(fake.isVisible && fake.shownClipID == fileID)
+        try await wait { fake.isVisible && fake.shownClipID == textID }
+        #expect(entered.duration(to: .now) >= .milliseconds(500))
+        controller.hover(textID, entered: false)
+        #expect(fake.isVisible && fake.shownClipID == textID)
+        guard case .text(_, _, let previewText) = fake.shownItems.first else {
+            Issue.record("长文本应自动打开全文预览"); return
+        }
+        #expect(previewText == content)
+        #expect(controller.selectedID == fileID)
+        #expect(controller.pickedSelection.isEmpty)
+        controller.cancel()
+        #expect(!fake.isVisible)
+    }
+
+    @Test func largePreviewFitsBesideListOrUsesVerticalSpace() {
+        let screen = NSRect(x: 0, y: 0, width: 1440, height: 900)
+        for x in [20, 990] {
+            let panel = NSRect(x: x, y: 300, width: 368, height: 300)
+            let preview = QuickSwitcherPositioner.previewFrame(beside: panel, in: screen)
+            #expect(preview.size == NSSize(width: 760, height: 560))
+            #expect(screen.contains(preview))
+            #expect(!preview.intersects(panel))
+        }
+        let narrow = NSRect(x: 0, y: 0, width: 900, height: 1100)
+        let panel = NSRect(x: 250, y: 620, width: 368, height: 360)
+        let preview = QuickSwitcherPositioner.previewFrame(beside: panel, in: narrow)
+        #expect(narrow.contains(preview))
+        #expect(preview.maxY < panel.minY)
+    }
+
+    @Test func compactPreviewNeverCoversTheSwitcher() {
+        for screen in [NSRect(x: 0, y: 0, width: 1024, height: 700),
+                       NSRect(x: -1024, y: 80, width: 1024, height: 768)] {
+            let panel = QuickSwitcherPositioner.place(panelSize: NSSize(width: 368, height: 400),
+                caretRect: nil, mouseLocation: nil, screens: [.init(frame: screen, visibleFrame: screen)]).frame
+            let preview = QuickSwitcherPositioner.previewFrame(beside: panel, in: screen)
+            #expect(screen.contains(preview))
+            #expect(preview.width == 314 && preview.height == 560)
+            #expect(!preview.intersects(panel))
+        }
     }
 
     /// 定位降级链：AX 光标矩形（含翻转与坐标转换）→ 鼠标位置 → 屏幕中心，by AI.Coding。

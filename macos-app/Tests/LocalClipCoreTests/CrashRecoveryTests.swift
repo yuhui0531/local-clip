@@ -12,7 +12,9 @@ struct CrashRecoveryTests {
             let child = Process(); child.executableURL = ProcessInfo.processInfo.environment["LOCALCLIP_PROBE_BINARY"].map { URL(fileURLWithPath:$0) } ?? package.appendingPathComponent(".build/debug/LocalClip")
             child.arguments = ["--history-probe",root.path,point.rawValue]; try child.run(); child.waitUntilExit()
             #expect(child.terminationReason == .uncaughtSignal); #expect(child.terminationStatus == 9)
-            let store = try HistoryStore(location: root); _ = try await store.recover()
+            // 与合成探针一样显式启用小配额，仍从磁盘读取实际配额和历史。
+            var probeSettings = SettingsSnapshot(); probeSettings.quotaBytes = MiB
+            let store = try HistoryStore(location: root, initialSettings: probeSettings); _ = try await store.recover()
             let committed = [FaultPoint.afterReplace,.reopen].contains(point)
             var contents: Set<UInt8> = []
             let page = try await store.search(.init()); #expect(page.items.count == 2)
