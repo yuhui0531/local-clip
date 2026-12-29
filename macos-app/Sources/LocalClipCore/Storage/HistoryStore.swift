@@ -332,14 +332,14 @@ public actor HistoryStore: HistoryRepository {
     }
     /// 单一候选变更入口；淘汰只发生于候选，对外发布仍是一个原子点。
     private func mutate(operation: String = UUID().uuidString, quota: Int64, allowOverQuota: Bool = false, growth: Int64 = 0,
-                        trim: Bool = false, protectedID: ClipID? = nil, afterCommit: (SQLiteConnection) -> Void = { _ in },
+                        trim: Bool = false, protectedID: ClipID? = nil, preservesEmptyImageQueue: Bool = false,
                         _ body: (SQLiteConnection) throws -> Void) throws {
         try requireAvailable()
         let started = ContinuousClock.now
         let timing = (try? settings().timingEnabled) == true
         defer { if timing { StageTiming.record("storage_commit", since: started, count: 1) } }
         let previousTextStamp = textVerificationStamp
-        var textVersion: Int64?
+        var textVersion: Int64?, queueVersion: Int64?
         var committedRevision: Int64 = 0
         mutationRemovedIDs.removeAll()
         defer { mutationRemovedIDs.removeAll(); mutationIndex = .unchanged }
@@ -361,9 +361,16 @@ public actor HistoryStore: HistoryRepository {
                 }
             }, afterCommit: { db in
                 self.advanceTextVerification(db, from: previousTextStamp, version: textVersion)
-                afterCommit(db)
+                // 和正文校验一样，只有在写锁内确认过的空队列才能延续到提交后。
+                if let empty = self.emptyImageQueue {
+                    self.emptyImageQueue = self.verifiedCommitStamp(db, previous: empty.stamp, version: queueVersion)
+                        .map { (empty.since, empty.at, $0) }
+                }
             }) { db in
                 if let previousTextStamp { textVersion = cachedDataVersion(db, stamp: previousTextStamp) }
+                if preservesEmptyImageQueue, let empty = emptyImageQueue {
+                    queueVersion = cachedDataVersion(db, stamp: empty.stamp)
+                }
                 try trackBlobRemovals(db)
                 try body(db)
                 try garbageCollect(db)
@@ -449,16 +456,11 @@ public actor HistoryStore: HistoryRepository {
             }
         }
         let copyBytes = copies.reduce(Int64(0)) { $0 + Int64($1.1.data.count) }
-        var queueVersion: Int64?
+        let preservesEmptyImageQueue = emptyImageQueue != nil && !payload.items.contains { item in
+            item.representations.contains { ImageTextJob.imageTypes.contains($0.type) }
+        }
         try mutate(operation: snapshot.captureID, quota: settings.quotaBytes, growth: payload.byteCount + copyBytes + Int64(payload.items.count) * 8192 + 64 * 1024,
-                   trim: true, protectedID: id, afterCommit: { db in
-            guard let empty = emptyImageQueue else { return }
-            emptyImageQueue = verifiedCommitStamp(db, previous: empty.stamp, version: queueVersion).map { (empty.since, empty.at, $0) }
-        }) { db in
-            if let empty = emptyImageQueue,
-               !payload.items.contains(where: { item in item.representations.contains { ImageTextJob.imageTypes.contains($0.type) } }) {
-                queueVersion = cachedDataVersion(db, stamp: empty.stamp)
-            }
+                   trim: true, protectedID: id, preservesEmptyImageQueue: preservesEmptyImageQueue) { db in
             if let existing {
                 // 同一内容可能来自旧 HTML 解析器。重采直接复用已提取的文字，不重复解码。
                 if payload.items.contains(where: { $0.representations.contains { $0.type == SupportedType.html } }) {
@@ -1147,12 +1149,12 @@ public actor HistoryStore: HistoryRepository {
         parameters += [.integer(Int64(minimum)), .text(String(decoding: try JSONEncoder().encode(selected), as: UTF8.self)),
                        .text(String(decoding: try JSONEncoder().encode(tail), as: UTF8.self))]
         var hasMore = false
-        var rows = try db.mapRows(sql, parameters) { row -> ClipSummary in
+        var rows = try repair.mapRows(sql, parameters) { session, row -> ClipSummary in
             try Task.checkCancellation()
             if row.int("ordinal") > row.int("lastRow") { hasMore = true; return summary(row) }
             // 与 End 一样，远端仅加载轻量预览。首屏、当前视口及焦点重算命中片段。
             if !needle.isEmpty, row.int("ordinal") <= 50 || contextIDs.contains(row.text("id")) {
-                return try matchedSummary(row, literal: request.literal, repair: repair)
+                return try matchedSummary(row, literal: request.literal, repair: session)
             }
             return summary(row)
         }
@@ -1235,12 +1237,14 @@ public actor HistoryStore: HistoryRepository {
     private func searchExecution(_ request: SearchRequest, onlyIDs: Set<ClipID>?, includeMatchContext: Bool, useContextCache: Bool = true,
                                  repair: SearchRepairSession, snapshot prepared: SearchSnapshot? = nil, remaining: Bool = false,
                                  matchingOnly: Bool = false, at instant: Instant? = nil) throws -> SearchExecution {
-        let snapshot = try prepared ?? beginSearchSnapshot(request, db: repair.db)
+        let snapshot: SearchSnapshot
+        if let prepared { snapshot = prepared }
+        else { snapshot = try beginSearchSnapshot(request, db: repair.db) }
         let settings = snapshot.settings, at = instant ?? clock.now()
         let knownCompleteRevision = noMissingTextContentRevision
         // 最终SQL没有await；修复连接不跨等待持有主库读锁。
-        let db = repair.db
-        var result = try { () throws -> SearchExecution in
+        func query(_ repair: SearchRepairSession) throws -> SearchExecution {
+            let db = repair.db
             let revision = snapshot.revision, needle = snapshot.literal
             let generation = snapshot.imageGeneration ?? 0
             if let cursor = request.cursor, cursor.revision != revision || cursor.signature != request.signature ||
@@ -1318,25 +1322,28 @@ public actor HistoryStore: HistoryRepository {
             #endif
             let pageRows = rows.filter { !$0.text("id").isEmpty }
             let literalBytes = Data(needle.utf8)
-            let page = try pageRows.prefix(size).map { row -> ClipSummary in
+            var page: [ClipSummary] = []
+            page.reserveCapacity(min(size, pageRows.count))
+            for row in pageRows.prefix(size) {
                 try Task.checkCancellation()
-                if !includeMatchContext { return summary(row) }
+                if !includeMatchContext { page.append(summary(row)); continue }
                 let key = SearchContextKey(id: row.text("id"), literal: literalBytes)
-                if useContextCache, let cached = searchContexts[key] { return summary(row, context:cached) }
+                if useContextCache, let cached = searchContexts[key] { page.append(summary(row, context: cached)); continue }
                 let item = try matchedSummary(row, literal: request.literal, repair: repair)
                 // 仅缓存有界命中片段；修订变更清空，筛选、可见性及排序仍每次查询，by AI.Coding。
                 if useContextCache, searchContexts.count < 256, item.context.utf8.count <= 4096 { searchContexts[key] = item.context }
-                return item
+                page.append(item)
             }
             // 匹配集合已物化，总数在同一条SQL内取得，不再额外扫描正文，by AI.Coding。
             let resultPage = SearchPage(queryID: request.queryID, revision: revision, items: page,
                 next: pageRows.count > size ? .init(revision: revision, offset: offset + size, signature: request.signature, derivedGeneration: generation) : nil,
                 total: countsTotal ? Int(rows.first?.int("totalMatches") ?? 0) : nil, derivedGeneration: generation)
             return .init(page: resultPage, candidateIDs: candidateIDs, indexIsComplete: indexIsComplete)
-        }()
+        }
+        var result = try query(repair)
         if !matchingOnly {
             try repair.correctPreviews(&result.page.items)
-            try CachedFileCopy.attachVersions(db, to: &result.page.items)
+            try CachedFileCopy.attachVersions(repair.db, to: &result.page.items)
         }
         return result
     }

@@ -14,6 +14,12 @@ final class SearchRepairSession {
         try db.exec("PRAGMA temp_store=FILE; PRAGMA cache_size=-2048; PRAGMA mmap_size=201326592; CREATE TEMP TABLE search_repair(clipID TEXT,itemIndex INTEGER,plainText TEXT,normalizedText TEXT,owner TEXT,PRIMARY KEY(clipID,itemIndex))")
     }
 
+    /// 逐行传入当前会话，避免查询连接的同时由外层闭包再次捕获同一会话。
+    func mapRows<T>(_ sql: String, _ values: [SQLValue],
+                    transform: (SearchRepairSession, [String: SQLValue]) throws -> T) throws -> [T] {
+        try db.mapRows(sql, values) { row in try transform(self, row) }
+    }
+
     /// 每次最多8个缺失项目；只读取可提取文字的表示，不读取同项的图片BLOB。
     func repairBatch(extract: (PasteboardItemValue) -> String?) throws -> Int {
         try Task.checkCancellation()
