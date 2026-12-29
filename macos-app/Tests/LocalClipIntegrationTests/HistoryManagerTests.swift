@@ -335,9 +335,10 @@ import LocalClipCore
         let (model, _, _, newest, root) = try await make(3)
         defer { try? FileManager.default.removeItem(at: root) }
         model.history.change(.delete([newest[0]]))
-        try await until { model.history.recordUndoQuery != nil }
+        // 面板写入与管理列表刷新分别完成。先等新版列表发布，避免第二次预览被旧查询的刷新作废。
+        try await until { model.history.recordUndoQuery != nil && model.total == 2 && !model.refreshing }
         model.delete([newest[1]])
-        try await until { model.total == 1 }
+        try await until { model.total == 1 && model.canUndo }
         #expect(model.history.recordUndoQuery == nil && model.history.canUndoDeletion)
         model.stop()
         let reopened = HistoryManagerModel(history: model.history); reopened.start()
@@ -957,6 +958,20 @@ import LocalClipCore
         try await until { width() == HistoryManagerWindow.inspectorIdealWidth }
         #expect(!window.isVisible)
         let split = try #require(HistoryManagerWindow.inspectorSplit(in: window.contentView))
+        // 检查真实三栏缩放后的右边界，单测检查器自己的最佳宽度无法发现整窗被裁切，by AI.Coding。
+        let content = try #require(window.contentView)
+        let inspector = try #require(split.arrangedSubviews.last)
+        window.setFrame(.init(origin: window.frame.origin, size: window.minSize), display: false)
+        window.applyInspectorIdealWidth()
+        try await until {
+            content.layoutSubtreeIfNeeded()
+            return inspector.convert(inspector.bounds, to: content).maxX <= content.bounds.maxX + 1 &&
+                inspector.bounds.width >= HistoryManagerWindow.inspectorMinWidth
+        }
+        #expect(!window.isVisible && !window.isKeyWindow)
+        window.setFrame(.init(origin: window.frame.origin, size: HistoryManagerWindow.defaultSize), display: false)
+        window.applyInspectorIdealWidth()
+        try await until { width() == HistoryManagerWindow.inspectorIdealWidth }
         split.setPosition(split.bounds.width - 200, ofDividerAt: 0)
         try await until { width() == 300 }
     }

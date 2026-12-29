@@ -23,6 +23,26 @@ import UniformTypeIdentifiers
         return value.rtf(from: NSRange(location: 0, length: value.length), documentAttributes: [:])!
     }
 
+    /// 无需系统拖动会话或剪贴板，直接验证 HTML 文件承诺和写出字节。
+    @Test(arguments: [0, ContentInspector.markupLimit + 1])
+    func imageOnlyHTMLPromisePreservesOriginalBytes(_ padding: Int) async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try store(root)
+        let image = try ImageFixtures.image(width: 16, height: 16)
+        let html = Data(("<!--" + String(repeating: "x", count: padding) + "--><p><img src='data:image/png;base64,\(image.base64EncodedString())'></p>").utf8)
+        let id = try await ingest(store, [.init(SupportedType.html, html)])
+        let writer = try #require(try await ContentExportProvider.writers(ids: [id], store: store, token: "html", register: { _ in }).first)
+        let pending = try promise(writer)
+        #expect(pending.0.fileType == SupportedType.html)
+        #expect(pending.1.filePromiseProvider(pending.0, fileNameForType: pending.0.fileType).hasSuffix(".html"))
+        #expect(writer.pasteboardPropertyList(forType: .string) == nil)
+        #expect(writer.pasteboardPropertyList(forType: .html) as? Data == html)
+        let destination = root.appendingPathComponent("image.html")
+        #expect(await write(pending, to: destination) == nil)
+        #expect(try Data(contentsOf: destination) == html)
+    }
+
     @Test func blankRepresentationDoesNotMaskHTMLExport() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

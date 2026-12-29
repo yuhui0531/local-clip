@@ -77,7 +77,9 @@ final class CommitStrategy {
     /// 原库上的单一SQLite事务：回滚日志保证中断只留下完整旧态，COMMIT是唯一提交点。
     /// 配额按事务内实际页数检查，超额回滚；dryRun执行同样变更后回滚，不改原库，by AI.Coding。
     /// 旧协议每次写入都克隆并替换整库，耗时随库大小线性增长，因此改为原地事务。
-    func commit(quota: Int64, allowOverQuota: Bool = false, estimatedGrowth: Int64 = 0, dryRun: Bool = false, finalize: ((SQLiteConnection, Int64) throws -> Void)? = nil, _ body: (SQLiteConnection) throws -> Void) throws {
+    func commit(quota: Int64, allowOverQuota: Bool = false, estimatedGrowth: Int64 = 0, dryRun: Bool = false,
+                finalize: ((SQLiteConnection, Int64) throws -> Void)? = nil, afterCommit: (SQLiteConnection) -> Void = { _ in },
+                _ body: (SQLiteConnection) throws -> Void) throws {
         let filesystem = try FileManager.default.attributesOfFileSystem(forPath: root.path)
         // 回滚日志只保存被改页的原像；按增量三倍预留，不再需要整库副本空间。
         guard let free = filesystem[.systemFreeSize] as? NSNumber,
@@ -86,6 +88,12 @@ final class CommitStrategy {
         let db = try SQLiteConnection(databaseURL)
         defer { try? db.close() }
         try db.configure()
+        // 预演必定回滚。FAST 仍执行同一套删除与页数检查，但不为清零大载荷而改写全部溢出页。
+        // 仅设置本次独占连接的主库；可提交事务始终使用 configure 验证过的 ON，by AI.Coding。
+        if dryRun {
+            try db.exec("PRAGMA main.secure_delete=FAST")
+            guard try db.scalarInt("PRAGMA main.secure_delete") == 2 else { throw StoreError.ioFailure }
+        }
         // macOS的fsync不刷写盘缓存；保持原协议F_FULLFSYNC级别的持久性。
         try db.exec("PRAGMA fullfsync=ON")
         try db.exec("BEGIN IMMEDIATE")
@@ -107,6 +115,8 @@ final class CommitStrategy {
             committed = true
             try faults.check(.afterReplace)
             try faults.check(.reopen)
+            // 仅供缓存核对本连接的 data_version。提交已完成，缓存校验失败不能改写提交结果。
+            afterCommit(db)
         } catch {
             if committed { throw StoreError.postCommitUnavailable }
             try? db.exec("ROLLBACK")

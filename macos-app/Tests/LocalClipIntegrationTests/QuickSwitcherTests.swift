@@ -301,6 +301,43 @@ import Testing
         #expect(apps.sentTargets == [apps.currentTarget])
     }
 
+    /// 上一次确认尚未结束时明确拒绝新会话，不能吃掉第二次松键或事后补发，by AI.Coding。
+    @Test func busySwitcherRejectsNewSessionBeforeCapturingFocus() async throws {
+        _ = NSApplication.shared
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (store, _) = try await makeStoreWithItems(count: 3, root: root)
+        let apps = QuickSwitcherFakeApplications()
+        var calls = 0, captures = 0, feedback: [String] = []
+        var gate: CheckedContinuation<Void, Never>?
+        let controller = QuickSwitcherController(
+            store: store, initialSettings: try await store.settings(), preview: FakeQuickSwitcherPreview(),
+            peekTarget: { apps.target() }, captureTarget: { captures += 1; return apps.target() },
+            modifierFlagsProvider: { [.control, .command] },
+            onPaste: { _, _, _ in
+                calls += 1
+                if calls == 1 { await withCheckedContinuation { gate = $0 } }
+                return .commandSent
+            }, onFeedback: { message, _ in feedback.append(message) })
+        controller.presentsWindows = false
+        defer { gate?.resume(); controller.stop() }
+        controller.invoke()
+        try await wait { controller.isPresented }
+        #expect(controller.handleFlagsChanged([]))
+        try await wait { gate != nil }
+        controller.invoke()
+        #expect(!controller.handleFlagsChanged([]))
+        #expect(!controller.isPresented && feedback.last?.contains("上一次粘贴") == true && captures == 1)
+        // 解除阻塞后仅允许下一次明确的唤起和确认。
+        gate?.resume(); gate = nil
+        try await wait { !controller.pasting }
+        #expect(calls == 1 && !controller.isPresented)
+        controller.invoke()
+        try await wait { controller.isPresented }
+        #expect(controller.handleFlagsChanged([]))
+        try await wait { calls == 2 && !controller.pasting }
+    }
+
     /// 松开过快：显示时修饰键已松开则保持打开，不自动粘贴；Return 确认、Esc 取消，by AI.Coding。
     @Test func releasedTooFastStaysOpenForReturnOrEscape() async throws {
         _ = NSApplication.shared

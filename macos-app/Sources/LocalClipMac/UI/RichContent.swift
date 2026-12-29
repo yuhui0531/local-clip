@@ -5,8 +5,8 @@ import Quartz
 import ImageIO
 import LocalClipCore
 public enum RichContent {
-    // 固定匹配器只编译一次，HTML循环仍使用完全相同的匹配规则，by AI.Coding。
-    private static let tokenPattern = try? NSRegularExpression(pattern: "(?s)<[^>]*>|[^<]+")
+    // 与纯文本解码共用标签边界，不把带引号属性中的图片数据当作正文。
+    private static let tokenPattern = try? NSRegularExpression(pattern: "(?s)<!--.*?-->|" + HTMLText.tagPattern + "|[^<]+")
     private static let hrefPattern = try? NSRegularExpression(pattern: "(?i)href\\s*=\\s*[\"']([^\"']+)[\"']")
     private static let fontSizePattern = try? NSRegularExpression(pattern: "(?i)font-size\\s*:\\s*([0-9]+)(px|pt)")
     private static let colorPattern = try? NSRegularExpression(pattern: "(?i)(?:color\\s*:\\s*|color=[\"']?)(#[0-9a-f]{6})")
@@ -17,7 +17,7 @@ public enum RichContent {
         let fallback = NSAttributedString(string: plain)
         if let rtf = item.representations.first(where: { $0.type == SupportedType.rtf }), let value = NSAttributedString(rtf: rtf.data, documentAttributes: nil), !value.string.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return value }
         guard let html = item.representations.first(where: { $0.type == SupportedType.html }), let source = String(data: html.data, encoding: .utf8) else { return fallback }
-        let safe = source.replacingOccurrences(of: "(?is)<(script|style|head)[^>]*>.*?</\\1>", with: "", options: .regularExpression)
+        let safe = HTMLText.body(source)
         guard let regex = tokenPattern else { return fallback }
         let result = NSMutableAttributedString(string: "")
         var stack: [(String, [NSAttributedString.Key: Any])] = []
@@ -25,6 +25,7 @@ public enum RichContent {
         for match in regex.matches(in: safe, range: NSRange(safe.startIndex..., in: safe)) {
             guard let range = Range(match.range, in: safe) else { continue }
             let token = String(safe[range])
+            if token.hasPrefix("<!--") { continue }
             if token.hasPrefix("<") {
                 let tag = token.lowercased().replacingOccurrences(of: "[<>/]", with: "", options: .regularExpression).split(whereSeparator: { $0.isWhitespace }).first.map(String.init) ?? ""
                 if ["br", "p", "div", "li"].contains(tag), result.length > 0, !result.string.hasSuffix("\n") { result.append(NSAttributedString(string: "\n", attributes: attributes)) }

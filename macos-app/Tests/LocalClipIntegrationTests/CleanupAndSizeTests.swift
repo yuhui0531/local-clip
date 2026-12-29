@@ -151,8 +151,11 @@ struct CleanupAndSizeTests {
         #expect(ClipContentSize.measure([missing, folder]).label == "2 项 · 大小未知")
         #expect(ClipContentSize.measure([]).label == "大小未知")
         #expect(ClipContentSize.loading.label == nil)
-        // 单位边界沿用项目二进制格式化器（1 KB = 1024 B）。
-        #expect(HistoryViewModel.bytes(1023) != HistoryViewModel.bytes(1024))
+        // 二进制用量与存储容量上限使用同一单位体系，by AI.Coding。
+        #expect(HistoryViewModel.bytes(1023) == "1023 B")
+        #expect(HistoryViewModel.bytes(1024) == "1 KiB")
+        #expect(HistoryViewModel.bytes(512 * MiB) == "512 MiB")
+        #expect(HistoryViewModel.bytes(1024 * MiB) == "1 GiB")
         #expect(ClipContentSize.stored(bytes: 1024, items: 1).label == HistoryViewModel.bytes(1024))
         #expect(ClipContentSize.stored(bytes: Int64.max, items: 1).label?.isEmpty == false)
     }

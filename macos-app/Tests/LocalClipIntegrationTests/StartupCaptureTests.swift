@@ -106,6 +106,116 @@ private actor SuspendedStartupRepository: HistoryRepository {
         #expect(model.settings == saved && model.capture.policy == saved)
         #expect(try await HistoryStore(location: root).settings() == saved)
     }
+    @Test func failedPauseStaysLocalUntilExplicitResume() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let fault = StoreFault(), store = try HistoryStore(location: root, faults: fault)
+        let raw = RawBoard(), model = model(store, raw)
+        try await model.start(); model.capture.stop()
+        fault.arm(1)
+        model.setCaptureEnabled(false)
+        let deadline = ContinuousClock.now + .seconds(15)
+        while !model.message.contains("保存失败") {
+            try #require(ContinuousClock.now < deadline)
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(fault.failures == 1 && model.recordingPaused && !model.capture.policy.captureEnabled)
+        #expect(try await store.settings().captureEnabled)
+        raw.user("private-after-failure"); model.capture.tick()
+        #expect(raw.reads.isEmpty)
+        model.updateSettings { $0.hideContents = true }
+        while !model.settings.hideContents {
+            try #require(ContinuousClock.now < deadline)
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(model.recordingPaused && !model.capture.policy.captureEnabled)
+        raw.user("private-after-preference"); model.capture.tick()
+        #expect(raw.reads.isEmpty)
+        model.toggleRecording()
+        while !model.capture.policy.captureEnabled {
+            try #require(ContinuousClock.now < deadline)
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        model.capture.tick()
+        raw.user("resumed-after-failure"); model.capture.tick()
+        try await waitFor("resumed-after-failure", in: store)
+        #expect(try await store.search(.init("private-")).items.isEmpty)
+    }
+
+    @Test func revealingIconSurvivesShortcutConflict() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        var saved = SettingsSnapshot(); saved.showMenuIcon = false
+        let store = try HistoryStore(location: root, initialSettings: saved)
+        let model = model(store, RawBoard())
+        model.registerShortcut = { _ in false }
+        try await model.start(); model.capture.stop()
+        model.updateSettings { $0.showMenuIcon = true; $0.shortcut = .init(keyCode: 8, modifiers: 6400) }
+        let deadline = ContinuousClock.now + .seconds(15)
+        while !model.message.contains("快捷键注册冲突") {
+            try #require(ContinuousClock.now < deadline)
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(model.settings.showMenuIcon && model.settings.shortcut == saved.shortcut)
+        #expect(try await store.settings().showMenuIcon)
+    }
+
+    /// 旧快捷键被占用时仍可暂停、修改隐私和恢复，暂停期间的内容不会补采，by AI.Coding。
+    @Test(arguments: [true, false])
+    func shortcutConflictDoesNotBlockCaptureOrPrivacy(iconVisible: Bool) async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        var saved = SettingsSnapshot()
+        saved.showMenuIcon = iconVisible
+        let store = try HistoryStore(location: root, initialSettings: saved)
+        let raw = RawBoard(), model = model(store, raw)
+        model.registerShortcut = { _ in false }
+        try await model.start(); model.capture.stop()
+        model.setCaptureEnabled(false)
+        model.updateSettings { $0.hideContents = true; $0.showMenuIcon = false }
+        let deadline = ContinuousClock.now + .seconds(5)
+        while model.settings.captureEnabled || !model.settings.hideContents {
+            try #require(ContinuousClock.now < deadline)
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(model.settings.showMenuIcon == iconVisible)
+        #expect(!model.capture.policy.captureEnabled)
+        raw.user("paused"); model.capture.tick()
+        model.setCaptureEnabled(true)
+        while !model.capture.policy.captureEnabled {
+            try #require(ContinuousClock.now < deadline)
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        model.capture.tick()
+        raw.user("resumed"); model.capture.tick()
+        try await waitFor("resumed", in: store)
+        #expect(try await store.search(.init("paused")).items.isEmpty)
+        #expect(try await store.settings() == model.settings)
+    }
+    /// 快捷键注册失败不能丢弃同批隐私修改或第二次切换监控的意图，by AI.Coding。
+    @Test func rapidPauseAndResumeKeepsIndependentEdits() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        var saved = SettingsSnapshot()
+        saved.showMenuIcon = false
+        let store = try HistoryStore(location: root, initialSettings: saved)
+        let raw = RawBoard(), model = model(store, raw)
+        model.registerShortcut = { _ in false }
+        model.registerQuickSwitchShortcut = { _ in false }
+        try await model.start(); model.capture.stop()
+        model.toggleRecording()
+        model.updateSettings { $0.hideContents = true; $0.quickSwitcherShortcut = .init(keyCode: 8, modifiers: 2304) }
+        model.toggleRecording()
+        let deadline = ContinuousClock.now + .seconds(5)
+        while !model.settings.hideContents || !model.capture.policy.captureEnabled {
+            try #require(ContinuousClock.now < deadline)
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(model.settings.quickSwitcherShortcut == saved.quickSwitcherShortcut)
+        #expect(!model.recordingPaused && model.message.contains("快速切换快捷键注册冲突"))
+        raw.user("after-toggle"); model.capture.tick()
+        try await waitFor("after-toggle", in: store)
+    }
     /// 新启动自动监听后续变化，但不导入启动前的剪贴板，也不重复提交已启用设置，by AI.Coding。
     @Test func freshLaunchCapturesOnlyNewCopiesWithoutSettingsCommit() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

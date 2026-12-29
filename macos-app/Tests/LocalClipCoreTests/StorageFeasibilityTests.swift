@@ -9,6 +9,43 @@ struct ThrowAt: StorageFaultInjector {
     func check(_ point: FaultPoint) throws { if point == self.point { throw StoreError.diskFull } }
 }
 struct StorageFeasibilityTests {
+    /// 满配额预演只为修改过的页写日志，成功和故障都要逐字节恢复，正式删除仍清零，by AI.Coding。
+    @Test func quotaDryRunAvoidsJournalingLargePayloadAndPreservesCommitPolicy() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let strategy = try CommitStrategy(root: root)
+        let payloadBytes = 8 * MiB
+        try strategy.initialize { db in
+            try db.exec("CREATE TABLE fixture(id INTEGER PRIMARY KEY,data BLOB)")
+            try db.run("INSERT INTO fixture VALUES(1,?)", [.blob(Data(repeating: 7, count: Int(payloadBytes)))])
+            try db.exec("INSERT INTO fixture VALUES(2,zeroblob(1024))")
+        }
+        let original = try Data(contentsOf: strategy.databaseURL)
+        let before = try strategy.measuredBytes()
+        let deletion = "DELETE FROM fixture WHERE id=1"
+        try strategy.commit(quota: .max, dryRun: true) { db in
+            try db.exec(deletion)
+            // 大载荷整段进入日志会阻塞同一存储队列；用实测文件增量而非时间阈值作回归断言。
+            #expect(try strategy.measuredBytes() - before < payloadBytes / 2)
+        }
+        let candidate = strategy.lastCandidateBytes
+        #expect(try Data(contentsOf: strategy.databaseURL) == original)
+        for point in [FaultPoint.candidateCreated, .candidateWritten, .candidateValidated] {
+            let failing = try CommitStrategy(root: root, faults: ThrowAt(point: point))
+            #expect(throws: StoreError.diskFull) {
+                try failing.commit(quota: .max, dryRun: true) { try $0.exec(deletion) }
+            }
+            #expect(try Data(contentsOf: strategy.databaseURL) == original)
+            #expect(try strategy.measuredBytes() == before)
+        }
+        try strategy.commit(quota: .max) { db in
+            #expect(try db.scalarInt("PRAGMA secure_delete") == 1)
+            try db.exec(deletion)
+        }
+        #expect(strategy.lastCandidateBytes == candidate)
+        #expect(try strategy.read { try $0.scalarInt("SELECT id FROM fixture") } == 2)
+    }
+
     /// 真实文件系统拒绝创建回滚日志时提交失败，原库字节与计量不变；不用抛错模拟系统失败，by AI.Coding。
     @Test func AC15_AC26_journalAccessFailureKeepsOriginal() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

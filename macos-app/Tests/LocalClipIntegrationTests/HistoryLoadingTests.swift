@@ -80,7 +80,22 @@ extension HistoryStore {
         #expect(model.items.map(\.id) == viaPrefix && model.queryConditions.isEmpty)
         model.sourceFilter = nil; model.kind = nil; model.query = "app:nothing"; model.searchChanged(debounce: false)
         try await until { !model.historyBusy && model.queryProblems == ["未找到来源 nothing"] }
-        #expect(model.items.count == 3)
+        #expect(model.effectiveScope == "条件未生效")
+        #expect(model.items.isEmpty && !model.canActOnResults && model.selectedID == nil && !model.hasMore)
+        // 同一前缀在来源增删后应重新解析，歧义时不显示范围外的记录，by AI.Coding。
+        model.query = "app:xco"; model.searchChanged(debounce: false)
+        try await until { !model.historyBusy && model.items.count == 2 }
+        let newSource = SourceAttribution(bundleID: "test.Xcoder", name: "Xcoder")
+        let payload = ClipboardPayload([.init([.init(SupportedType.string, Data("extra source".utf8))])])
+        _ = try await store.ingest(.init(payload: payload, source: newSource), at: at + 4)
+        try await until { !model.historyBusy && model.queryProblems.first?.contains("匹配多个") == true }
+        #expect(model.items.isEmpty && !model.canActOnResults)
+        model.query = "app:Xcoder"; model.searchChanged(debounce: false)
+        try await until { !model.historyBusy && model.items.count == 1 }
+        #expect(model.items.first?.source.bundleID == newSource.bundleID && model.queryProblems.isEmpty)
+        model.query = "in:missing xcode"; model.searchChanged(debounce: false)
+        try await until { !model.historyBusy && model.queryProblems == ["未找到分类 missing"] }
+        #expect(model.items.isEmpty && !model.canActOnResults)
     }
     /// A1-1/2：临时库中 in:"带空格分类" 与点击该分类得到同一集合，并与普通词同时生效；未闭合引号不应用分类、按普通文字搜索并提示，by AI.Coding。
     @Test func quotedCategoryPrefixMatchesCategoryClick() async throws {
@@ -156,6 +171,63 @@ extension HistoryStore {
         #expect(!model.historyBusy && model.items.map(\.id) == oldItems)
     }
     #if DEBUG
+    /// 旧尾图从仅来源命中升至首部，另一张图新命中。发布前用户刚选的第 4 条移至第 6 条。
+    @Test(arguments: ["add", "clear", "unchanged"])
+    func recognitionRefreshHonorsLatePanelSelection(_ action: String) async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        var settings = SettingsSnapshot(); settings.imageTextSearchSince = 1
+        let store = try HistoryStore(location: root, initialSettings: settings), model = makeModel(store)
+        let now = SystemClock().now(), term = "panel-invoice"
+        for index in 0..<4 {
+            let bytes = Data("receipt-\(index) \(term)".utf8)
+            _ = try await store.ingest(.init(payload: .init([.init([.init(SupportedType.string, bytes)])])), at: now + Int64(index))
+        }
+        var images: [(id: ClipID, digest: String)] = []
+        for index in 0..<2 {
+            let bytes = Data([UInt8(index + 1)])
+            let source: SourceAttribution = index == 0 ? .init(bundleID: "test.invoice", name: term) : .unknown
+            let payload = ClipboardPayload([.init([.init(SupportedType.png, bytes)])])
+            guard case .inserted(let id) = try await store.ingest(.init(payload: payload, source: source), at: now + 10 + Int64(index)) else {
+                Issue.record("缺少识别图片"); return
+            }
+            images.append((id, ContentFingerprint.hash(bytes)))
+        }
+        model.imageTextIndexer.halted = true
+        model.configureHistoryViewport(width: 1300, cardWidth: HistoryView.cardSide(height: 340))
+        model.query = term
+        try await model.start(); model.capture.stop()
+        try await until { !model.historyBusy && model.items.count == 5 }
+        try #require(model.items.count == 5 && model.items.last?.id == images[0].id)
+        let first = model.items[0].id, fourth = model.items[3].id
+        if action == "clear" { model.choose(model.items[1].id, modifiers: .command) }
+        for image in images {
+            let job = ImageTextJob(clipID: image.id, itemIndex: 0)
+            try #require(try await store.saveImageText(job, digest: image.digest, text: term))
+        }
+        let queries = model.historyWindowQueryCount
+        var pending: CheckedContinuation<Void, Never>?
+        defer { pending?.resume() }
+        model.queryResultForTesting = { await withCheckedContinuation { pending = $0 } }
+        model.refresh()
+        try await until { pending != nil }
+        model.queryResultForTesting = nil
+        if action == "add" { model.choose(fourth, modifiers: .command) }
+        if action == "clear" { model.select(nil) }
+        pending?.resume(); pending = nil
+        try await until { !model.historyBusy }
+        #expect(Set(model.items.prefix(2).map(\.id)) == Set(images.map(\.id)))
+        if action == "add" {
+            #expect(model.items.count == 6 && !model.hasMore && model.items.last?.id == fourth)
+            #expect(model.selectedID == fourth && model.selectedIDs == [first, fourth])
+            #expect(model.historyWindowQueryCount == queries + 2)
+        } else {
+            #expect(model.items.count == 5 && model.hasMore && model.historyWindowQueryCount == queries + 1)
+            if action == "clear" { #expect(model.selectedID == nil && model.selectedIDs.isEmpty) }
+            else { #expect(model.selectedID == first && model.selectedIDs == [first]) }
+        }
+    }
+
     /// 旧查询已返回但被延迟发布，新首屏超过等待期限时仍不能显示旧列表，by AI.Coding。
     @Test func staleCompletedQueryAndSlowPreloadCannotExposeOldResults() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -428,6 +500,26 @@ extension HistoryStore {
         model.loadMore(); try await until { !model.historyBusy && model.items.count == 26 }
         #expect(Set(model.items.map(\.id)).count == model.items.count)
     }
+    @Test func openFileDetailDropsLostCopyOnRecapture() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try HistoryStore(location: root.appendingPathComponent("Store")), model = makeModel(store)
+        let file = root.appendingPathComponent("detail.txt"), now = SystemClock().now()
+        try Data("saved".utf8).write(to: file)
+        let payload = ClipboardPayload([.init([.init(SupportedType.fileURL, Data(file.absoluteString.utf8))])])
+        guard case .inserted(let id) = try await store.ingest(.init(payload: payload), at: now) else { throw StoreError.notFound }
+        try await model.start(); model.capture.stop()
+        try await until { !model.historyBusy && model.selectedID == id }
+        model.showingDetail = true; model.detailVisibilityChanged()
+        try await until { model.detail != nil }
+        try #require(model.detail?.savedFileCopyIndexes == [0])
+        try FileManager.default.removeItem(at: file)
+        _ = try await store.ingest(.init(payload: payload), at: now + 1)
+        try await until { model.detail?.summary.copyCount == 2 && !model.historyBusy }
+        #expect(model.detail?.savedFileCopyIndexes.isEmpty == true)
+        #expect(try await store.detail(id: id, at: now + 1).savedFileCopyIndexes.isEmpty)
+    }
+
     /// 查询或预读期间视口增大，补屏只取缺口，不能多取两整屏，by AI.Coding。
     @Test func resizeWhileLoadingFillsLatestViewport() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -457,6 +549,85 @@ extension HistoryStore {
         try await until { !model.historyBusy && !model.hasMore }
         #expect(model.items.count == 100); #expect(Set(model.items.map(\.id)).count == 100)
         #expect(model.selectedIDs.count == 100)
+    }
+    /// 翻过第 50 条后后台刷新，回滚仍看到尾部命中；同 ID 正文改写后只能按新版本补取。
+    @Test func deepSearchKeepsReadContextsAndReloadsEditedRows() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try HistoryStore(location: root), model = makeModel(store)
+        let now = SystemClock().now(), prefix = String(repeating: "正文", count: 115), term = "deep-context"
+        for index in 0..<76 {
+            let bytes = Data("\(prefix) \(term) original-\(index)".utf8)
+            _ = try await store.ingest(.init(payload: .init([.init([.init(SupportedType.string, bytes)])])), at: now + Int64(index))
+        }
+        let side = HistoryView.cardSide(height: 340)
+        model.configureHistoryViewport(width: 1300, cardWidth: side)
+        model.query = term
+        try await model.start(); model.capture.stop()
+        try await until { !model.historyBusy && !model.items.isEmpty }
+        for _ in 0..<10 where model.hasMore {
+            model.loadMore()
+            try await until { !model.historyBusy }
+        }
+        try #require(model.items.count == 76 && !model.hasMore)
+        let tracked = model.items[57], fingerprint = try #require(tracked.contentFingerprint)
+        try #require(!tracked.preview.contains(term) && tracked.context.contains(term))
+        func scroll(to index: Int) {
+            let offset = HistoryView.cardInset + CGFloat(index) * (side + HistoryView.cardSpacing)
+            model.historyScrolled(offset: offset, epoch: model.listState.snapshot.scrollEpoch)
+        }
+        scroll(to: 69)
+        let new = Data("\(prefix) \(term) inserted".utf8)
+        _ = try await store.ingest(.init(payload: .init([.init([.init(SupportedType.string, new)])])), at: now + 100)
+        try await until { !model.historyBusy && model.items.count == 77 }
+        try #require(model.items[58].id == tracked.id)
+        scroll(to: 58)
+        #expect(model.items[58].context == tracked.context)
+        scroll(to: 69)
+        try await store.updateText(id: tracked.id, text: "\(prefix) \(term) updated", expectedFingerprint: fingerprint)
+        try await until { !model.historyBusy && model.items[58].contentFingerprint != fingerprint }
+        #expect(!model.items[58].context.contains("original-"))
+        let selection = model.selectedIDs
+        scroll(to: 58)
+        try await until { model.items[58].context.contains("updated") }
+        #expect(model.items[58].id == tracked.id && model.items[58].context.contains(term))
+        #expect(model.selectedIDs == selection && !model.hasMore)
+        // End 只加载余下的摘要，滚入尚未读过的深页时补齐，不能把整段正文都载入。
+        model.searchChanged(debounce: false)
+        try await until { !model.historyBusy && model.hasMore }
+        model.edgeSelection(true, extend: false)
+        try await until { !model.historyBusy && model.items.count == 77 }
+        let focus = model.selectedID
+        scroll(to: 58)
+        try await until { model.items[58].context.contains("updated") }
+        #expect(model.selectedID == focus && model.items[69].context == model.items[69].preview)
+    }
+
+    /// 跳到末尾后插入新命中，只排名一次；原选择不丢，新增记录也不混进原全选。
+    @Test(arguments: [false, true]) func deepSearchRefreshRanksOnce(selectAll: Bool) async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try HistoryStore(location: root); try await seed(store, count: 155)
+        let model = makeModel(store)
+        // start 会按默认 340pt 面板重算卡宽，使用与首屏回归一致的五卡视口。
+        model.configureHistoryViewport(width: 1300, cardWidth: HistoryView.cardSide(height: 340))
+        try await model.start(); model.capture.stop(); model.panelVisibilityChanged(true)
+        model.query = "page-item-"; model.searchChanged(debounce: false)
+        try await until { !model.historyBusy && model.items.count == 5 }
+        if selectAll { model.selectAllResults() } else { model.edgeSelection(true, extend: false) }
+        try await until { !model.historyBusy && model.items.count == 155 }
+        let original = model.items.map(\.id), selected = model.selectedIDs, focused = model.selectedID
+        #if DEBUG
+        let rankings = await store.literalRankingCount
+        #endif
+        let payload = ClipboardPayload([.init([.init(SupportedType.string, Data("page-item-new".utf8))])])
+        _ = try await store.ingest(.init(payload: payload), at: SystemClock().now() + 1000)
+        try await until { !model.historyBusy && model.items.first?.preview == "page-item-new" }
+        #if DEBUG
+        #expect(await store.literalRankingCount == rankings + 1)
+        #endif
+        #expect(model.items.dropFirst().map(\.id) == original && !model.hasMore)
+        #expect(model.selectedIDs == selected && model.selectedID == focused)
     }
     /// 消费原生会话的抬起会阻断分类放下；回归直接经过生产事件处理方法，by AI.Coding。
     @Test func nativeSessionReceivesDragAndMouseUp() throws {

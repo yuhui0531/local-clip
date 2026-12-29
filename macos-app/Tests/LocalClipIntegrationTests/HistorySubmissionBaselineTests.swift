@@ -13,9 +13,10 @@ import LocalClipCore
         var settings = SettingsSnapshot()
         settings.timingEnabled = true
         let store = try HistoryStore(location: root, initialSettings: settings)
+        let firstTimestamp = SystemClock().now() - 3000
         for index in 0..<3000 {
             let payload = ClipboardPayload([.init([.init(SupportedType.string, Data("panel-fixture-\(index)".utf8))])])
-            guard case .inserted = try await store.ingest(.init(payload: payload), at: SystemClock().now()) else {
+            guard case .inserted = try await store.ingest(.init(payload: payload), at: firstTimestamp + Int64(index)) else {
                 Issue.record("合成历史入库失败")
                 return
             }
@@ -38,17 +39,20 @@ import LocalClipCore
             app.toggleHistoryForTesting()
             for _ in 0..<300 where samples.count <= index { try await Task.sleep(for: .milliseconds(10)) }
             try #require(samples.count == index + 1)
+            let previousRefresh = model.hiddenRefreshGeneration
             app.toggleHistoryForTesting()
             for _ in 0..<300 where model.panelVisible { try await Task.sleep(for: .milliseconds(10)) }
             try #require(!model.panelVisible)
             if prepared {
-                // 关闭会同步登记首屏准备任务，静默期也计为准备中，by AI.Coding。
-                try #require(model.preparingFirstScreen)
+                // 首屏可能已在轮询前完成，核对本轮任务和最终首卡，by AI.Coding。
+                try #require(model.hiddenRefreshGeneration != previousRefresh)
                 let deadline = ContinuousClock.now + .seconds(5)
                 while model.preparingFirstScreen || model.historyBusy {
                     try #require(ContinuousClock.now < deadline)
                     try await Task.sleep(for: .milliseconds(2))
                 }
+                try #require(model.items.first?.preview == "panel-fixture-2999")
+                try #require(model.selectedID == model.items.first?.id)
             }
         }
         let measured = Array(samples.dropFirst())

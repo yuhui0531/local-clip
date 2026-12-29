@@ -601,9 +601,12 @@ private actor SuspendingPinnedStore: HistoryRepository {
         model.pinClip("clip-visible")
         #expect(forwarded == ["clip-visible"])
 
-        var hidden = SettingsSnapshot()
-        hidden.hideContents = true
-        model.guiApplySettings(hidden)
+        // 走实际保存路径，Release 下也验证隐藏内容后不能再钉住，by AI.Coding。
+        try await model.start()
+        capture.stop()
+        model.updateSettings { $0.hideContents = true }
+        try await wait { model.settings.hideContents }
+        try #require(model.settings.hideContents)
         model.pinClip("clip-hidden")
         #expect(forwarded == ["clip-visible"])
     }

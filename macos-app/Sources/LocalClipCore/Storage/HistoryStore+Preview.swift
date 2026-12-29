@@ -9,7 +9,7 @@ public struct ClipPreviewIndex: Sendable {
 }
 
 extension HistoryStore {
-    /// 不读图片、文件副本或正文。保留同一类型在不同项中的顺序和摘要。
+    /// 不读图片或文件副本。保留同一类型在不同项中的顺序和摘要。
     public func previewIndex(id: ClipID, at: Instant) throws -> ClipPreviewIndex {
         let metadata = try metadata(id: id, at: at)
         guard metadata.summary.outputFingerprint != nil else { throw StoreError.corruptPayload }
@@ -56,7 +56,8 @@ extension HistoryStore {
             }
             try Task.checkCancellation()
             let text = try db.scalarText("SELECT plainText FROM text_content WHERE clipID=? AND itemIndex=?", bindings)
-            let plain = text.isEmpty ? BasicTextDecoder.preferredText(in: .init(representations), using: extractor) : text
+            let plain = BasicTextDecoder.indexedText(text, containsHTML: index.types[item].contains(SupportedType.html))
+                ?? BasicTextDecoder.preferredText(in: .init(representations), using: extractor)
             return PasteboardItemValue(representations, plainText: plain)
         }
     }

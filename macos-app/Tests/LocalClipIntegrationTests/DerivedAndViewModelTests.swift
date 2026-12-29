@@ -184,13 +184,26 @@ struct ImageFixtures {
         let board=MacPasteboardClient(access:raw),capture=CaptureCoordinator(board:board,store:store)
         let model=HistoryViewModel(store:store,capture:capture,paste:PasteCoordinator(board:board,applications:apps,store:store,capture:capture),derived:DerivedContentService(store:store))
         try await model.start(); capture.stop()
-        // 文件系统拒绝保存时不显示配置成功，解除临时gate也不补采暂停期间内容。
+        // 磁盘仍保留原值，本次会话继续暂停。用户主动恢复后不补采暂停期间的内容。
         try FileManager.default.setAttributes([.posixPermissions:0o555],ofItemAtPath:staging.path)
         model.updateSettings { $0.captureEnabled=false }; #expect(capture.state == "正在暂停")
         let failureDeadline=ContinuousClock.now + .seconds(15)
         while !model.message.contains("设置保存失败"), ContinuousClock.now < failureDeadline { try await Task.sleep(for:.milliseconds(10)) }
-        #expect(model.message.contains("设置保存失败")); #expect(try await store.settings().captureEnabled); #expect(capture.policy.captureEnabled)
+        #expect(model.message.contains("设置保存失败") && model.message.contains("本次会话已暂停"))
+        #expect(try await store.settings().captureEnabled)
+        #expect(!capture.policy.captureEnabled && model.recordingPaused)
+        let readsBeforePause = raw.reads.count
+        raw.user("PRIVATE-WHILE-PAUSED"); capture.tick()
+        #expect(raw.reads.count == readsBeforePause)
         try FileManager.default.setAttributes([.posixPermissions:0o755],ofItemAtPath:staging.path)
+        model.resumeRecording()
+        let recoveryDeadline = ContinuousClock.now + .seconds(15)
+        while !capture.policy.captureEnabled {
+            try #require(ContinuousClock.now < recoveryDeadline)
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        capture.tick()
+        #expect(raw.reads.count == readsBeforePause)
         raw.onRead = { _,_ in raw.onRead=nil; model.updateSettings { $0.captureEnabled=false } }
         raw.user("IN-FLIGHT-A"); capture.tick()
         let pauseDeadline=ContinuousClock.now + .seconds(15)

@@ -5,6 +5,7 @@ import Testing
 @testable import LocalClipMac
 @MainActor final class FakeApplications: PasteSessionProviding {
     var sessionForPaste: ((TargetToken) -> any ApplicationClient)?
+    var terminalFocusFailure: String?
     var focusReady = true
     func pasteSession(for target: TargetToken) -> any ApplicationClient {
         sessionForPaste?(target) ?? self
@@ -132,12 +133,14 @@ import Testing
         let capture = CaptureCoordinator(board: board, store: store); try await capture.start(); capture.stop()
         for index in 0..<10 { raw.user("queue-\(index)"); capture.tick() }
         #expect(capture.lastIgnored?.0 == .busy)
-        // 全量并行时 CPU 饥饿可使异步写入超过3秒；满足即退出，放宽上限不拖慢正常路径，by AI.Coding。
-        let deadline = ContinuousClock.now + .seconds(10)
-        while try await store.search(.init()).items.count < 8, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
-        #expect(try await store.search(.init()).items.count == 8)
+        // 此处已停用轮询，直接等待在途队列写完，不与采集任务反复争用数据库。
+        await capture.stopAndDrain()
+        let saved = try await store.search(.init()).items
+        #expect(saved.count == 8)
+        #expect(Set(saved.map(\.preview)) == Set((0..<8).map { "queue-\($0)" }))
         raw.onRead = { _, _ in var settings = capture.policy; settings.captureEnabled = false; capture.updatePolicy(settings) }
-        raw.user("MUST-NOT-SAVE"); capture.tick(); try await Task.sleep(for: .milliseconds(100))
+        raw.user("MUST-NOT-SAVE"); capture.tick()
+        await capture.stopAndDrain()
         #expect(try await store.search(.init("MUST-NOT-SAVE")).items.isEmpty)
         #expect(capture.state == "用户暂停")
     }

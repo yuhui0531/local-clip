@@ -5,7 +5,7 @@ import LocalClipCore
 @testable import LocalClipMac
 
 /// 只在测试布防后于指定提交点抛错；beforeReplace在事务内、COMMIT之前，afterReplace在COMMIT之后。
-private final class StoreFault: StorageFaultInjector, @unchecked Sendable {
+final class StoreFault: StorageFaultInjector, @unchecked Sendable {
     private let lock = NSLock()
     private var remaining = 0, point = FaultPoint.beforeReplace, error = StoreError.diskFull, thrown = 0
     func arm(_ count: Int, at point: FaultPoint = .beforeReplace, error: StoreError = .diskFull) {

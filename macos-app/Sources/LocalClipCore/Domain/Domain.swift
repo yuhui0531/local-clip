@@ -178,7 +178,19 @@ public struct ClipboardSnapshot: Sendable {
     public var captureID: String
     public var changeCount: Int
     public var capturedAt: Instant
-    public var payload: ClipboardPayload
+    /// 只复用本次预处理产出的纯文字，载荷或其中任一表示被修改后按原始字节重新解码。
+    public var payload: ClipboardPayload {
+        didSet {
+            guard hasPreparedText else { return }
+            hasPreparedText = false
+            // 修改原始表示后，旧的派生文字也不能在新表示为空时作为备用值复活。
+            for index in payload.items.indices where oldValue.items.indices.contains(index)
+                && payload.items[index].plainText == oldValue.items[index].plainText {
+                payload.items[index].plainText = nil
+            }
+        }
+    }
+    private(set) var hasPreparedText = false
     public var source: SourceAttribution
     public var policyRevision: Int64
     /// 采集后台解码阶段生成的派生缩略图；不参与内容身份。
@@ -186,6 +198,16 @@ public struct ClipboardSnapshot: Sendable {
     public init(payload: ClipboardPayload, count: Int = 0, at: Instant = SystemClock().now(), source: SourceAttribution = .unknown, revision: Int64 = 0, id: String = UUID().uuidString) {
         self.captureID = id; self.changeCount = count; self.capturedAt = at
         self.payload = payload; self.source = source; self.policyRevision = revision
+    }
+    /// 后台采集阶段完成提取，保留所有表示及项目顺序。未解码成功的 nil 也属于本次结果。
+    package mutating func prepareText(using extract: (Representation) -> String?) {
+        guard !hasPreparedText else { return }
+        var prepared = payload
+        for index in prepared.items.indices {
+            prepared.items[index].plainText = BasicTextDecoder.preferredText(in: payload.items[index], using: extract)
+        }
+        payload = prepared
+        hasPreparedText = true
     }
 }
 public struct Shortcut: Codable, Equatable, Sendable {
@@ -418,6 +440,13 @@ public struct SearchRequest: Sendable {
     public var from: Instant?
     public var until: Instant?
     public var sort: HistorySortOrder
+    /// 面板默认浏览单分类时保留拖动顺序；管理窗口的时间菜单始终按复制时间排序。
+    public var prefersCategoryPosition = true
+    /// 仅无词浏览使用；顺序 SQL 和参数必须共用同一条件。
+    var browsePositionCategory: String? {
+        guard categoryIDs.count == 1, sort == .manual || (sort == .recentDesc && prefersCategoryPosition) else { return nil }
+        return categoryIDs.first
+    }
     /// 无游标时的起始位置；历史管理窗口按页码直接取页，不参与查询身份，by AI.Coding。
     public var offset = 0
     /// 首页同时统计符合条件的总数；面板不需要，默认关闭，by AI.Coding。
@@ -429,7 +458,7 @@ public struct SearchRequest: Sendable {
     /// 来源空串专指未知应用。保留可选值与分类边界，不能让放宽筛选命中旧候选集。
     public var signature: String {
         let values: [String?] = [literal, String(favoritesOnly), kind?.rawValue, sourceBundleID,
-                                 from.map(String.init), until.map(String.init), sort.rawValue] + categoryIDs.sorted()
+                                 from.map(String.init), until.map(String.init), sort.rawValue, String(prefersCategoryPosition)] + categoryIDs.sorted()
         return ContentFingerprint.hash((try? JSONEncoder().encode(values)) ?? Data())
     }
 }

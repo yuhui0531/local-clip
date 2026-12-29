@@ -1,7 +1,8 @@
 // 异步读取的暂停世代及真实私有剪贴板回归，by AI.Coding。
 import AppKit
+import os
 import Testing
-import LocalClipCore
+@testable import LocalClipCore
 @testable import LocalClipMac
 
 @MainActor private final class SuspendedPasteboardAccess: PasteboardAccess {
@@ -53,6 +54,261 @@ private final class CountingBodyProvider: NSObject, NSPasteboardItemDataProvider
 }
 
 @MainActor struct ReviewAsyncPasteboardTests {
+    @Test func quotedMarkupAndInvisibleEntitiesAreNotCaptions() {
+        let hidden = #"<script data-note="A > </script>" data-token="LEAK"></script><img src="x" alt="A > B < C">"#
+        for suffix in ["", "&zwnj;&zwj;", "&ZeroWidthSpace;&Tab;&NewLine;&NoBreak;"] {
+            let item = PasteboardItemValue([.init(SupportedType.html, Data((hidden + suffix).utf8))])
+            #expect(BasicTextDecoder.preferredText(in: item, using: ContentDecoder.extract) == nil)
+            #expect(!RichContent.attributed(item).string.contains("LEAK"))
+        }
+        #expect(HTMLText.extract(hidden + "visible") == "visible")
+        #expect(HTMLText.extract("&amp;zwj;") == "&zwj;")
+    }
+
+    /// 仅有内嵌图片的 HTML 仍能原样取回，空白与零宽段落保持静默过滤，by AI.Coding。
+    @Test func preserveImageOnlyHTML() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try HistoryStore(location: root, extractor: ContentDecoder.extract)
+        let png = try ImageFixtures.image(width: 32, height: 32)
+        let html = Data("<p><IMG src=\"data:image/png;base64,\(png.base64EncodedString())\"></p>".utf8)
+        let payload = ClipboardPayload([.init([.init(SupportedType.html, html)])])
+        let now = SystemClock().now()
+        let decoded = ContentDecoder.decode(.init(payload: payload))
+        #expect(decoded.payload.plainText == nil)
+        let result = try await store.ingest(decoded, at: now)
+        guard case .inserted(let id) = result else { Issue.record("仅图片 HTML 被跳过"); return }
+        let restored = try await store.loadPayload(id: id, at: now)
+        #expect(restored.canonicalData == payload.canonicalData)
+        #expect(restored.plainText == nil)
+        #expect(try await store.metadata(id: id, at: now).hasTextRepresentations == false)
+        #expect(try await store.canCopyAsText([id], at: now) == false)
+        #expect(try await store.textCharacterCount(id: id, at: now) == nil)
+        let text = ClipboardPayload([.init([.init(SupportedType.string, Data("正文".utf8))], plainText: "正文")])
+        let combined = try OutputComposer.combine([text, restored], format: .original)
+        #expect(combined.items == text.items + restored.items)
+        #expect(throws: StoreError.corruptPayload) { try OutputComposer.combine([restored], format: .plainText) }
+        #expect(throws: StoreError.corruptPayload) { try OutputComposer.combine([text, restored], format: .original, join: .blankLine) }
+        for value in ["<p>&nbsp;\u{200B}</p>", "<!-- <img src='removed'> --><p> </p>", "<script>let a = '<img>';</script>"] {
+            let empty = ClipboardPayload([.init([.init(SupportedType.html, Data(value.utf8))])])
+            #expect(try await store.ingest(ContentDecoder.decode(.init(payload: empty)), at: now) == .skipped(.blank))
+        }
+    }
+
+    /// 旧库可能缺少单项索引，或把段落换行、带引号属性里的数据写入索引。
+    @Test(arguments: ["whitespace", "missing", "attribute"])
+    func imageHTMLWithLegacyWhitespaceIndex(_ state: String) async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try HistoryStore(location: root)
+        let now = SystemClock().now()
+        let blank = Representation(SupportedType.string, Data(" \u{200B}".utf8))
+        let image = Representation(SupportedType.html, Data("<p>&nbsp;<img alt='A > B' src='data:image/png;base64,AQ=='></p>".utf8))
+        let payload = ClipboardPayload([.init([.init(SupportedType.string, Data("首项".utf8))]), .init([blank, image])])
+        guard case .inserted(let id) = try await store.ingest(.init(payload: payload), at: now) else { throw StoreError.ioFailure }
+        let db = try SQLiteConnection(root.appendingPathComponent("History/history.sqlite"))
+        if state == "missing" {
+            try db.run("DELETE FROM text_content WHERE clipID=? AND itemIndex=1", [.text(id)])
+        } else {
+            let legacy = SQLValue.text(state == "attribute" ? " B' src='data:image/png;base64,AQ=='>\n" : " \u{200B}\n")
+            try db.run("UPDATE text_content SET plainText=?,normalizedText=? WHERE clipID=? AND itemIndex=1", [legacy, legacy, .text(id)])
+        }
+        try db.close()
+        let restored = try await store.loadPayload(id: id, at: now)
+        #expect(restored.canonicalData == payload.canonicalData)
+        #expect(restored.items.first?.plainText == "首项")
+        #expect(restored.items.last?.plainText == nil)
+        #expect(restored.plainText == nil)
+        let index = try await store.previewIndex(id: id, at: now)
+        #expect(!index.metadata.hasTextRepresentations)
+        #expect(try await store.previewItem(index, item: 1, at: now).plainText == nil)
+        #expect(try await store.canCopyAsText([id], at: now) == false)
+        #expect(try await store.textCharacterCount(id: id, at: now) == 2)
+    }
+
+    /// 首次检索先屏蔽旧属性残片，后台校正摘要。没有闭合符的旧残片和被截断的摘要同样处理。
+    @Test(arguments: ["between", "truncated", "recapture", "lateAttribute", "entity"])
+    func legacyHTMLSearchAndPreviewRecovery(_ scenario: String) async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let writer = try HistoryStore(location: root), now = SystemClock().now()
+        let word = scenario == "entity" ? "&zwnj;" : "attr-alone"
+        let leaked = scenario == "truncated" ? " attr-alone' src='data:image/png;base64," + String(repeating: "A", count: 360) + "'>" : " \(word) "
+        let source = scenario == "lateAttribute" ? "data:image/png;base64," + String(repeating: "A", count: 4096) : "x"
+        let html: String
+        switch scenario {
+        case "truncated": html = "<img alt='A >" + leaked
+        case "entity": html = "<img src='x'>" + leaked
+        default: html = "<img src='\(source)' alt='A > attr-alone < C'>"
+        }
+        let payload = ClipboardPayload([.init([.init(SupportedType.string, Data("kept".utf8))]),
+                                        .init([.init(SupportedType.html, Data(html.utf8))])])
+        guard case .inserted(let id) = try await writer.ingest(.init(payload: payload), at: now) else { throw StoreError.ioFailure }
+        let path = root.appendingPathComponent("History/history.sqlite")
+        let db = try SQLiteConnection(path)
+        let stale = String(("kept\n" + leaked).prefix(180))
+        try db.run("UPDATE clips SET previewText=? WHERE id=?", [.text(stale), .text(id)])
+        try db.run("UPDATE text_content SET plainText=?,normalizedText=? WHERE clipID=? AND itemIndex=1",
+                   [.text(leaked), .text(SearchNormalizer.normalize(leaked)), .text(id)])
+        try db.close()
+        let store = try HistoryStore(location: root)
+        #expect(try await store.search(.init(word)).items.isEmpty)
+        let result = try await store.search(.init("kept"))
+        let manager = try await store.searchSummaries(.init("kept"))
+        let window = try await store.historyWindow(.init("kept"), minimum: 1, selected: [], tail: [id])
+        for page in [result, manager, window] {
+            #expect(page.items.first?.preview == "kept" && page.items.first?.context == "kept")
+        }
+        #expect(try await store.canCopyAsText([id], at: now) == false)
+        let before = try SQLiteConnection(path, readonly: true)
+        #expect(try before.scalarText("SELECT previewText FROM clips WHERE id=?", [.text(id)]) == stale)
+        try before.close()
+        if scenario == "recapture" {
+            let recopy = ContentDecoder.decode(.init(payload: payload))
+            #expect(try await store.ingest(recopy, at: now + 1) == .deduplicated(id))
+        } else {
+            #expect(try await store.rebuildSearchIndex(limit: 1) == 1)
+        }
+        #expect(try await store.rebuildSearchIndex(limit: 1) == 0)
+        let persisted = try HistoryStore(location: root)
+        let page = try await persisted.search(.init())
+        #expect(page.items.count == 1 && page.items.first?.preview == "kept")
+        #expect(page.items.first?.copyCount == (scenario == "recapture" ? 2 : 1))
+        #expect(try await persisted.search(.init(word)).items.isEmpty)
+        let restored = try await persisted.loadPayload(id: id, at: now + 1)
+        #expect(restored.canonicalData == payload.canonicalData && restored.items.last?.plainText == nil)
+        let after = try SQLiteConnection(path, readonly: true)
+        #expect(try after.scalarInt("SELECT COUNT(*) FROM text_content WHERE clipID=? AND itemIndex=1 AND plainText='' AND normalizedText=''", [.text(id)]) == 1)
+        try after.close()
+    }
+
+    @Test func validHTMLComparisonIsNotRewritten() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let writer = try HistoryStore(location: root)
+        let html = Representation(SupportedType.html, Data("<p>valid A &gt; B</p>".utf8))
+        _ = try await writer.ingest(.init(payload: .init([.init([html])])), at: SystemClock().now())
+        let reads = OSAllocatedUnfairLock(initialState: 0)
+        let store = try HistoryStore(location: root, extractor: { rep in
+            reads.withLock { $0 += 1 }
+            return ContentDecoder.extract(rep)
+        })
+        let first = try await store.search(.init("valid"))
+        #expect(first.items.first?.context == "valid A > B\n")
+        #expect(try await store.rebuildSearchIndex() == 0)
+        #expect(try await store.rebuildSearchIndex() == 0)
+        let next = try await store.search(.init("A > B"))
+        #expect(next.revision == first.revision && next.items.count == 1)
+        #expect(reads.withLock { $0 } <= 1)
+    }
+
+    /// 普通空白 HTML 在多项中仍是可用的分隔。缺索引时只回源一次，其他选择入口共享结果。
+    @Test(arguments: [true, false])
+    func htmlSeparatorMatchesPlainOutput(_ removeIndex: Bool) async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let reads = OSAllocatedUnfairLock(initialState: 0)
+        let store = try HistoryStore(location: root, extractor: { rep in
+            if rep.type == SupportedType.html { reads.withLock { $0 += 1 } }
+            return ContentDecoder.extract(rep)
+        })
+        let now = SystemClock().now()
+        let payload = ClipboardPayload([.init([.init(SupportedType.string, Data("首项".utf8))]),
+                                        .init([.init(SupportedType.html, Data("<p> </p>".utf8))])])
+        guard case .inserted(let id) = try await store.ingest(ContentDecoder.decode(.init(payload: payload)), at: now) else { throw StoreError.ioFailure }
+        if removeIndex {
+            let db = try SQLiteConnection(root.appendingPathComponent("History/history.sqlite"))
+            try db.run("DELETE FROM text_content WHERE clipID=? AND itemIndex=1", [.text(id)])
+            try db.close()
+        }
+        #expect(try await store.canCopyAsText([id], at: now))
+        #expect(try await store.metadata(id: id, at: now).hasTextRepresentations)
+        #expect(reads.withLock { $0 } == 1)
+        let restored = try await store.loadPayload(id: id, at: now)
+        #expect(try OutputComposer.combine([restored], format: .plainText).plainText == "首项\n \n")
+    }
+
+    /// 图片的空白备用文字不能让队列推进，真正说明文字不受表示顺序或缺少索引影响。
+    @Test(arguments: [true, false])
+    func imageTextFallbackRequiresVisibleCaption(_ imageFirst: Bool) async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try HistoryStore(location: root, extractor: ContentDecoder.extract)
+        let image = Representation(SupportedType.png, try ImageFixtures.image(width: 32, height: 32))
+        let now = SystemClock().now()
+        var accepted = Set<ClipID>()
+        for (backup, html, expected) in [("\n", "", nil as String?), ("\u{200B}", "<p> </p>", nil),
+                                         ("  说明  ", "", "  说明  "), ("\n", "<p>正文</p>", "正文\n")] {
+            var reps = [Representation(SupportedType.string, Data(backup.utf8))]
+            if !html.isEmpty { reps.append(.init(SupportedType.html, Data(html.utf8))) }
+            reps.insert(image, at: imageFirst ? 0 : reps.count)
+            let payload = ClipboardPayload([.init(reps)])
+            let decoded = ContentDecoder.decode(.init(payload: payload))
+            #expect(decoded.payload.plainText == expected)
+            guard case .inserted(let id) = try await store.ingest(decoded, at: now) else { throw StoreError.ioFailure }
+            let db = try SQLiteConnection(root.appendingPathComponent("History/history.sqlite"))
+            try db.run("DELETE FROM text_content WHERE clipID=?", [.text(id)])
+            try db.close()
+            let available = expected != nil
+            let index = try await store.previewIndex(id: id, at: now)
+            #expect(index.metadata.hasTextRepresentations == available)
+            #expect(try await store.previewItem(index, item: 0, at: now).plainText == expected)
+            #expect(try await store.canCopyAsText(accepted.union([id]), at: now) == available)
+            #expect(try await store.textCharacterCount(id: id, at: now) == expected?.count)
+            let restored = try await store.loadPayload(id: id, at: now)
+            #expect(restored.canonicalData == payload.canonicalData && restored.plainText == expected)
+            if available {
+                accepted.insert(id)
+                #expect(try OutputComposer.combine([restored], format: .plainText).plainText == expected)
+            } else {
+                #expect(throws: StoreError.corruptPayload) { try OutputComposer.combine([restored], format: .plainText) }
+            }
+        }
+    }
+
+    /// 有效文字保留原有空白；显式纯文本可取正文，原格式多选仍保留内嵌图片。
+    @Test func imageHTMLWithVisibleText() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try HistoryStore(location: root)
+        let now = SystemClock().now()
+        let html = Representation(SupportedType.html, Data("<p> 正文 <img alt=\"A > B\" src='embedded.png'></p>".utf8))
+        let payload = ClipboardPayload([.init([.init(SupportedType.string, Data("\n".utf8)), html])])
+        guard case .inserted(let id) = try await store.ingest(.init(payload: payload), at: now) else { throw StoreError.ioFailure }
+        let restored = try await store.loadPayload(id: id, at: now)
+        #expect(try await store.metadata(id: id, at: now).hasTextRepresentations)
+        #expect(try await store.canCopyAsText([id], at: now))
+        #expect(try OutputComposer.combine([restored], format: .plainText).plainText == " 正文 \n")
+        let preview = RichContent.attributed(try #require(restored.items.first)).string
+        #expect(preview.contains("正文") && !preview.contains("embedded.png"))
+        let combined = try OutputComposer.combine([restored, restored], format: .original)
+        #expect(combined.items == restored.items + restored.items)
+    }
+
+    /// 已预解码的快照不再占用存储队列解析富文本，载荷一旦改写必须从新字节重新提取。
+    @Test func reuseDecodedSnapshotOnlyWhileUnchanged() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let reads = OSAllocatedUnfairLock(initialState: 0)
+        let store = try HistoryStore(location: root, extractor: { representation in
+            reads.withLock { $0 += 1 }
+            return ContentDecoder.extract(representation)
+        })
+        let payload = ClipboardPayload([.init([.init(SupportedType.html, Data("<b>before</b>".utf8))])])
+        var snapshot = ContentDecoder.decode(.init(payload: payload))
+        _ = try await store.ingest(snapshot, at: snapshot.capturedAt)
+        #expect(reads.withLock { $0 } == 0)
+        snapshot.payload.items[0].representations[0].data = Data("<b>after</b>".utf8)
+        snapshot.captureID = UUID().uuidString
+        _ = try await store.ingest(snapshot, at: snapshot.capturedAt)
+        #expect(reads.withLock { $0 } == 1)
+        #expect(try await store.search(.init("after")).items.map(\.preview) == ["after"])
+        // 新表示为空时也不能用旧的解码结果作为备用文字。
+        snapshot = ContentDecoder.decode(snapshot)
+        snapshot.payload.items[0].representations[0].data = Data("<p> </p>".utf8)
+        #expect(try await store.ingest(snapshot, at: snapshot.capturedAt) == .skipped(.blank))
+    }
+
     @Test(arguments: ["delete", "clear", "unrelated"])
     func deletionWhileApprovedBodyIsReturning(_ operation: String) async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

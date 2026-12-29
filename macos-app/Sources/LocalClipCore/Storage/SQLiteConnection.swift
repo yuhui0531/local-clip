@@ -4,6 +4,18 @@ import CSQLite
 enum SQLValue { case text(String), integer(Int64), blob(Data), null }
 final class SQLiteConnection {
     private var handle: OpaquePointer?
+    private let literalMatcher = SQLLiteralMatcher()
+    var longTextMatches: LongTextMatches? {
+        get { literalMatcher.windows }
+        set { literalMatcher.windows = newValue }
+    }
+    var scannedRanks: [Int64: Int32] {
+        get { literalMatcher.scannedRanks }
+        set { literalMatcher.scannedRanks = newValue }
+    }
+    var pendingLongText: (id: ClipID, plain: String, normalized: String, mixedHTML: Bool)?
+    var deferredLongText = false
+    var indexedTailLookup = false
     let url: URL
     /// 打开后先只读检查版本，避免旧程序修改高版本库。
     init(_ url: URL, readonly: Bool = false) throws {
@@ -13,17 +25,40 @@ final class SQLiteConnection {
             if let handle { sqlite3_close(handle) }; handle = nil; throw StoreError.ioFailure
         }
         sqlite3_busy_timeout(handle, 3000)
-        // 字面匹配直接借用SQLite当前值的字节；只缓存少量来源名，不常驻全文。
-        let matcher = Unmanaged.passRetained(SQLLiteralMatcher()).toOpaque()
-        guard sqlite3_create_function_v2(handle, "clip_literal_rank", 3, SQLITE_UTF8 | SQLITE_DETERMINISTIC, matcher, { context, count, values in
-            guard count == 3, let context, let values, let pointer = sqlite3_user_data(context) else { sqlite3_result_int(context, 4); return }
+        // 仅在同一读快照的查询中安装匹配窗口。缓存未覆盖的记录由 COALESCE 惰性读取正文。
+        let matcher = Unmanaged.passRetained(literalMatcher).toOpaque()
+        guard sqlite3_create_function_v2(handle, "clip_literal_rank", 4, SQLITE_UTF8 | SQLITE_DETERMINISTIC, matcher, { context, count, values in
+            guard count == 4, let context, let values, let pointer = sqlite3_user_data(context) else { sqlite3_result_int(context, 4); return }
             let matcher = Unmanaged<SQLLiteralMatcher>.fromOpaque(pointer).takeUnretainedValue()
             let bodyCount = Int(sqlite3_value_bytes(values[0])), needleCount = Int(sqlite3_value_bytes(values[1]))
             let body = sqlite3_value_blob(values[0]), needle = sqlite3_value_blob(values[1])
             let name = sqlite3_value_text(values[2])
-            sqlite3_result_int(context, matcher.rank(body: body, count: bodyCount, needle: needle, needleCount: needleCount,
+            let row = bodyCount >= LongTextMatches.minimumSize ? sqlite3_value_int64(values[3]) : nil
+            sqlite3_result_int(context, matcher.rank(row: row, body: body, count: bodyCount, needle: needle, needleCount: needleCount,
                                                    source: name, sourceCount: Int(sqlite3_value_bytes(values[2]))))
         }, nil, nil, { pointer in if let pointer { Unmanaged<SQLLiteralMatcher>.fromOpaque(pointer).release() } }) == SQLITE_OK else { throw StoreError.ioFailure }
+        let lookup = Unmanaged.passRetained(literalMatcher).toOpaque()
+        guard sqlite3_create_function_v2(handle, "clip_cached_rank", 3, SQLITE_UTF8, lookup, { context, count, values in
+            guard count == 3, let context, let values, let pointer = sqlite3_user_data(context) else { return }
+            let matcher = Unmanaged<SQLLiteralMatcher>.fromOpaque(pointer).takeUnretainedValue()
+            let row = sqlite3_value_int64(values[0])
+            guard let rank = matcher.scannedRanks[row] ?? matcher.windows?.rank(row: row) else {
+                sqlite3_result_null(context); return
+            }
+            if rank < 4 { sqlite3_result_int(context, rank); return }
+            let name = sqlite3_value_text(values[1])
+            let result = matcher.rank(row: nil, body: nil, count: 0, needle: sqlite3_value_blob(values[2]),
+                                      needleCount: Int(sqlite3_value_bytes(values[2])),
+                                      source: name, sourceCount: Int(sqlite3_value_bytes(values[1])))
+            sqlite3_result_int(context, result)
+        }, nil, nil, { pointer in if let pointer { Unmanaged<SQLLiteralMatcher>.fromOpaque(pointer).release() } }) == SQLITE_OK else { throw StoreError.ioFailure }
+        // 多项 HTML 的旧索引可能含段落换行或零宽空白，按采集规则逐项确认可见文字。
+        guard sqlite3_create_function_v2(handle, "clip_has_text", 1, SQLITE_UTF8 | SQLITE_DETERMINISTIC, nil, { context, count, values in
+            guard count == 1, let values, let text = sqlite3_value_text(values[0]) else { sqlite3_result_int(context, 0); return }
+            let bytes = UnsafeBufferPointer(start: text, count: Int(sqlite3_value_bytes(values[0])))
+            guard !bytes.isEmpty, let value = String(bytes: bytes, encoding: .utf8) else { sqlite3_result_int(context, 0); return }
+            sqlite3_result_int(context, BasicTextDecoder.isBlank(value) ? 0 : 1)
+        }, nil, nil, nil) == SQLITE_OK else { throw StoreError.ioFailure }
         // 图片筛选与卡片共用同一判定，文件引用的路径是否为可解码图片，by AI.Coding。
         guard sqlite3_create_function_v2(handle, "clip_image_path", 1, SQLITE_UTF8 | SQLITE_DETERMINISTIC, nil, { context, count, values in
             guard count == 1, let values, let text = sqlite3_value_text(values[0]) else { sqlite3_result_int(context, 0); return }
@@ -140,25 +175,29 @@ extension Dictionary where Key == String, Value == SQLValue {
 
 // 每个只读连接独占匹配器，NFC规范化仅对有限来源名称做一次，by AI.Coding。
 private final class SQLLiteralMatcher {
+    var windows: LongTextMatches?
+    var scannedRanks: [Int64: Int32] = [:]
     private var sources: [String: Data] = [:]
     private var lastQuery = Data()
     private var lastSource = Data()
     private var lastNormalizedSource = Data()
 
     /// SQLite 字节仅在本次回调期间有效，跨行复用的查询和来源都持有独立副本。
-    func rank(body: UnsafeRawPointer?, count: Int, needle: UnsafeRawPointer?, needleCount: Int,
+    func rank(row: Int64?, body: UnsafeRawPointer?, count: Int, needle: UnsafeRawPointer?, needleCount: Int,
               source: UnsafePointer<UInt8>?, sourceCount: Int) -> Int32 {
         guard let needle, needleCount > 0 else { return 4 }
         if let body, count >= needleCount, memcmp(body, needle, needleCount) == 0 {
             return count == needleCount ? 0 : 1
         }
-        if !matches(lastQuery, bytes: needle, count: needleCount) {
-            lastQuery = Data(bytes: needle, count: needleCount)
+        if let row, let body, let windows, let rank = windows.collect(row: row, body: body, count: count) {
+            if rank < 4 { return rank }
+            return sourceRank(source, sourceCount, needle, needleCount)
         }
-        if let body, count > needleCount {
-            let text = Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: body), count: count, deallocator: .none)
-            if text.range(of: lastQuery) != nil { return 2 }
-        }
+        if let body, count > needleCount, contains(body, count: count, needle: needle, length: needleCount) { return 2 }
+        return sourceRank(source, sourceCount, needle, needleCount)
+    }
+    private func sourceRank(_ source: UnsafePointer<UInt8>?, _ sourceCount: Int,
+                            _ needle: UnsafeRawPointer, _ needleCount: Int) -> Int32 {
         guard let source, sourceCount > 0 else { return 4 }
         if !matches(lastSource, bytes: source, count: sourceCount) {
             let name = String(decoding: UnsafeBufferPointer(start: source, count: sourceCount), as: UTF8.self)
@@ -174,6 +213,35 @@ private final class SQLLiteralMatcher {
             memmem(bytes.baseAddress!, bytes.count, needle, needleCount) == nil ? 4 : 3
         }
     }
+    /// 开头已核对过。短查询先找首字节，常见的稀疏未命中只需一次向量化扫描。
+    private func contains(_ body: UnsafeRawPointer, count: Int, needle: UnsafeRawPointer, length: Int) -> Bool {
+        var start = body + 1
+        if length <= 128 {
+            let first = Int32(needle.load(as: UInt8.self)), end = body + (count - length + 1)
+            for _ in 0..<8 {
+                guard start < end, let hit = memchr(start, first, end - start) else { return false }
+                if length == 1 || memcmp(hit, needle, length) == 0 { return true }
+                start = UnsafeRawPointer(hit) + 1
+            }
+            // 密集首字节可用词中不同的字节定位。偏移还原后仍需逐字节核实整个词。
+            if let anchor = (1..<length).last(where: { needle.load(fromByteOffset: $0, as: UInt8.self) != first }) {
+                let byte = Int32(needle.load(fromByteOffset: anchor, as: UInt8.self))
+                for _ in 0..<8 {
+                    guard start < end, let found = memchr(start + anchor, byte, end - start) else { return false }
+                    let hit = UnsafeRawPointer(found) - anchor
+                    if memcmp(hit, needle, length) == 0 { return true }
+                    start = hit + 1
+                }
+            }
+        }
+        // 密集首字节或长查询转回 Foundation，只检查尚未排除的后缀，限制重复前缀的比较次数。
+        let remaining = count - (start - body)
+        guard remaining >= length else { return false }
+        if !matches(lastQuery, bytes: needle, count: length) { lastQuery = Data(bytes: needle, count: length) }
+        let data = Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: start), count: remaining, deallocator: .none)
+        return data.range(of: lastQuery) != nil
+    }
+    /// 比较借用字节与连接私有缓存，不保留 SQLite 内部指针。
     private func matches(_ cached: Data, bytes: UnsafeRawPointer, count: Int) -> Bool {
         cached.count == count && cached.withUnsafeBytes { memcmp($0.baseAddress!, bytes, count) == 0 }
     }

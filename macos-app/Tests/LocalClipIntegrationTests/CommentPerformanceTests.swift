@@ -158,6 +158,34 @@ import Testing
         let encoder = JSONEncoder(); encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         try encoder.encode(value).write(to: url, options: .atomic)
     }
+    #if DEBUG
+    /// 针对真实 SQLite 验证每个选择版本只做一轮分批检查，重建工具栏不重复发起查询。
+    @Test func selectedTextBatchesReuseFiveThousandRows() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        _ = try await Task.detached { try Self.seed(root: root, count: 5000) }.value
+        let store = try HistoryStore(location: root), state = HistorySelectionText()
+        let ids = Set((0..<5000).map { "comment-perf-\($0)" })
+        let id = "comment-perf-0", now = SystemClock().now()
+        var key = HistoryFooterState.TextCapabilityKey(ids: ids)
+        let original = try await store.metadata(id: id, at: now)
+        let fingerprint = try #require(original.summary.contentFingerprint)
+        key.fingerprints[id] = fingerprint
+        for version in 1...2 {
+            state.reset(to: key)
+            for _ in 0..<6 {
+                await state.load(key) { (try? await store.canCopyAsText($0, at: now)) == true }
+            }
+            #expect(state.allowed)
+            #expect(await store.textCapabilityBatchCount == version * 10)
+            if version == 1 {
+                try await store.updateText(id: id, text: "changed", expectedFingerprint: fingerprint)
+                let edited = try await store.metadata(id: id, at: now)
+                key.fingerprints[id] = edited.summary.contentFingerprint
+            }
+        }
+    }
+    #endif
     nonisolated private static func seed(root: URL, count: Int) throws -> Manifest {
         try FileManager.default.createDirectory(at: root.appendingPathComponent("History"), withIntermediateDirectories: true)
         let path = root.appendingPathComponent("History/history.sqlite")

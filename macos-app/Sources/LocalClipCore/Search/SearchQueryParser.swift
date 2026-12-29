@@ -13,6 +13,12 @@ public struct ParsedQuery: Equatable, Sendable {
     public var labels: [String] = []
     /// 写了前缀但无法应用的原因，如"未找到来源 xx"；该条件不生效。
     public var problems: [String] = []
+    /// 仅阻断解析后会被丢弃的限定条件。未闭合的引号仍按原文匹配，by AI.Coding。
+    public private(set) var blockingProblems: [String] = []
+    fileprivate mutating func rejectFilter(_ message: String) {
+        problems.append(message)
+        blockingProblems.append(message)
+    }
     public init(literal: String) { self.literal = literal }
 }
 public enum SearchQueryParser {
@@ -74,12 +80,12 @@ public enum SearchQueryParser {
                 let matches = exact.isEmpty ? sources.filter { $0.name.lowercased().hasPrefix(needle) || $0.bundleID?.lowercased().hasPrefix(needle) == true } : exact
                 if matches.count == 1, let source = matches.first {
                     result.sourceBundleID = source.bundleID ?? ""; label(name, "来源 " + source.name)
-                } else if matches.isEmpty { result.problems.append("未找到来源 " + value) }
-                else { result.problems.append("来源“\(value)”匹配多个：" + matches.prefix(5).map(\.name).joined(separator: "、")) }
+                } else if matches.isEmpty { result.rejectFilter("未找到来源 " + value) }
+                else { result.rejectFilter("来源“\(value)”匹配多个：" + matches.prefix(5).map(\.name).joined(separator: "、")) }
             case "in":
                 if let category = categories.first(where: { $0.name.lowercased() == value.lowercased() }) {
                     result.categoryIDs.insert(category.id); categoryNames.append(category.name)
-                } else { result.problems.append("未找到分类 " + value) }
+                } else { result.rejectFilter("未找到分类 " + value) }
             default:
                 guard let bound = date(value, now: now, after: name == "after") else { continue }
                 if name == "after" { result.from = bound.instant } else { result.until = bound.instant }

@@ -97,8 +97,19 @@ import Darwin
             return Plan(fileType: type, fileExtension: ext, format: .original(type: type, fileExtension: ext))
         }
         if types.contains(SupportedType.url) { return nil }
-        let (text, markup) = try await Task.detached { (try ContentExportProvider.plainText(access: access, index: index, types: types), try ContentExportProvider.markupSource(access: access, index: index, types: types)) }.value
-        guard let text else { return nil }
+        let (text, markup, imageOnlyHTML) = try await Task.detached { () throws -> (String?, String?, Bool) in
+            let text = try plainText(access: access, index: index, types: types)
+            if text == nil, types.contains(SupportedType.html) {
+                // 内嵌图片可能超出代码排版验证预算，按完整原表示判断，不能截断或导出为空文本。
+                let data = try access.itemData(index: index, type: SupportedType.html)
+                return (nil, nil, HTMLText.containsImage(.init(SupportedType.html, data)))
+            }
+            return (text, try markupSource(access: access, index: index, types: types), false)
+        }.value
+        guard let text else {
+            guard imageOnlyHTML else { return nil }
+            return Plan(fileType: SupportedType.html, fileExtension: "html", format: .original(type: SupportedType.html, fileExtension: "html"))
+        }
         // 拖动开始即需声明文件类型：只有完整正文验证通过的语言才决定扩展名；超出判定预算返回未确定，按文本或原表示导出。
         let language = await SyntaxHighlighter.shared.guess(of: text).verifiedLanguage
         let format = ContentInspector.exportFormat(plainText: text, language: language, types: types, markup: markup)
@@ -110,7 +121,7 @@ import Darwin
     }
     /// 优先已保存的纯文字表示；只有RTF/HTML时本地解码，不加载外部资源。
     nonisolated static func plainText(access: ClipExportAccess, index: Int, types: [String]) throws -> String? {
-        try BasicTextDecoder.preferredText(fallback: nil, using: ContentDecoder.extract) { type in
+        try BasicTextDecoder.preferredText(fallback: nil, hasImage: types.contains(where: ImageTextJob.imageTypes.contains), using: ContentDecoder.extract) { type in
             guard type != SupportedType.fileURL, types.contains(type) else { return nil }
             return .init(type, try access.itemData(index: index, type: type))
         }
@@ -264,9 +275,8 @@ private final class CodeDragData: NSObject, NSPasteboardItemDataProvider, Sendab
 private func exportValue(access: ClipExportAccess, index: Int, types: [String], token: String, type: NSPasteboard.PasteboardType) -> Any? {
     if type.rawValue == HistoryViewModel.categoryDragType { return Data(token.utf8) }
     if type.rawValue == SupportedType.string, !types.contains(SupportedType.string) {
-        for original in [SupportedType.url,SupportedType.rtf,SupportedType.html] where types.contains(original) {
-            if let data = try? access.itemData(index:index,type:original), let text = ContentDecoder.extract(.init(original,data)) { return Data(text.utf8) }
-        }
+        guard let text = try? ContentExportProvider.plainText(access: access, index: index, types: types) else { return nil }
+        return Data(text.utf8)
     }
     return try? access.itemData(index: index, type: type.rawValue)
 }
@@ -305,7 +315,9 @@ private final class ClipWriter: NSObject, NSPasteboardWriting {
         delegate = owner
     }
     override func writableTypes(for pasteboard: NSPasteboard) -> [NSPasteboard.PasteboardType] {
-        let own = publicTypes(types) + [HistoryViewModel.categoryDragType] + (imageData == nil ? [] : [SupportedType.fileURL])
+        // 非图片承诺已预读派生文字。没有正文时只声明已保存的格式，避免承诺不存在的纯文字。
+        let offered = imageData != nil || eager[SupportedType.string] != nil ? publicTypes(types) : types
+        let own = offered + [HistoryViewModel.categoryDragType] + (imageData == nil ? [] : [SupportedType.fileURL])
         return super.writableTypes(for: pasteboard) + (own + eager.keys.filter { !own.contains($0) }.sorted()).map { NSPasteboard.PasteboardType($0) }
     }
     /// 文件承诺与正文保持原路径，内部分类身份在建立会话时即可读取，by AI.Coding。
@@ -399,7 +411,10 @@ struct HistoryDragBridge: NSViewRepresentable {
     var passThroughRect: CGRect = .zero
     /// 保留实际标题命中区域，默认正文点击仍归拖放桥，by AI.Coding。
     func makeNSView(context: Context) -> DragView { let view = DragView(); view.model = model; view.id = id; view.headerRect = headerRect; view.passThroughRect = passThroughRect; view.install(); return view }
-    func updateNSView(_ view: DragView, context: Context) { view.model = model; view.id = id; view.headerRect = headerRect; view.passThroughRect = passThroughRect }
+    func updateNSView(_ view: DragView, context: Context) {
+        view.model = model; view.id = id; view.headerRect = headerRect; view.passThroughRect = passThroughRect
+        if !model.canDisplayContents { view.releasePress() }
+    }
     /// 背景桥覆盖整张卡片区域，不依赖无固有尺寸NSView的默认布局，by AI.Coding。
     func sizeThatFits(_ proposal: ProposedViewSize, nsView: DragView, context: Context) -> CGSize? {
         CGSize(width: proposal.width ?? 0, height: proposal.height ?? 0)
@@ -427,6 +442,7 @@ struct HistoryDragBridge: NSViewRepresentable {
         static func views(in window: NSWindow) -> [DragView] { views.allObjects.filter { $0.window === window } }
         /// 托管目的地按实际卡片裁剪范围选插入锚点，间距也归最近卡片；不以拖动预览位置命中。
         static func dropTarget(at point: NSPoint, in window: NSWindow, model: HistoryViewModel) -> (view: DragView, after: Bool)? {
+            guard model.canDisplayContents else { return nil }
             let candidates = views.allObjects.filter { view in
                 guard view.window === window, view.model === model, !view.isHiddenOrHasHiddenAncestor else { return false }
                 let visible = view.bounds.intersection(view.visibleRect)
@@ -445,6 +461,8 @@ struct HistoryDragBridge: NSViewRepresentable {
             Self.monitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown,.leftMouseDragged,.leftMouseUp]) { event in
                 if event.type == .leftMouseDown {
                     Self.active = Self.views.allObjects.first { view in
+                        // SwiftUI 遮罩不会移除原生视图；隐藏卡片不得抢走“显示内容”的按下事件。
+                        guard view.model?.canDisplayContents == true else { return false }
                         let point = view.convert(event.locationInWindow, from: nil)
                         // 非裁剪NSView的visibleRect可能延伸到整个父视口；必须同时命中自身bounds，by AI.Coding。
                         return event.window === view.window && view.bounds.contains(point) && view.visibleRect.contains(point)
@@ -473,9 +491,15 @@ struct HistoryDragBridge: NSViewRepresentable {
         }
         /// 原生会话接管后必须收到拖动和抬起事件，否则AppKit无法向分类目标派发放下，by AI.Coding。
         func handPointerToNativeSession() { nativeSessionActive = true; dataProviderRegistrationFailed = false }
+        /// 隐藏发生在按下和抬起之间时，同步作废旧手势，避免显示后继续操作原卡片。
+        func releasePress() {
+            guard !nativeSessionActive else { return }
+            down = nil; pressedID = nil; dragged = false
+            if Self.active === self { Self.active = nil }
+        }
         func handle(_ event: NSEvent) -> NSEvent? {
             if nativeSessionActive { return event }
-            guard let model else { return event }
+            guard let model, model.canDisplayContents else { releasePress(); return event }
             // 面板内确认浮层在最上层：整段左键交还SwiftUI按钮与遮罩，不选择、不拖动、不双击粘贴，by AI.Coding。
             if model.panelConfirmation != nil { down = nil; pressedID = nil; dragged = false; return event }
             // 在卡片选择/改名前消费浮层关闭手势，包括紧随其后的双击第二下。
@@ -526,10 +550,11 @@ struct HistoryDragBridge: NSViewRepresentable {
                 do {
                     // 下一次准备先等上一轮回收，避免复用路径后被旧清理任务删除，by AI.Coding。
                     await model.waitForDragCleanup()
+                    guard model.canDisplayContents, self.down === down else { model.finishDrag(cancelled: true); return }
                     let writers = try await ContentExportProvider.writers(ids: ids, store: model.store, token: token,
                         register: model.registerDragAccess, clock: model.previewClock, registerSession: model.registerDragSession,
                         expectedFingerprints: fingerprints, onStaleFile: onStaleFile)
-                    guard model.canActOnResults, Self.active === self, self.down === down, self.window != nil,
+                    guard model.canDisplayContents, model.canActOnResults, Self.active === self, self.down === down, self.window != nil,
                           NSEvent.pressedMouseButtons & 1 != 0, !writers.isEmpty else { model.finishDrag(cancelled: true); return }
                     let values = writers.enumerated().map { index, writer in
                         let item = NSDraggingItem(pasteboardWriter: writer)

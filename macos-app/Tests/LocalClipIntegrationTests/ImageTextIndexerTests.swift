@@ -58,6 +58,218 @@ private final class Calls: @unchecked Sendable {
         return try #require(bitmap.representation(using: .png, properties: [:]))
     }
 
+    /// 图片识别完成后两个可见查询自行更新，保留原选择，不重新提交搜索词，by AI.Coding。
+    @Test(arguments: [true, false])
+    func refreshVisibleResultsAfterRecognition(_ hasExistingMatch: Bool) async throws {
+        var settings = SettingsSnapshot(); settings.imageTextSearchSince = 1
+        let h = try await harness(settings), manager = HistoryManagerModel(history: h.model)
+        let gate = Gate(), term = "Invoice 8403"
+        defer { gate.release(); manager.stop(); h.model.capture.stop(); try? FileManager.default.removeItem(at: h.root) }
+        var initial: [ClipID] = []
+        if hasExistingMatch {
+            initial.append(try await ingest(h.store, [.init([.init(SupportedType.string, Data(term.utf8))])]))
+        }
+        let shot = try await ingest(h.store, [.init([.init(SupportedType.png, try image(9))])])
+        h.model.imageTextIndexer.recognize = { _ in await gate.wait(); return [term] }
+        try await h.model.start(); h.model.capture.stop()
+        try await until { gate.arrivals == 1 }
+        h.model.query = term; h.model.searchChanged(debounce: false)
+        manager.literal = term; manager.start()
+        try await until {
+            !h.model.historyBusy && !manager.loading && !manager.refreshing &&
+                h.model.items.map(\.id) == initial && manager.rows.map(\.id) == initial
+        }
+        if let id = initial.first { h.model.select(id); manager.selection = [id] }
+        gate.release()
+        let expected = Set(initial + [shot])
+        try await until {
+            Set(h.model.items.map(\.id)) == expected && Set(manager.rows.map(\.id)) == expected &&
+                !h.model.historyBusy && !manager.loading && !manager.refreshing
+        }
+        #expect(manager.total == expected.count && h.model.query == term && manager.literal == term)
+        if let id = initial.first { #expect(h.model.selectedID == id && manager.selection == [id]) }
+    }
+
+    #if DEBUG
+    nonisolated private static let interruptions = ["normal", "capture", "selection", "search", "memberships"]
+    #else
+    nonisolated private static let interruptions = ["normal"]
+    #endif
+    /// 新命中的图片排到首位，原末项跨到下一页时仍保留用户正在读的记录。
+    @Test(arguments: Self.interruptions)
+    func recognitionKeepsInspectorAcrossPageBoundary(_ interruption: String) async throws {
+        var settings = SettingsSnapshot(); settings.imageTextSearchSince = 1
+        let h = try await harness(settings), manager = HistoryManagerModel(history: h.model)
+        let gate = Gate(), term = "page-invoice"
+        defer { gate.release(); manager.stop(); h.model.capture.stop(); try? FileManager.default.removeItem(at: h.root) }
+        for i in 0..<25 {
+            _ = try await ingest(h.store, [.init([.init(SupportedType.string, Data("\(term) \(i)".utf8))])])
+        }
+        _ = try await ingest(h.store, [.init([.init(SupportedType.png, try image(9))])])
+        h.model.imageTextIndexer.recognize = { _ in await gate.wait(); return [term] }
+        try await h.model.start(); h.model.capture.stop()
+        manager.pageSize = 25; manager.literal = term; manager.start()
+        try await until { gate.arrivals == 1 && !manager.loading && manager.rows.count == 25 }
+        let selected = try #require(manager.rows.last?.id)
+        let first = try #require(manager.rows.first?.id)
+        let selectLastDuringRefresh = interruption == "search" || interruption == "memberships"
+        let initial = selectLastDuringRefresh ? first : selected
+        manager.selection = [initial]
+        try await until { manager.detail?.detail.summary.id == initial }
+        #if DEBUG
+        let reading = Gate()
+        defer { reading.release() }
+        if interruption != "normal" {
+            let stage: HistoryManagerModel.Read = interruption == "search" ? .search : interruption == "memberships" ? .memberships : .offset
+            manager.readHook = { kind, _ in
+                if kind == stage, reading.arrivals == 0 { await reading.wait() }
+            }
+        }
+        #endif
+        gate.release()
+        #if DEBUG
+        if interruption != "normal" {
+            try await until { reading.arrivals == 1 }
+            if selectLastDuringRefresh {
+                // 搜索或分类查询期间从首行改到原来的末行。发布时必须按最新选择定位。
+                manager.tableSelected([selected], checkboxClick: false)
+                reading.release()
+            } else if interruption == "capture" {
+                // 新采集替换原刷新。让旧请求保持挂起，验证新任务自己能完成定位。
+                _ = try await ingest(h.store, [.init([.init(SupportedType.string, Data("unrelated".utf8))])])
+            } else {
+                manager.selection = [first]; reading.release()
+                try await until { manager.total == 26 && !manager.refreshing && !manager.loading }
+                #expect(manager.page == 0 && manager.selection == [first])
+                return
+            }
+        }
+        #endif
+        try await until { manager.total == 26 && !manager.refreshing && !manager.loading && manager.detail?.detail.summary.id == selected }
+        #expect(manager.page == 1 && manager.rows.map(\.id) == [selected])
+        #expect(manager.selection == [selected] && manager.detail?.detail.summary.id == selected)
+        #expect(manager.targetIDs == [selected])
+    }
+
+    /// 一次识别把两条已选记录分到不同页。页面保留一整批及其顺序，主动翻页和换词仍重置选择。
+    @Test(arguments: [25, 100])
+    func recognitionRetainsWholePageSelection(_ size: Int) async throws {
+        var settings = SettingsSnapshot(); settings.imageTextSearchSince = 1
+        let h = try await harness(settings), manager = HistoryManagerModel(history: h.model)
+        let gate = Gate(), term = "multi-invoice"
+        defer { gate.release(); manager.stop(); h.model.capture.stop(); try? FileManager.default.removeItem(at: h.root) }
+        for index in 0..<size {
+            _ = try await ingest(h.store, [.init([.init(SupportedType.string, Data("\(term) \(index)".utf8))])])
+        }
+        let shot = try await ingest(h.store, [.init([.init(SupportedType.png, try image(10))])])
+        h.model.imageTextIndexer.recognize = { _ in await gate.wait(); return [term] }
+        try await h.model.start(); h.model.capture.stop()
+        manager.pageSize = size; manager.literal = term; manager.start()
+        try await until { gate.arrivals == 1 && !manager.loading && manager.rows.count == size }
+        let previous = manager.rows.map(\.id), selected = Array(previous.suffix(2))
+        manager.selection = Set(selected)
+        gate.release()
+        try await until { manager.total == size + 1 && !manager.refreshing && !manager.loading }
+        #expect(manager.rows.map(\.id) == previous && manager.targetIDs == selected)
+        #expect(manager.selectionSummary.count == 2 && manager.rangeText.contains("保留本页"))
+        if size == 25 {
+            // 保留页也能明确切到全部命中。取消后恢复普通分页，不再隐藏刚刚识别出的图片。
+            manager.selectAllMatching()
+            try await until { !manager.selectingAll }
+            #expect(manager.allMatching == [shot] + previous)
+            manager.clearSelection()
+            try await until { !manager.refreshing && manager.rows.first?.id == shot }
+            #expect(manager.selection.isEmpty && !manager.rangeText.contains("保留本页"))
+        }
+        manager.go(toPage: 1)
+        try await until { !manager.loading && !manager.refreshing }
+        #expect(manager.selection.isEmpty && manager.rows.map(\.id) == Array(previous.suffix(1)))
+        manager.selection = Set(previous.suffix(1))
+        manager.literal = "not-in-the-invoice"
+        try await until { !manager.loading && !manager.refreshing }
+        #expect(manager.page == 0 && manager.selection.isEmpty && manager.rows.isEmpty)
+        if size == 25 {
+            // 普通采集也可能挤走选中行。若某项目本身随后被删除，不能把整批操作降级为单条。
+            manager.literal = term
+            try await until { !manager.loading && !manager.refreshing && manager.rows.count == size }
+            let pair = Array(manager.rows.suffix(2).map(\.id))
+            manager.selection = Set(pair)
+            _ = try await ingest(h.store, [.init([.init(SupportedType.string, Data(term.utf8))])])
+            try await until { manager.total == size + 2 && !manager.refreshing }
+            #expect(manager.targetIDs == pair)
+            let removed = try #require(pair.last)
+            _ = try await h.store.apply(try await h.store.preview(.delete([removed])).token)
+            try await until { manager.total == size + 1 && !manager.refreshing }
+            #expect(manager.selection.isEmpty && manager.targetIDs.isEmpty && manager.toast?.failed == true)
+        }
+    }
+
+    #if DEBUG
+    /// 识别期间面板清空搜索，完成后只更新仍有关键词的管理窗口，不回填旧搜索。
+    @Test func changedSearchDoesNotRefreshBrowseWindow() async throws {
+        var settings = SettingsSnapshot(); settings.imageTextSearchSince = 1
+        let h = try await harness(settings), manager = HistoryManagerModel(history: h.model)
+        let gate = Gate(), term = "Receipt 9331"
+        defer { gate.release(); manager.stop(); h.model.capture.stop(); try? FileManager.default.removeItem(at: h.root) }
+        let shot = try await ingest(h.store, [.init([.init(SupportedType.png, try image(9))])])
+        h.model.imageTextIndexer.recognize = { _ in await gate.wait(); return [term] }
+        try await h.model.start(); h.model.capture.stop()
+        try await until { gate.arrivals == 1 }
+        manager.literal = term; manager.start()
+        h.model.query = term; h.model.searchChanged(debounce: false)
+        try await until { !h.model.historyBusy && !manager.loading && h.model.items.isEmpty && manager.rows.isEmpty }
+        h.model.query = ""; h.model.searchChanged(debounce: false)
+        try await until { !h.model.historyBusy && h.model.items.map(\.id) == [shot] }
+        let refreshes = h.model.historyWindowRefreshCount
+        gate.release()
+        try await until { !manager.refreshing && manager.rows.map(\.id) == [shot] }
+        #expect(h.model.historyWindowRefreshCount == refreshes && h.model.query.isEmpty)
+    }
+
+    /// 不在每张图处理完成后重复扫描整个候选集合。一次完整批次只查一轮，结尾再查一次。
+    @Test func fetchesCandidatesInBatches() async throws {
+        var settings = SettingsSnapshot(); settings.imageTextSearchSince = 1
+        let h = try await harness(settings)
+        defer { h.model.capture.stop(); try? FileManager.default.removeItem(at: h.root) }
+        for index in 1...10 { _ = try await ingest(h.store, [.init([.init(SupportedType.png, try image(index))])]) }
+        let indexer = ImageTextIndexer(store: h.store)
+        indexer.recognize = { _ in ["Batch"] }
+        indexer.start(since: 1, backfill: true)
+        await indexer.task?.value
+        #expect(await h.store.imageTextCandidateScans == 3)
+        #expect(try await ids(h.store, "batch").count == 10)
+    }
+
+    /// 空队列后的纯文本采集不重新扫描全库，新图与失败后仍待处理的候选必须重新检出。
+    @Test func emptyQueueSurvivesOnlyNonImageCaptures() async throws {
+        var settings = SettingsSnapshot(); settings.imageTextSearchSince = 1
+        let h = try await harness(settings)
+        defer { h.model.capture.stop(); try? FileManager.default.removeItem(at: h.root) }
+        #expect(try await h.store.pendingImageText(since: 1).isEmpty)
+        for value in ["one", "two"] {
+            _ = try await ingest(h.store, [.init([.init(SupportedType.string, Data(value.utf8))])])
+            #expect(try await h.store.pendingImageText(since: 1).isEmpty)
+        }
+        #expect(await h.store.imageTextCandidateScans == 1)
+        let id = try await ingest(h.store, [.init([.init(SupportedType.png, try image(10))])])
+        #expect(try await h.store.pendingImageText(since: 1).map(\.clipID) == [id])
+        _ = try await ingest(h.store, [.init([.init(SupportedType.string, Data("three".utf8))])])
+        #expect(try await h.store.pendingImageText(since: 1).map(\.clipID) == [id])
+    }
+
+    /// 另一数据库连接的图片提交使旧的空队列失效，后续文字写入也不能覆盖该变化。
+    @Test func emptyQueueRechecksOtherWriter() async throws {
+        var settings = SettingsSnapshot(); settings.imageTextSearchSince = 1
+        let h = try await harness(settings)
+        defer { h.model.capture.stop(); try? FileManager.default.removeItem(at: h.root) }
+        let other = try HistoryStore(location: h.root)
+        #expect(try await h.store.pendingImageText(since: 1).isEmpty)
+        let id = try await ingest(other, [.init([.init(SupportedType.png, try image(11))])])
+        _ = try await ingest(h.store, [.init([.init(SupportedType.string, Data("local".utf8))])])
+        #expect(try await h.store.pendingImageText(since: 1).map(\.clipID) == [id])
+    }
+    #endif
+
     /// 开启后新复制的图片在后台识别，搜索其中短语命中原图；不写系统剪贴板、不新增文字历史、不改复制次数。
     /// 开启前已有的图片不自动识别，只在用户明确触发后建立索引。
     @Test func newImagesIndexedInBackgroundAndBackfillIsExplicit() async throws {
@@ -178,6 +390,7 @@ private final class Calls: @unchecked Sendable {
         try await h.model.start(); h.model.capture.stop()
         h.model.indexExistingImages()
         try await until { !h.model.imageTextIndexing && h.model.imageTextStatus?.hasPrefix("已有图片文字索引完成") == true }
+        #expect(h.model.imageTextStatus?.contains("1 项读取失败") == true)
         #expect(try await ids(h.store, "healthy page") == [good])
     }
 

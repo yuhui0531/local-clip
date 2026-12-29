@@ -615,13 +615,15 @@ import LocalClipCore
         item.title = paused ? "开始监控" : "停止监控"
         item.image = Self.statusMenuIcon(paused ? "play.circle" : "pause.circle")
     }
-    /// 队列快捷键在其他应用中按下：以当前前台应用为目标，先记住其焦点再粘贴；面板在前台时不粘贴到自身，by AI.Coding。
-    /// retry：浮窗“重试当前项”；浮窗不激活，前台仍是用户的目标应用。
+    /// 按键时只取前台身份，队列接受请求后才在独立会话里记焦点，by AI.Coding。
+    /// retry：浮窗“重试当前项”或“本次用原格式”；浮窗不激活，前台仍是用户的目标应用。
     private func pasteQueueNext(retry: Bool = false) {
         guard let model, model.pasteQueueActive, !model.pasteQueueBusy, !model.paste.isPerforming else { return }
-        let target = applications.target()
-        if let target { lastExternal = target; applications.rememberFocus(for: target) }
-        model.pasteQueueNext(target: target, retry: retry)
+        model.pasteQueueNext(retry: retry) {
+            let target = applications.target()
+            if let target { lastExternal = target }
+            return target
+        }
     }
     @objc private func stopPasteQueue() { model?.stopPasteQueue() }
     /// 钉住卡片内复制：沿用统一输出与使用记录管线，by AI.Coding。
@@ -1642,6 +1644,7 @@ extension AppDelegate: NSMenuDelegate {
 struct PasteQueueView: View {
     @ObservedObject var model: HistoryViewModel
     var retry: () -> Void = {}
+    /// 明确区分等待确认、需要选择格式和正常输出，避免引导用户反复触发同一失败，by AI.Coding。
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 6) {
@@ -1656,6 +1659,12 @@ struct PasteQueueView: View {
                     Button("使用新版") { model.acceptModifiedQueueItem() }.disabled(!model.canDisplayContents)
                     Button("跳过此项") { model.skipModifiedQueueItem() }
                 }.controlSize(.small).disabled(model.pasteQueueBusy)
+            } else if model.pasteQueueNeedsOriginal {
+                // 复用显式重试的前台捕获路径，只允许当前项临时使用原格式。
+                HStack(spacing: 6) {
+                    Button("本次用原格式", action: retry)
+                    Button("跳过此项") { model.skipUnconvertibleQueueItem() }
+                }.controlSize(.small).disabled(model.pasteQueueBusy)
             } else if model.pasteQueueAwaiting {
                 // 等待确认：快捷键不再覆盖剪贴板，由用户选择重试或确认已手动粘贴，by AI.Coding。
                 HStack(spacing: 6) {
@@ -1663,11 +1672,12 @@ struct PasteQueueView: View {
                     Button("已手动粘贴，继续") { model.confirmPasteQueueManualPaste() }
                 }.controlSize(.small).disabled(model.pasteQueueBusy)
             } else {
-                Text("\(model.pasteQueueShortcutLabel) 粘贴下一项").font(.system(size: 11)).foregroundStyle(.secondary)
+                Text("\(model.pasteQueueShortcutLabel) \(model.pasteQueueActionLabel)").font(.system(size: 11)).foregroundStyle(.secondary)
             }
             if let warning = model.pasteQueueWarning {
-                Label(warning, systemImage: "exclamationmark.triangle.fill").font(.system(size: 11)).foregroundStyle(.orange)
-                    .fixedSize(horizontal: false, vertical: true)
+                // 保留警告图标的提示色，正文使用系统主色以保证浅色材质下的可读性。
+                Label { Text(warning) } icon: { Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange) }
+                    .font(.system(size: 12)).foregroundStyle(.primary).fixedSize(horizontal: false, vertical: true)
             }
         }.padding(12).frame(width: 260, alignment: .leading)
             .floatingSurface()

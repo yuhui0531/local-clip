@@ -7,14 +7,10 @@ public enum ContentDecoder {
         if representation.type == SupportedType.rtf { return NSAttributedString(rtf: representation.data, documentAttributes: nil)?.string }
         return BasicTextDecoder.extract(representation)
     }
-    /// 后台只操作不可变 Data 和局部解码对象。
+    /// 后台只操作不可变 Data 和局部解码对象，完成后随快照传递解析结果。
     public static func decode(_ snapshot: ClipboardSnapshot) -> ClipboardSnapshot {
         var snapshot = snapshot
-        for index in snapshot.payload.items.indices {
-            let item = snapshot.payload.items[index]
-            // 仅更新供展示与索引使用的文字，原始表示逐项保留。
-            snapshot.payload.items[index].plainText = BasicTextDecoder.preferredText(in: item, using: extract)
-        }
+        snapshot.prepareText(using: extract)
         return snapshot
     }
 }

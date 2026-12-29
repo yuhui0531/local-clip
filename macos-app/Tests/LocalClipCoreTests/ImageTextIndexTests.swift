@@ -13,6 +13,77 @@ private final class OnceFault: StorageFaultInjector, @unchecked Sendable {
 }
 
 struct ImageTextIndexTests {
+    @Test func emptyRecognitionPreservesPagingUntilSearchableTextChanges() async throws {
+        let location = root(); defer { try? FileManager.default.removeItem(at: location) }
+        var settings = SettingsSnapshot(); settings.imageTextSearchSince = 1
+        let store = try HistoryStore(location: location, initialSettings: settings)
+        let picture = image(15), digest = ContentFingerprint.hash(picture.data)
+        _ = try await insert(store, [.init([picture])])
+        for text in ["find one", "find two"] {
+            _ = try await insert(store, [.init([.init(SupportedType.string, Data(text.utf8))])])
+        }
+        let jobs = try await store.pendingImageText(since: 1)
+        let job = try #require(jobs.first)
+        var request = SearchRequest("find", pageSize: 1)
+        let selection = try await store.selectionSnapshot(request)
+        let first = try await store.search(request)
+        let continuation = try #require(first.next)
+        request.cursor = continuation
+        #expect(try await store.saveImageText(job, digest: digest, text: ""))
+        try await store.validateSelection(selection)
+        let next = try await store.search(request)
+        #expect(next.items.count == 1 && next.derivedGeneration == first.derivedGeneration)
+        #expect(next.items.first?.id != first.items.first?.id && next.next == nil)
+        #expect(try await store.saveImageText(job, digest: digest, text: "find"))
+        await #expect(throws: StoreError.invalidCursor) { try await store.validateSelection(selection) }
+        let changed = try await store.selectionSnapshot(.init("find"))
+        #expect(try await store.saveImageText(job, digest: digest, text: ""))
+        await #expect(throws: StoreError.invalidCursor) { try await store.validateSelection(changed) }
+    }
+
+    private struct AfterCommitWriter: StorageFaultInjector {
+        let write: @Sendable () throws -> Void
+        func check(_ point: FaultPoint) throws {
+            if point == .afterReplace { try write() }
+        }
+    }
+
+    /// 纯文字 COMMIT 刚释放写锁，另一连接插入新图或清除 OCR。两种情况都须重新发现待识别图片。
+    @Test(arguments: [false, true])
+    func emptyQueueDoesNotAbsorbInterleavedCommit(clearing: Bool) async throws {
+        let location = root(); defer { try? FileManager.default.removeItem(at: location) }
+        var settings = SettingsSnapshot(); settings.imageTextSearchSince = 1
+        let writer = try HistoryStore(location: location, initialSettings: settings)
+        let now = SystemClock().now(), png = image(24)
+        let payload = ClipboardPayload([.init([png])]), digest = ContentFingerprint.hash(png.data)
+        let id: ClipID
+        if clearing {
+            id = insertedID(try await writer.ingest(.init(payload: payload), at: now))
+            try #require(try await writer.saveImageText(.init(clipID: id, itemIndex: 0), digest: digest, text: "done"))
+        } else { id = UUID().uuidString }
+        let hook = AfterCommitWriter {
+            // 同步使用第二条写连接，保证另一笔事务完整落在 COMMIT 与缓存续期之间。
+            try CommitStrategy(root: location).commit(quota: .max) { db in
+                if clearing {
+                    try db.exec("DELETE FROM image_text")
+                    return
+                }
+                try db.run("""
+                    INSERT INTO clips(id,contentHash,firstCopiedAtMs,lastCopiedAtMs,lastCapturedAtMs,copyCount,kind,isFavorite,sourceName,sourceBasis,previewText)
+                    VALUES(?,?,?,?,?,1,'image',0,'fixture','unknown','')
+                    """, [.text(id), .text(payload.fingerprint), .integer(now), .integer(now), .integer(now)])
+                try db.run("INSERT INTO items VALUES(?,0,?)", [.text(id), .text("[\"public.png\"]")])
+                try db.run("INSERT INTO blobs VALUES(?,?,?)", [.text(digest), .integer(Int64(png.data.count)), .blob(png.data)])
+                try db.run("INSERT INTO representations VALUES(?,0,?,?)", [.text(id), .text(png.type), .text(digest)])
+                try db.exec("UPDATE store_meta SET storeRevision=storeRevision+1")
+            }
+        }
+        let reader = try HistoryStore(location: location, faults: hook)
+        #expect(try await reader.pendingImageText(since: 1).isEmpty)
+        _ = try await reader.ingest(fixture("text"), at: now)
+        #expect(try await reader.pendingImageText(since: 1).map(\.clipID) == [id])
+    }
+
     private func root() -> URL { FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString) }
     private func image(_ byte: UInt8, _ size: Int = 64) -> Representation { .init(SupportedType.png, Data(repeating: byte, count: size)) }
     private func insert(_ store: HistoryStore, _ items: [PasteboardItemValue], at: Instant = SystemClock().now()) async throws -> ClipID {

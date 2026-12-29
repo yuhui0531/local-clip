@@ -18,7 +18,13 @@ public enum OutputComposer {
         let items = records.flatMap(\.items)
         guard format != .plainText || items.allSatisfy({ $0.plainText != nil }) else { throw StoreError.corruptPayload }
         if format == .original, records.count == 1 { return records[0] }
-        let textual = items.allSatisfy { $0.plainText != nil && $0.fileURL == nil && $0.representations.allSatisfy { [SupportedType.string, SupportedType.url, SupportedType.rtf, SupportedType.html].contains($0.type) } }
+        // 富文本拼接只合成文字和样式。原格式包含图片时保留有序原项，避免丢掉内嵌图像。
+        let textual = format == .original && items.allSatisfy { item in
+            item.plainText != nil && item.fileURL == nil && item.representations.allSatisfy {
+                [SupportedType.string, SupportedType.url, SupportedType.rtf, SupportedType.html].contains($0.type)
+                    && !HTMLText.containsImage($0)
+            }
+        }
         if format == .plainText || textual {
             let plain = items.compactMap(\.plainText).joined(separator: "\n")
             var representations = [Representation(SupportedType.string, Data(plain.utf8))]

@@ -4,6 +4,73 @@ import Testing
 @testable import LocalClipCore
 
 struct SpecifiedReviewSearchTests {
+    /// 模拟临时库图片损坏。已索引的同记录正文仍能生成片段，实际取回原图仍须校验。
+    @Test func emptyImagePlaceholderDoesNotReadImageForTextContext() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try HistoryStore(location: root), now = SystemClock().now()
+        let image = Data(repeating: 1, count: 4096)
+        let payload = ClipboardPayload([.init([.init(SupportedType.png, image), .init(SupportedType.string, Data("\n".utf8))]),
+                                        .init([.init(SupportedType.string, Data("find text".utf8))])])
+        let id = insertedID(try await store.ingest(.init(payload: payload), at: now))
+        let db = try SQLiteConnection(root.appendingPathComponent("History/history.sqlite"))
+        try db.run("UPDATE blobs SET payload=zeroblob(byteCount) WHERE digest=?", [.text(ContentFingerprint.hash(image))])
+        try db.close()
+        #expect(try await store.search(.init("find")).items.first?.context == "find text")
+        await #expect(throws: StoreError.corruptPayload) { try await store.loadPayload(id: id, at: now) }
+    }
+
+    @Test func cachedLiteralUsesTheSameUTF8BytesAsRanking() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try HistoryStore(location: root)
+        let left = "J\u{030C}", right = "ǰ"
+        let a = insertedID(try await store.ingest(fixture(left), at: SystemClock().now()))
+        let b = insertedID(try await store.ingest(fixture(right), at: SystemClock().now()))
+        #expect(try await store.searchSummaries(.init(left)).items.map(\.id) == [a])
+        let window = try await store.historyWindow(.init(right), minimum: 1, selected: [], tail: [])
+        #expect(window.items.map(\.id) == [b])
+        #expect(try await store.searchSummaries(.init(right)).items.map(\.id) == [b])
+        #expect(try await store.search(.init(left)).items.map(\.id) == [a])
+    }
+
+    /// 同首字节换词时，稀疏、密集和短记录混排，排名、精确总数和片段均应与未复用时相同。
+    @Test func longLiteralRefinementMatchesFullSearch() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try HistoryStore(location: root)
+        let filler = String(repeating: "好", count: 24000)
+        let long = "n" + String(repeating: "a", count: 130)
+        let texts = ["nEXT " + filler + " n0", filler + " next", filler + " n0\0末尾",
+                     filler + long, "next", String(repeating: "n", count: 70000) + "ext", filler]
+        var ids: [ClipID] = []
+        let now = SystemClock().now()
+        for (index, text) in texts.enumerated() {
+            let snapshot = ClipboardSnapshot(payload: .init([.init([.init(SupportedType.string, Data(text.utf8))])]),
+                                             source: .init(bundleID: nil, name: index == 6 ? "Next" : "test"))
+            guard case .inserted(let id) = try await store.ingest(snapshot, at: now + Int64(index)) else { throw StoreError.ioFailure }
+            ids.append(id)
+        }
+        for term in ["n0", "next", "n0\0末尾", "n", long, "好", "末尾", "n0", "next"] {
+            var request = SearchRequest(term); request.countTotal = true
+            let actual = try await store.search(request)
+            let expected = try await store.search(request, onlyIDs: nil)
+            #expect(actual.total == expected.total)
+            #expect(actual.items == expected.items)
+            if term == "next" {
+                #expect(actual.items.map(\.id) == [ids[4], ids[0], ids[5], ids[1], ids[6]])
+                #if DEBUG
+                #expect(await store.longTextCacheHits >= 5)
+                #endif
+            }
+        }
+        let prior = try await store.metadata(id: ids[1], at: now)
+        try await store.updateText(id: ids[1], text: filler + " new-value",
+                                   expectedFingerprint: try #require(prior.summary.contentFingerprint))
+        #expect(try await store.search(.init("new-value")).items.map(\.id) == [ids[1]])
+        #expect(try await !store.search(.init("next")).items.contains(where: { $0.id == ids[1] }))
+    }
+
     /// 一次事务构造合法表示/哈希/索引，避免基准把逐条生产提交时间混入查询时间。
     private func fixtureStore(count: Int, indexed: Bool = true) throws -> (URL, HistoryStore, [ClipID]) {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -26,6 +93,124 @@ struct SpecifiedReviewSearchTests {
         return (root, store, ids)
     }
 
+    /// 窗口只延伸到仍匹配的末项或选择，失效锚点不迫使读取全部历史，后续游标不能跳项。
+    @Test func retainedWindowHonorsAnchorsAndContinuation() async throws {
+        let (root, store, ids) = try fixtureStore(count: 160)
+        defer { try? FileManager.default.removeItem(at: root) }
+        for literal in ["", "review-needle"] {
+            var request = SearchRequest(literal)
+            let page = try await store.historyWindow(request, minimum: 52, selected: [ids[68], "gone"],
+                                                     tail: [ids[5], ids[72], "deleted"])
+            #expect(page.items.map(\.id) == Array(ids[68...].reversed()))
+            let cursor = try #require(page.next)
+            request.cursor = cursor
+            #expect(try await store.search(request).items.map(\.id) == Array(ids[18..<68].reversed()))
+            let missing = try await store.historyWindow(.init(literal), minimum: 52, selected: ["missing"], tail: [])
+            #expect(missing.items.count == 52 && missing.next?.offset == 52)
+        }
+        // 分类的排序键和过滤条件各有一组 SQL 参数，无词与带词路径都要与分类拖动顺序一致。
+        let category = try await store.createCategory(name: "保留范围", colorHex: "34C759")
+        let members = [ids[12], ids[42], ids[9], ids[0]]
+        _ = try await store.apply(try await store.preview(.category(members, category.id, true)).token)
+        for literal in ["", "review-needle"] {
+            let request = SearchRequest(literal, kind: .text, categoryIDs: [category.id], sort: .manual)
+            let page = try await store.historyWindow(request, minimum: 1, selected: [ids[9]], tail: [])
+            #expect(page.items.map(\.id) == Array(members.prefix(3)) && page.next?.offset == 3)
+            if !literal.isEmpty {
+                // 管理器分页缓存尚未建立，独立排名也要遵循分类内排序及类型过滤。
+                #expect(try await store.summaryOffset(of: ids[9], in: request) == 2)
+                #expect(try await store.summaryOffset(of: ids[10], in: request) == nil)
+            }
+        }
+    }
+    /// 长文的开头、尾部、符号、组合字符与跨分项匹配均可复现；表格不必为每行生成正文片段。
+    @Test func summarySearchKeepsLiteralRankingAndFullCardContexts() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let clock = TestClock(), store = try HistoryStore(location: root, clock: clock)
+        for size in [3000, 350_000] {
+            // 覆盖 plainText 正常保存及超过 1 MiB 后从表示恢复的两种路径。
+            let text = "cafe\u{301} %_ 首部\(size) " + String(repeating: "中", count: size) + "\u{0}尾部 👋 \(size)"
+            let id = insertedID(try await store.ingest(fixture(text), at: clock.now()))
+            for term in ["Café %_ 首部\(size)", "\u{0}尾部 👋 \(size)"] {
+                var query = SearchRequest(term); query.countTotal = true
+                let table = try await store.searchSummaries(query)
+                let card = try await store.search(query)
+                #expect(table.items.map(\.id) == [id] && table.total == 1 && table.next == nil)
+                #expect(table.items.first?.context == table.items.first?.preview)
+                #expect(card.items.first?.context == SearchNormalizer.context(text, literal: term))
+            }
+        }
+        let parts = ["alpha", "beta"].map { PasteboardItemValue([.init(SupportedType.string, Data($0.utf8))]) }
+        let multi = insertedID(try await store.ingest(.init(payload: .init(parts)), at: clock.now()))
+        #expect(try await store.searchSummaries(.init("ha\nbe")).items.map(\.id) == [multi])
+    }
+    /// 稀疏、密集和超长检索词都以完整字节匹配；末位、单字节和 NUL 不能受提前跳过首位影响。
+    @Test func byteSearchPreservesDenseAndBoundaryMatches() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let clock = TestClock(), store = try HistoryStore(location: root, clock: clock)
+        let dense = String(repeating: "a", count: 4096)
+        let long = String(repeating: "long-中文", count: 50)
+        let text = "头部" + dense + "b\u{0}c" + long + "🧑🏽‍💻!"
+        let id = insertedID(try await store.ingest(fixture(text), at: clock.now()))
+        for term in ["头部", "a", "!", "\u{0}", "b\u{0}c", "aaaaab", long, long + "🧑🏽‍💻!", dense + "b", text] {
+            let page = try await store.search(.init(term))
+            #expect(page.items.map(\.id) == [id])
+            #expect(page.items.first?.context == SearchNormalizer.context(text, literal: term))
+        }
+        for missing in ["?", "aaaaa!", "\u{0}d", long + "!", text + "x"] {
+            #expect(try await store.search(.init(missing)).items.isEmpty)
+        }
+    }
+    /// 首页复用不能丢失页外选区或返回已删除的首条记录。
+    @Test func retainedFirstPageReusesOnlyUnchangedAndCoveredResults() async throws {
+        let (root, store, ids) = try fixtureStore(count: 125)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let first = try await store.search(SearchRequest("review-needle", pageSize: 5))
+        let tail = first.items.map(\.id)
+        let request = SearchRequest("review-needle", pageSize: 5)
+        #if DEBUG
+        let rankings = await store.literalRankingCount
+        #endif
+        let page = try await store.historyWindow(request, minimum: 5, selected: [ids[124]], tail: tail)
+        #expect(page.queryID == request.queryID && page.items.map(\.id) == tail && page.next != nil)
+        #if DEBUG
+        #expect(await store.literalRankingCount == rankings)
+        #endif
+        let expanded = try await store.historyWindow(request, minimum: 5, selected: [ids[50]], tail: tail)
+        #expect(expanded.items.map(\.id) == Array(ids[50...].reversed()))
+        _ = try await store.apply(try await store.preview(.delete([ids[124]])).token)
+        let updated = try await store.historyWindow(request, minimum: 5, selected: [ids[123]], tail: tail)
+        #expect(updated.items.map(\.id) == Array(ids[119...123].reversed()))
+    }
+
+    /// 管理器在同一批有限命中之间翻页不再次排名；版本改变后旧页必须失效。
+    @Test func summaryPagesReuseOrderUntilMutation() async throws {
+        let (root, store, ids) = try fixtureStore(count: 125)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let newest = Array(ids.reversed())
+        var request = SearchRequest("review-needle"); request.countTotal = true
+        let start = try await store.searchSummaries(request)
+        #if DEBUG
+        let rankings = await store.literalRankingCount
+        #endif
+        let cursor = try #require(start.next)
+        request.cursor = cursor
+        let second = try await store.searchSummaries(request)
+        #expect(second.items.map(\.id) == Array(newest[50..<100]) && second.total == nil)
+        request.cursor = nil; request.offset = 100
+        let last = try await store.searchSummaries(request)
+        #expect(last.items.map(\.id) == Array(newest[100...]) && last.next == nil && last.total == 125)
+        #if DEBUG
+        #expect(await store.literalRankingCount == rankings)
+        #endif
+        _ = try await store.apply(try await store.preview(.delete([ids[0]])).token)
+        let changed = try await store.searchSummaries(request)
+        #expect(changed.total == 124 && changed.items.count == 24)
+        request.cursor = start.next
+        await #expect(throws: StoreError.invalidCursor) { try await store.searchSummaries(request) }
+    }
     /// LC-005：候选边界和分页返回顺序保持一致；最多只返回一份候选JSON。
     @Test(arguments: [0, 1, 5000, 5001])
     func candidateEnvelopeBoundary(count: Int) async throws {
@@ -121,6 +306,50 @@ struct SpecifiedReviewSearchTests {
         #expect(updated.items.map(\.id) == [image] && updated.revision == before.revision)
         try await writer.clearImageText()
         #expect(try await store.search(query).items.isEmpty)
+    }
+
+    /// OCR 命中插到旧首页之前，不能沿用旧偏移；全选与窗口游标也须独立验证，不能依赖首页缓存仍在。
+    @Test func externalImageTextInvalidatesCursorsAndSelections() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        var settings = SettingsSnapshot(); settings.imageTextSearchSince = 1
+        let clock = TestClock(), reader = try HistoryStore(location: root, clock: clock, initialSettings: settings)
+        let writer = try HistoryStore(location: root, clock: clock)
+        let query = SearchRequest("index-marker", pageSize: 1)
+        let older = insertedID(try await reader.ingest(fixture("index-marker A"), at: clock.now()))
+        clock.advance(1)
+        let newer = insertedID(try await reader.ingest(fixture("index-marker B"), at: clock.now()))
+        clock.advance(1)
+        let data = Data(repeating: 12, count: 64)
+        let image = insertedID(try await reader.ingest(.init(payload: .init([.init([.init(SupportedType.png, data)])])), at: clock.now()))
+        let first = try await reader.searchSummaries(query)
+        let cursor = try #require(first.next)
+        let next = SearchRequest(query.literal, cursor: cursor, pageSize: 1)
+        let selected = try await reader.selectionSnapshot(query)
+        #expect(first.items.map(\.id) == [newer] && selected.rows.map(\.id) == [newer, older])
+        #expect(try await reader.cacheThumbnail(id: image, revision: first.revision, data: Data([1, 2])))
+        try await reader.validateSelection(selected)
+        #expect(try await reader.searchSummaries(next).items.map(\.id) == [older])
+        let browse = try await reader.selectionSnapshot(.init())
+        let plain = try await reader.search(.init(pageSize: 1))
+        let job = try #require(try await writer.pendingImageText(since: nil).first)
+        try #require(try await writer.saveImageText(job, digest: ContentFingerprint.hash(data), text: query.literal))
+        await #expect(throws: StoreError.invalidCursor) { try await reader.searchSummaries(next) }
+        await #expect(throws: StoreError.invalidCursor) { try await reader.validateSelection(selected) }
+        try await reader.validateSelection(browse)
+        #expect(try await reader.search(.init(cursor: plain.next)).items.map(\.id) == [newer, older])
+
+        let window = try await reader.historyWindow(query, minimum: 1, selected: [], tail: [])
+        #expect(window.revision == first.revision && window.derivedGeneration != first.derivedGeneration)
+        #expect(window.items.map(\.id) == [image])
+        let nextWindow = try #require(window.next)
+        let following = SearchRequest(query.literal, cursor: nextWindow)
+        let current = try await reader.selectionSnapshot(query)
+        #expect(current.derivedGeneration == window.derivedGeneration)
+        try await writer.clearImageText()
+        await #expect(throws: StoreError.invalidCursor) { try await reader.validateSelection(current) }
+        await #expect(throws: StoreError.invalidCursor) { try await reader.remainingSummaries(following) }
+        #expect(try await reader.historyWindow(query, minimum: 1, selected: [], tail: []).items.map(\.id) == [newer])
     }
 
     /// 同词命中也必须响应取消，删除已提交而数据库重开失败时不能再返回缓存内容。

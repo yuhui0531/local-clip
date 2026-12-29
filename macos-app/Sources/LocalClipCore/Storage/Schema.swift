@@ -66,6 +66,46 @@ enum Schema {
     CREATE TABLE IF NOT EXISTS image_text(clipID TEXT NOT NULL,itemIndex INTEGER NOT NULL,blobDigest TEXT NOT NULL,normalizedText TEXT NOT NULL,
       PRIMARY KEY(clipID,itemIndex),FOREIGN KEY(clipID,itemIndex) REFERENCES items(clipID,itemIndex) ON DELETE CASCADE);
     """
+    /// v6 按需建立首项长文索引。使用持久 SQL 触发器，旧版写入同样会清除过期结果。
+    /// REPLACE 不一定触发删除回调，因此插入时也要失效。新索引在正文写入后生成。
+    static let longTextIndexSQL = """
+    CREATE TABLE IF NOT EXISTS long_text_index(clipID TEXT PRIMARY KEY,sketch BLOB NOT NULL,
+      FOREIGN KEY(clipID) REFERENCES clips(id) ON DELETE CASCADE);
+    CREATE TRIGGER IF NOT EXISTS long_text_index_insert AFTER INSERT ON text_content
+      WHEN NEW.itemIndex=0 BEGIN
+        DELETE FROM long_text_index WHERE clipID=NEW.clipID;
+      END;
+    CREATE TRIGGER IF NOT EXISTS long_text_index_delete AFTER DELETE ON text_content
+      WHEN OLD.itemIndex=0 BEGIN
+        DELETE FROM long_text_index WHERE clipID=OLD.clipID;
+      END;
+    CREATE TRIGGER IF NOT EXISTS long_text_index_update AFTER UPDATE ON text_content
+      WHEN OLD.itemIndex=0 OR NEW.itemIndex=0 BEGIN
+        DELETE FROM long_text_index WHERE clipID IN (OLD.clipID,NEW.clipID);
+      END;
+    """
+    /// 仅新采集的纯文本加 HTML 可跳过旧解析器校正。任一输入变化均撤销证明。
+    /// 原始字节正常情况下只插入不更新，替换同摘要的 BLOB 也必须失效。
+    static let longTextHTMLGuards = """
+    CREATE TRIGGER IF NOT EXISTS long_text_html_preview AFTER UPDATE OF previewText,contentHash ON clips BEGIN
+      DELETE FROM long_text_index WHERE clipID=OLD.id;
+    END;
+    CREATE TRIGGER IF NOT EXISTS long_text_html_add AFTER INSERT ON representations BEGIN
+      DELETE FROM long_text_index WHERE clipID=NEW.clipID;
+    END;
+    CREATE TRIGGER IF NOT EXISTS long_text_html_remove AFTER DELETE ON representations BEGIN
+      DELETE FROM long_text_index WHERE clipID=OLD.clipID;
+    END;
+    CREATE TRIGGER IF NOT EXISTS long_text_html_change AFTER UPDATE ON representations BEGIN
+      DELETE FROM long_text_index WHERE clipID IN (OLD.clipID,NEW.clipID);
+    END;
+    CREATE TRIGGER IF NOT EXISTS long_text_html_blob AFTER UPDATE ON blobs BEGIN
+      DELETE FROM long_text_index WHERE clipID IN (SELECT clipID FROM representations WHERE blobDigest=OLD.digest);
+    END;
+    CREATE TRIGGER IF NOT EXISTS long_text_html_replace AFTER INSERT ON blobs BEGIN
+      DELETE FROM long_text_index WHERE clipID IN (SELECT clipID FROM representations WHERE blobDigest=NEW.digest);
+    END;
+    """
     /// 附加表兼容已有 v6 历史，副本随项目删除，不改变原剪贴板表示和指纹。
     static let fileCopiesSQL = """
     CREATE TABLE IF NOT EXISTS file_copies(clipID TEXT NOT NULL,itemIndex INTEGER NOT NULL,

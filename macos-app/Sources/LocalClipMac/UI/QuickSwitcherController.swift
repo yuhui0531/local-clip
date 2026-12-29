@@ -55,7 +55,7 @@ import LocalClipCore
     private var previewTask: Task<Void, Never>?
     private var previewGeneration = UUID()
     private var pasteTask: Task<Void, Never>?
-    private var pasting = false
+    private(set) var pasting = false
     private var subscription: Task<Void, Never>?
     private var localEventMonitor: Any?
     private var resignKeyObserver: NSObjectProtocol?
@@ -176,8 +176,10 @@ import LocalClipCore
         return false
     }
 
-    /// Carbon 热键 id 3 回调：浮层可见时切换下一项；不可见时校验安全输入并唤出最近 9 条，by AI.Coding。
+    /// Carbon 热键 id 3 回调：上一次输出结束后才能重新捕获目标，by AI.Coding。
     func invoke() {
+        // 避免弹出无法响应松键的浮层，也不缓存请求在另一个输入位置补发。
+        guard !pasting else { onFeedback("上一次粘贴仍在处理中，请稍后重试", true); return }
         if isPresented {
             selectNext()
             return

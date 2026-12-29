@@ -37,7 +37,7 @@ struct RankedSearch {
 
     /// 先物化参与排序的窄列，之后由调用方选择页内摘要或全量轻量字段。
     init(_ request: SearchRequest, needle: String, condition: String, filters: [SQLValue],
-         indexed: String, includeImageText: Bool) {
+         indexed: String, includeImageText: Bool, cachedRows: [Int64]? = []) {
         let imageText = includeImageText ? """
              UNION ALL SELECT o.itemIndex,o.normalizedText FROM image_text o WHERE o.clipID=clips.id AND o.normalizedText<>''
                AND EXISTS(SELECT 1 FROM representations x WHERE x.clipID=o.clipID AND x.itemIndex=o.itemIndex AND x.blobDigest=o.blobDigest)
@@ -69,16 +69,48 @@ struct RankedSearch {
             pageOrder = "page.matchRank,page.firstCopiedAtMs DESC,page.id"
         }
         bindings = [.text(needle)] + (manualCategory.map { [.text($0)] } ?? []) + filters
+        // 单项正文直接交给字节匹配器，避免 group_concat 给每份长文再分配整篇副本。
+        // 多项、临时补索引或 OCR 仍按原顺序以换行拼接，保留跨项命中及内嵌 NUL。
+        let combined = """
+            (SELECT CAST(group_concat(normalizedText,char(10)) AS BLOB)
+             FROM (SELECT itemIndex,normalizedText FROM \(indexed) WHERE clipID=clips.id\(imageText) ORDER BY itemIndex))
+            """
+        let direct = indexed == "text_content" && !includeImageText
+        let source = direct ? "LEFT JOIN text_content AS firstText ON firstText.clipID=clips.id AND firstText.itemIndex=0" : ""
+        // 无筛选的全库查询只需在覆盖索引上查一次是否存在后续项。小范围查询直接点查，
+        // 避免刷新少数指定 ID 时反而遍历全库。多项库仍逐行判断并按原顺序拼接。
+        let checkAll = filters.count == 2 && request.kind == nil && !request.favoritesOnly && request.categoryIDs.isEmpty
+        let hasLaterItem = checkAll ? "EXISTS(SELECT 1 FROM text_content WHERE itemIndex>0) AND " : ""
+        let body = direct ? """
+            CASE WHEN \(hasLaterItem)EXISTS(SELECT 1 FROM text_content WHERE clipID=clips.id AND itemIndex>0)
+                 THEN \(combined) ELSE firstText.normalizedText END
+            """ : combined
+        let fullRank = "clip_literal_rank(\(body), CAST(?1 AS BLOB),sourceName,clips.rowid)"
+        let lookup = "clip_cached_rank(clips.rowid,sourceName,?1)"
+        let rank: String
+        if let cachedRows, let first = cachedRows.first, let last = cachedRows.last {
+            // 仅内插本次读快照中的 Int64 行号。少量长文不应让全部短文也跨语言查询缓存。
+            let test: String
+            if first == last { test = "=\(first)" }
+            else if last &- first == Int64(cachedRows.count - 1) {
+                test = "BETWEEN \(first) AND \(last)"
+            } else {
+                test = "IN (\(cachedRows.map(String.init).joined(separator: ",")))"
+            }
+            rank = "COALESCE(CASE WHEN clips.rowid \(test) THEN \(lookup) END, \(fullRank))"
+        } else if cachedRows != nil {
+            rank = fullRank
+        } else {
+            rank = "COALESCE(\(lookup), \(fullRank))"
+        }
         // 昂贵的正文排名只计算一次，过滤层可直接读取该结果，避免重复物化全部命中。
         common = """
         WITH matches AS MATERIALIZED (
             SELECT clips.id, \(sortColumns),
             -- 自定义名称命中与正文开头同级；正文排名规则不变，by AI.Coding。
-            MIN(CASE WHEN instr(normalizedTitle,?1)>0 THEN 1 ELSE 4 END, clip_literal_rank(
-                (SELECT CAST(group_concat(normalizedText,char(10)) AS BLOB)
-                 FROM (SELECT itemIndex,normalizedText FROM \(indexed) WHERE clipID=clips.id\(imageText) ORDER BY itemIndex)),
-                CAST(?1 AS BLOB),sourceName)) AS matchRank
-            FROM clips WHERE \(condition)
+            MIN(CASE WHEN instr(normalizedTitle,?1)>0 THEN 1 ELSE 4 END,
+                \(rank)) AS matchRank
+            FROM clips \(source) WHERE \(condition)
         ), matching AS NOT MATERIALIZED (
             SELECT * FROM matches WHERE matchRank<4
         )

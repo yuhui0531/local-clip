@@ -46,20 +46,27 @@ import AppKit
 
     /// 三栏宽度的唯一来源，视图列宽与窗口 minSize 共用，by AI.Coding。
     static let sidebarMinWidth: CGFloat = 160
+    static let sidebarIdealWidth: CGFloat = 200
     /// 放下全部表格列（含悬停操作列）与列间距的实测宽度；改列宽时同步。
     static let tableMinWidth: CGFloat = 560
     static let inspectorMinWidth: CGFloat = 300
     static let inspectorIdealWidth: CGFloat = 400
     /// 另加两条分隔线与取整余量。
-    static let minimumWidth = sidebarMinWidth + tableMinWidth + inspectorMinWidth + 4
+    static let dividerAllowance: CGFloat = 4
+    static let minimumWidth = sidebarMinWidth + tableMinWidth + inspectorMinWidth + dividerAllowance
     /// SwiftUI（macOS 15）的检查器首次出现总落在最小宽度，忽略 ideal；分栏就绪后把分隔条放到理想宽度一次。
     /// 之后的拖动与最小、最大宽度照旧由 SwiftUI 约束，也不持久化宽度，by AI.Coding。
     /// 分栏建好后 SwiftUI 还会在随后几轮布局里把检查器定到最小宽度，所以放好后复核，被改回则再放，次数有限。
     func applyInspectorIdealWidth(retries: Int = 20) {
         contentView?.layoutSubtreeIfNeeded()
         if let split = Self.inspectorSplit(in: contentView), let inspector = split.arrangedSubviews.last, inspector.frame.width > 0 {
-            if inspector.frame.width >= Self.inspectorIdealWidth { return }
-            split.setPosition(split.bounds.width - Self.inspectorIdealWidth - split.dividerThickness, ofDividerAt: split.arrangedSubviews.count - 2)
+            let available = contentView?.bounds.width ?? frame.width
+            let target = max(Self.inspectorMinWidth, min(Self.inspectorIdealWidth,
+                available - Self.tableMinWidth - Self.sidebarIdealWidth - Self.dividerAllowance))
+            if inspector.frame.width >= target { return }
+            // 全宽内容在检查器下方延伸时，分隔线位于覆盖层内，不能再扣一次宽度。
+            let overlay = split.arrangedSubviews[0].frame.maxX > inspector.frame.minX
+            split.setPosition(split.bounds.width - target - (overlay ? 0 : split.dividerThickness), ofDividerAt: split.arrangedSubviews.count - 2)
         }
         guard retries > 0 else { return }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.02) { [weak self] in self?.applyInspectorIdealWidth(retries: retries - 1) }

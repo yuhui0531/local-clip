@@ -9,6 +9,8 @@ import LocalClipCore
     var clock: any ClipClock = SystemClock()
     /// 补建进度与结束原因；只在补建或有明确原因时回调，自动处理新图片不刷屏；nil表示清除补建进度。
     var onStatus: ((String?) -> Void)?
+    /// 仅在有效文字提交后通知查询界面，不占用采集事件缓冲，也不向界面传递识别正文。
+    var onIndexed: (() -> Void)?
     private(set) var task: Task<Void, Never>?
     private(set) var backfilling = false
     /// 容量不足后自动模式不再反复识别，直到用户手动建立索引、重开或清除索引、重启；磁盘不足是瞬时错误，下次提交成功的变更即恢复，by AI.Coding。
@@ -34,9 +36,10 @@ import LocalClipCore
         task?.cancel(); task = nil; generation = UUID(); backfilling = false
         if visible { onStatus?(status) }
     }
+    /// 一批只保存候选身份，逐项读取和识别，不同时驻留多张图片。
     private func run(since: Instant, generation id: UUID) async {
         // skipped只含本轮未写入、仍可能待识别的项；写入成功的项不再出现在待识别结果中。
-        var done = 0, skipped = Set<ImageTextJob>(), retryable = 0
+        var done = 0, skipped = Set<ImageTextJob>(), retryable = 0, unreadable = 0
         func finish(_ status: String?) {
             guard id == generation else { return }
             let visible = backfilling || status != nil
@@ -46,32 +49,42 @@ import LocalClipCore
         do {
             while true {
                 // 同一轮内不重复尝试；仍待识别说明内容在识别期间变化、已失效或损坏，下一轮再处理。
+                try Task.checkCancellation()
                 let all = backfilling
-                let jobs = try await store.pendingImageText(since: all ? nil : since, limit: skipped.count + 8).filter { !skipped.contains($0) }
+                let candidates = try await store.pendingImageText(since: all ? nil : since, limit: skipped.count + 8)
+                try Task.checkCancellation()
+                let jobs = candidates.filter { !skipped.contains($0) }.prefix(8)
                 // 查询期间用户请求补建：本轮只查了新图片，改按全部已有图片再查一次，不提前报告完成。
-                guard let job = jobs.first else {
+                guard !jobs.isEmpty else {
                     if !all && backfilling { continue }
                     if rerun { rerun = false; continue }
                     break
                 }
-                try Task.checkCancellation(); guard id == generation else { return }
-                if backfilling { onStatus?("正在为已有图片建立文字索引，已处理 \(done) 项") }
-                // 单条记录删除、到期或损坏只跳过该项，不中止整个队列。
-                let source: [Representation]
-                do { source = try await store.imageTextSource(job, at: clock.now()) }
-                catch is CancellationError { return }
-                catch { skipped.insert(job); continue }
-                guard let result = await Self.recognizeItem(source, recognize: recognize) else {
-                    try Task.checkCancellation()
-                    skipped.insert(job)
-                    retryable += 1
-                    continue
+                for job in jobs {
+                    try Task.checkCancellation(); guard id == generation else { return }
+                    if backfilling { onStatus?("正在为已有图片建立文字索引，已处理 \(done) 项") }
+                    // 队列中后续图片可能已删除、到期或损坏，逐条复核，读取失败与无文字分开提示。
+                    let source: [Representation]
+                    do { source = try await store.imageTextSource(job, at: clock.now()) }
+                    catch is CancellationError { return }
+                    catch StoreError.notFound { skipped.insert(job); continue }
+                    catch { skipped.insert(job); unreadable += 1; continue }
+                    guard let result = await Self.recognizeItem(source, recognize: recognize) else {
+                        try Task.checkCancellation()
+                        skipped.insert(job)
+                        retryable += 1
+                        continue
+                    }
+                    try Task.checkCancellation(); guard id == generation else { return }
+                    if try await store.saveImageText(job, digest: result.digest, text: result.text) {
+                        done += 1
+                        if id == generation, !result.text.isEmpty { onIndexed?() }
+                    } else { skipped.insert(job) }
                 }
-                try Task.checkCancellation(); guard id == generation else { return }
-                if try await store.saveImageText(job, digest: result.digest, text: result.text) { done += 1 } else { skipped.insert(job) }
             }
-            let summary = retryable == 0 ? "已有图片文字索引完成，本次处理 \(done) 项"
+            var summary = retryable == 0 ? "已有图片文字索引完成，本次处理 \(done) 项"
                 : "已处理 \(done) 项，\(retryable) 项识别失败，可稍后重试"
+            if unreadable > 0 { summary += "，\(unreadable) 项读取失败" }
             finish(backfilling ? summary : nil)
         } catch is CancellationError { return }
         catch StoreError.quotaExceeded { halted = true; finish("存储空间不足，已停止图片文字索引；历史未受影响") }

@@ -24,13 +24,14 @@ run_tests() {
 }
 
 run_plan() {
-  if [ "$#" -ne 0 ]; then
+  # 仅复用构建时仍执行同一套全量分组，显式筛选或指定并行度时沿用调用者的参数。
+  if [[ "$#" -gt 0 && "$*" != "--skip-build" ]]; then
     run_tests "$@"
     return
   fi
-  # 默认全量保留其他套件的并行度，真实写盘的采集用例单独运行，保留原等待上限，by AI.Coding。
-  local suite='ExcludedDepartureCaptureTests' parallel_status=0 isolated_status=0
-  run_tests --skip "$suite" || parallel_status=$?
+  # 隐藏窗口、界面切换与快速切换器松键回调共享主线程。隔离运行，保留原等待上限和其他套件的并行度。
+  local suite='ExcludedDepartureCaptureTests|SettingsAppearanceTests|SurfaceTransitionTests|PinnedClipTests|QuickSwitcherTests' parallel_status=0 isolated_status=0
+  run_tests "$@" --skip "$suite" || parallel_status=$?
   run_tests --skip-build --no-parallel --filter "$suite" || isolated_status=$?
   if [ "$parallel_status" -ne 0 ]; then return "$parallel_status"; fi
   return "$isolated_status"

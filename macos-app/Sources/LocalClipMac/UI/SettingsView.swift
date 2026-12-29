@@ -146,7 +146,7 @@ public struct SettingsView: View {
                 }
                 if section == .paste {
                     Section {
-                        Picker("Return 默认操作", selection: setting(\.defaultAction)) {
+                        Picker("Return 与队列默认操作", selection: setting(\.defaultAction)) {
                             Text("直接粘贴").tag(PasteAction.directPaste); Text("仅复制").tag(PasteAction.copy)
                         }.background(SettingsScrollerHider())
                         Picker("默认输出格式", selection: setting(\.defaultFormat)) { Text("原格式").tag(OutputFormat.original); Text("纯文本").tag(OutputFormat.plainText) }
@@ -156,7 +156,7 @@ public struct SettingsView: View {
                         // 只在粘贴队列进行中注册，平时不占用该组合键，by AI.Coding。
                         LabeledContent("粘贴队列下一项") {
                             Button(recordingTarget == .queue ? "按下新的快捷键…" : HotKeyService.label(model.settings.queueShortcut)) { recordShortcut(.queue) }
-                                .help(recordingTarget == .queue ? "按 Esc 取消" : "多选后右键“加入粘贴队列”，每按一次粘贴下一项")
+                                .help(recordingTarget == .queue ? "按 Esc 取消" : "多选后右键“加入粘贴队列”，每按一次\(model.pasteQueueActionLabel)")
                         }
                         // 独立快捷键唤出快速切换浮层；默认 ⌃⌘V，可关闭，不拦截系统 ⌘V，by AI.Coding。
                         LabeledContent("快速切换浮层") {
@@ -181,7 +181,7 @@ public struct SettingsView: View {
                             if !permitted { Button("开启…") { AccessibilityGuide.shared.show(skipIntro: true) } }
                         }
                     } header: { Text("粘贴方式") } footer: {
-                        Text("结果中按 Return 执行上面的默认操作，⇧Return 直接粘贴纯文本。直接粘贴需要辅助功能权限，仅恢复目标应用，不能保证原输入框或光标位置；没有权限仍可复制后手动粘贴。").settingsFootnote()
+                        Text("结果中按 Return 和队列快捷键都执行默认操作。选择“仅复制”后，每项需手动按 ⌘V 粘贴。⇧Return 直接粘贴纯文本。直接粘贴需要辅助功能权限，只能恢复目标应用，无法保证原输入框或光标位置。").settingsFootnote()
                         settingsLimits("搜索中 ↑/↓ 选择并进入结果，Return 先进入结果；结果中 ⌘C 复制所选。搜索中也可用 ⌘I/E/T/O/G/R 操作所选记录；Tab/Shift-Tab 切换控件焦点。")
                     }
                     Section {
@@ -240,10 +240,10 @@ public struct SettingsView: View {
                     Section {
                         if let usage = model.usage {
                             LabeledContent("已用空间") {
-                                Text("\(HistoryViewModel.bytes(usage.measuredTotal)) / \(HistoryViewModel.bytes(model.settings.quotaBytes))").monospacedDigit()
+                                Text("\(HistoryViewModel.bytes(usage.measuredTotal)) / \(model.settings.quotaBytes / MiB) MiB").monospacedDigit()
                             }
                             ProgressView(value: min(1, Double(usage.measuredTotal) / Double(max(1, model.settings.quotaBytes))))
-                            Text("保护载荷 \(HistoryViewModel.bytes(usage.favoritePayload)) · 普通载荷 \(HistoryViewModel.bytes(usage.normalPayload)) · 公共页/索引/缩略图 \(HistoryViewModel.bytes(usage.common)) · 待回收 \(HistoryViewModel.bytes(usage.pending))").font(.caption).foregroundStyle(.secondary)
+                            Text("受保护内容 \(HistoryViewModel.bytes(usage.favoritePayload)) · 普通历史 \(HistoryViewModel.bytes(usage.normalPayload)) · 索引和缩略图等 \(HistoryViewModel.bytes(usage.common)) · 待回收 \(HistoryViewModel.bytes(usage.pending))").font(.caption).foregroundStyle(.secondary)
                         }
                         LabeledContent("保留天数") {
                             Text(model.settings.retentionDays == 0 ? "当前永不过期" : "当前 \(model.settings.retentionDays) 天").foregroundStyle(.secondary)

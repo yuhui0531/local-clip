@@ -1,5 +1,6 @@
 // F19连续粘贴队列：真实临时SQLite + fake剪贴板与目标应用，验证顺序、忽略重入、权限回退、跳过已删项与快捷键注册，by AI.Coding。
 import AppKit
+import Combine
 import SwiftUI
 import Testing
 @testable import LocalClipCore
@@ -33,6 +34,116 @@ import Testing
         #expect(predicate(), "line \(line): position=\(h.model.pasteQueuePosition) active=\(h.model.pasteQueueActive) events=\(h.apps.events) feedback=\(h.recorder.feedback.map(\.0)) message=\(h.model.message)")
     }
     private func clipboard(_ raw: RawBoard) -> String? { raw.items.first?[SupportedType.string].map { String(decoding: $0, as: UTF8.self) } }
+
+    /// 只模拟微信窗口和输入计数，不查询真实桌面或发送按键。
+    @Test func weChatRequiresSameWindowAndUninterruptedInput() {
+        let target = TargetToken(pid: 721, bundleID: "com.tencent.xinWeChat", launchedAt: 100)
+        let input: [UInt32] = [18, 3, 0, 1, 2]
+        let session = WeChatQueueWindow(target: target, window: .windowServer(45), input: input)
+        #expect(WeChatQueueWindow.allowsWindowCheck(for: target, secureInput: false))
+        #expect(!WeChatQueueWindow.allowsWindowCheck(for: target, secureInput: true))
+        #expect(!WeChatQueueWindow.allowsWindowCheck(for: FakeApplications().remembered, secureInput: false))
+        #expect(session.matches(target, window: .windowServer(45), input: input))
+        #expect(!session.matches(target, window: .windowServer(46), input: input))
+        #expect(!session.matches(target, window: nil, input: input))
+        #expect(!session.matches(target, window: .windowServer(45), input: nil))
+        var restarted = target; restarted.launchedAt += 1
+        #expect(!session.matches(restarted, window: .windowServer(45), input: input))
+        for index in input.indices {
+            var changed = input; changed[index] += 1
+            #expect(!session.matches(target, window: .windowServer(45), input: changed))
+        }
+        #expect(WeChatQueueWindow.isUnavailable(.noValue))
+        #expect(WeChatQueueWindow.isUnavailable(.attributeUnsupported))
+        #expect(!WeChatQueueWindow.isUnavailable(.success))
+        #expect(!WeChatQueueWindow.isUnavailable(.cannotComplete))
+        #expect(!WeChatQueueWindow.isUnavailable(.apiDisabled))
+    }
+
+    /// 微信以首次焦点查询为准，超时、非本进程控件或查询期间发生输入都不得改投新焦点，by AI.Coding。
+    @Test func weChatFocusCaptureFailsClosed() {
+        let initial: [UInt32] = [1, 2, 3, 4, 5]
+        let changed: [UInt32] = [1, 3, 3, 4, 5]
+        #expect(WeChatQueueWindow.focusPolicy(.success, validElement: true, initial: initial, current: initial) == .element)
+        #expect(WeChatQueueWindow.focusPolicy(.noValue, validElement: false, initial: initial, current: initial) == .window)
+        #expect(WeChatQueueWindow.focusPolicy(.success, validElement: false, initial: initial, current: initial) == .stop)
+        #expect(WeChatQueueWindow.focusPolicy(.cannotComplete, validElement: false, initial: initial, current: initial) == .stop)
+        #expect(WeChatQueueWindow.focusPolicy(.noValue, validElement: false, initial: initial, current: changed) == .stop)
+        #expect(WeChatQueueWindow.focusPolicy(.success, validElement: true, initial: initial, current: changed) == .stop)
+        #expect(WeChatQueueWindow.focusPolicy(.success, validElement: true, initial: initial, current: nil) == .stop)
+    }
+
+    /// 未暴露 AX 窗口时，多个窗口、弹层遮挡或其他应用在前均不能投递。
+    @Test func weChatNeedsOneUnambiguousFrontWindow() {
+        func window(_ id: CGWindowID, owner: pid_t = 42, layer: Int = 0) -> [String: Any] {
+            [kCGWindowOwnerPID as String: owner, kCGWindowLayer as String: layer,
+             kCGWindowNumber as String: id, kCGWindowAlpha as String: 1.0]
+        }
+        let chat = window(12), other = window(25, owner: 50)
+        #expect(WeChatQueueWindow.singleFrontWindow([chat, other], pid: 42) == 12)
+        #expect(WeChatQueueWindow.singleFrontWindow([other, chat], pid: 42) == nil)
+        #expect(WeChatQueueWindow.singleFrontWindow([chat, window(13)], pid: 42) == nil)
+        #expect(WeChatQueueWindow.singleFrontWindow([window(13, layer: 3), chat], pid: 42) == nil)
+        #expect(WeChatQueueWindow.singleFrontWindow([], pid: 42) == nil)
+    }
+
+    /// 同一按键跨焦点捕获、调度和跳过已删除项都必须沿用按下时的剪贴板代次，by AI.Coding。
+    @Test(arguments: ["target", "focus", "scheduled", "skipping"])
+    func newCopyAfterQueueShortcutWins(_ stage: String) async throws {
+        let h = try await harness(); defer { h.model.stopPasteQueue(); try? FileManager.default.removeItem(at: h.root) }
+        h.model.startPasteQueue(h.ids)
+        let session = FakeApplications()
+        h.apps.sessionForPaste = { [raw = h.raw] _ in
+            if stage == "focus" { raw.user("newer") }
+            return session
+        }
+        // 跳过第一项的时刻立即模拟外部复制，避免靠延迟猜测时序。
+        if stage == "skipping" { _ = try await h.store.apply(h.store.preview(.delete([h.ids[0]])).token) }
+        let watch = h.model.$pasteQueuePosition.dropFirst().sink { [raw = h.raw] position in
+            if stage == "skipping", position == 1 { raw.user("newer") }
+        }
+        defer { watch.cancel() }
+        h.model.pasteQueueNext {
+            if stage == "target" { h.raw.user("newer") }
+            return session.remembered
+        }
+        if stage == "scheduled" { h.raw.user("newer") }
+        try await until(h) { !h.model.pasteQueueBusy }
+        #expect(clipboard(h.raw) == "newer" && session.events == 0 && h.apps.events == 0)
+        #expect(h.model.pasteQueuePosition == (stage == "skipping" ? 1 : 0))
+        #expect(h.recorder.feedback.last?.0.contains("剪贴板已变化") == true)
+    }
+
+    /// 两项队列首项为图片，无法确定窗口时只复制，重新按键不覆盖，过期后不再指示手动粘贴。
+    @Test func uncertainImageQueueWaitsForExplicitRetry() async throws {
+        let h = try await harness(); defer { h.model.stopPasteQueue(); try? FileManager.default.removeItem(at: h.root) }
+        let bytes = try ImageFixtures.image(width: 32, height: 32, type: SupportedType.png)
+        let image = ClipboardPayload([.init([.init(SupportedType.png, bytes)])])
+        guard case .inserted(let id) = try await h.store.ingest(.init(payload: image), at: SystemClock().now()) else { throw StoreError.notFound }
+        h.model.refresh()
+        try await until(h) { !h.model.historyBusy && h.model.contains(id) }
+        h.model.showsQueuePanel = true
+        h.model.startPasteQueue([id, h.ids[0]])
+        let blocked = FakeApplications(), retry = FakeApplications()
+        blocked.terminalFocusFailure = "无法确认输入位置，请在目标处按 ⌘V"
+        var attempts = 0
+        h.apps.sessionForPaste = { _ in attempts += 1; return attempts == 1 ? blocked : retry }
+        h.model.pasteQueueNext(target: blocked.remembered)
+        try await until(h) { !h.model.pasteQueueBusy }
+        #expect(blocked.activations == 0 && blocked.restoreCount == 0 && blocked.events == 0)
+        #expect(h.model.pasteQueueAwaiting && h.model.pasteQueuePosition == 0)
+        #expect(h.raw.items.first?[SupportedType.png] == bytes)
+        #expect(h.model.pasteQueueWarning?.contains("⌘V") == true)
+        h.raw.user("new")
+        h.model.pasteQueueNext(target: blocked.remembered)
+        #expect(attempts == 1 && clipboard(h.raw) == "new")
+        #expect(h.model.pasteQueueWarning?.contains("⌘V") == false)
+        #expect(h.model.pasteQueueStatus?.contains("剪贴板已变化") == true && h.model.pasteQueueAwaiting)
+        h.model.pasteQueueNext(target: retry.remembered, retry: true)
+        try await until(h) { !h.model.pasteQueueBusy }
+        #expect(attempts == 2 && retry.events == 1 && h.model.pasteQueuePosition == 1)
+        #expect(h.raw.items.first?[SupportedType.png] == bytes && !h.model.pasteQueueAwaiting)
+    }
 
     @Test func editedQueuePausesUntilTheDisplayedVersionIsAccepted() async throws {
         let h = try await harness(); defer { h.model.stopPasteQueue(); try? FileManager.default.removeItem(at: h.root) }
@@ -147,6 +258,7 @@ import Testing
         #expect(h.model.pasteQueuePosition == 1 && h.apps.events == 0 && h.raw.items.isEmpty)
     }
 
+    /// 按键到异步任务启动之间及输出期间，都不能被新会话替换目标。
     @Test func repeatedShortcutCannotReplaceTheInFlightFocusSession() async throws {
         let h = try await harness(); defer { h.model.stopPasteQueue(); try? FileManager.default.removeItem(at: h.root) }
         let session = FakeApplications(), replacement = FakeApplications()
@@ -157,6 +269,8 @@ import Testing
             model?.pasteQueueNext(target: replacement.remembered)
         }
         h.model.pasteQueueNext(target: session.remembered)
+        // 模拟刚按下快捷键就出现另一次焦点记录，尚未让出主线程。
+        h.apps.sessionForPaste = { _ in replacement }
         try await until(h) { !h.model.pasteQueueBusy }
         #expect(session.events == 1 && replacement.events == 0 && h.apps.events == 0)
         #expect(h.model.pasteQueuePosition == 1 && clipboard(h.raw) == "first")
@@ -341,10 +455,10 @@ import Testing
         try await until(h) { h.model.pasteQueueAwaiting && h.recorder.feedback.count == 2 }
         #expect(h.model.pasteQueuePosition == 0 && h.apps.events == 0 && clipboard(h.raw) == "first")
         #expect(h.recorder.feedback.last?.0 == "当前项已复制，请授予当前LocalClip辅助功能权限后点“重试当前项”（0/3）")
-        h.raw.items = [[SupportedType.string: Data("user-manual".utf8)]]
+        h.raw.user("user-manual")
         h.model.pasteQueueNext(target: h.apps.remembered)
         #expect(h.model.pasteQueuePosition == 0 && h.apps.events == 0 && clipboard(h.raw) == "user-manual")
-        #expect(h.recorder.feedback.last?.0.hasPrefix("当前项已复制，请授予") == true)
+        #expect(h.recorder.feedback.last?.0.contains("剪贴板已变化") == true)
         h.apps.permitted = true
         h.model.pasteQueueNext(target: h.apps.remembered, retry: true)
         h.model.pasteQueueNext(target: h.apps.remembered, retry: true)   // 处理中重入被忽略
@@ -359,16 +473,95 @@ import Testing
         #expect(clipboard(h.raw) == "second" && h.model.pasteQueuePosition == 2)
     }
 
-    /// 用户选择仅复制时仍按原语义推进队列，by AI.Coding。
+    /// 等待期间即使未再次按快捷键，也不能继续引导用户粘贴新复制的内容，by AI.Coding。
+    @Test func staleManualPasteWarningUpdatesWithoutKey() async throws {
+        let h = try await harness(); defer { h.model.stopPasteQueue(); try? FileManager.default.removeItem(at: h.root) }
+        h.model.showsQueuePanel = true
+        h.apps.terminalFocusFailure = "无法确认输入位置，请在目标处按 ⌘V"
+        h.model.startPasteQueue(h.ids)
+        h.model.pasteQueueNext(target: h.apps.remembered)
+        try await until(h) { h.model.pasteQueueAwaiting && !h.model.pasteQueueBusy }
+        h.raw.user("other")
+        try await until(h) { h.model.pasteQueueWarning?.contains("剪贴板已变化") == true }
+        // 用户可能在复制新内容前已经粘贴完毕，仍可确认且只推进一次。
+        h.model.confirmPasteQueueManualPaste()
+        h.model.confirmPasteQueueManualPaste()
+        #expect(clipboard(h.raw) == "other" && h.model.pasteQueuePosition == 1 && h.apps.events == 0)
+    }
+
+    /// 无文本表示的单项只在明确操作后恢复原格式或跳过，不改变后续项的默认格式，by AI.Coding。
+    @Test(arguments: ["original", "skip", "manual", "imageHTML", "imageBlank", "imageZero", "quotedImageHTML"])
+    func plainTextQueueResolvesOneImage(_ action: String) async throws {
+        let h = try await harness()
+        defer { h.model.stopPasteQueue(); h.model.capture.stop(); try? FileManager.default.removeItem(at: h.root) }
+        try await h.model.start(); h.model.capture.stop()
+        h.model.updateSettings { $0.defaultFormat = .plainText }
+        try await until(h) { h.model.settings.defaultFormat == .plainText }
+        let png = try ImageFixtures.image(width: 32, height: 32, type: SupportedType.png)
+        let type = action == "imageHTML" || action == "quotedImageHTML" ? SupportedType.html : SupportedType.png
+        let alt = action == "quotedImageHTML" ? "alt='A > B' " : ""
+        let bytes = type == SupportedType.html ? Data("<p><img \(alt)src=\"data:image/png;base64,\(png.base64EncodedString())\"></p>".utf8) : png
+        var representations = [Representation(type, bytes)]
+        if action == "imageBlank" { representations.append(.init(SupportedType.string, Data("\n".utf8))) }
+        if action == "imageZero" { representations.insert(.init(SupportedType.string, Data("\u{200B}".utf8)), at: 0) }
+        let payload = ClipboardPayload([.init(representations)])
+        guard case .inserted(let id) = try await h.store.ingest(.init(payload: payload, revision: h.model.settings.revision), at: SystemClock().now()) else { throw StoreError.notFound }
+        // 后一项同时提供文本和 HTML，能通过写出的实际类型判断原格式选择有没有泄漏。
+        let rich = ClipboardPayload([.init([.init(SupportedType.string, Data("formatted".utf8)),
+                                           .init(SupportedType.html, Data("<b>formatted</b>".utf8))], plainText: "formatted")])
+        guard case .inserted(let textID) = try await h.store.ingest(.init(payload: rich, revision: h.model.settings.revision), at: SystemClock().now()) else { throw StoreError.notFound }
+        h.model.refresh()
+        try await until(h) { !h.model.historyBusy && h.model.canActOnResults && h.model.contains(id) && h.model.contains(textID) }
+        h.model.showsQueuePanel = true
+        h.model.startPasteQueue([id, textID, h.ids[1]])
+        for _ in 0..<2 {
+            h.model.pasteQueueNext(target: h.apps.remembered)
+            try await until(h) { !h.model.pasteQueueBusy }
+            try #require(h.model.pasteQueueNeedsOriginal && h.model.pasteQueuePosition == 0 && h.raw.items.isEmpty && h.apps.events == 0)
+        }
+        if action == "skip" {
+            h.model.skipUnconvertibleQueueItem()
+            h.model.skipUnconvertibleQueueItem()
+            #expect(h.raw.items.isEmpty && h.apps.events == 0)
+        } else {
+            h.apps.permitted = action != "manual"
+            h.model.pasteQueueNext(target: h.apps.remembered, retry: true)
+            try await until(h) { !h.model.pasteQueueBusy }
+            if action == "manual" {
+                #expect(h.model.pasteQueueAwaiting && !h.model.pasteQueueNeedsOriginal)
+                h.apps.permitted = true
+                h.model.pasteQueueNext(target: h.apps.remembered, retry: true)
+                try await until(h) { !h.model.pasteQueueBusy }
+            }
+            #expect(h.raw.items.first?[type] == bytes && h.apps.events == 1)
+        }
+        #expect(h.model.pasteQueuePosition == 1 && !h.model.pasteQueueNeedsOriginal)
+        // 旧按钮的重复点击也不能误触下一行。
+        h.model.pasteQueueNext(target: h.apps.remembered, retry: true)
+        #expect(!h.model.pasteQueueBusy && h.model.pasteQueuePosition == 1)
+        h.model.pasteQueueNext(target: h.apps.remembered)
+        try await until(h) { !h.model.pasteQueueBusy }
+        #expect(clipboard(h.raw) == "formatted" && h.raw.items.first?[SupportedType.html] == nil && h.model.pasteQueuePosition == 2)
+        #expect(h.model.settings.defaultFormat == .plainText && h.apps.events == (action == "skip" ? 1 : 2))
+    }
+
+    /// 用户选择仅复制时，队列提示与实际动作一致且仍按原语义推进，by AI.Coding。
     @Test func copyOnlySettingKeepsAdvancing() async throws {
         let h = try await harness(); defer { h.model.stopPasteQueue(); h.model.capture.stop(); try? FileManager.default.removeItem(at: h.root) }
         try await h.model.start(); h.model.capture.stop()
         h.model.updateSettings { $0.defaultAction = .copy }
         try await until(h) { h.model.settings.defaultAction == .copy }
         h.model.startPasteQueue(h.ids)
-        h.model.pasteQueueNext(target: h.apps.remembered)
+        #expect(h.model.pasteQueueActionLabel == "复制下一项")
+        #expect(h.model.pasteQueueStatus?.hasSuffix("复制下一项") == true)
+        #expect(h.recorder.feedback.last?.0.hasSuffix("复制下一项") == true)
+        // LocalClip 自身在前台时没有外部输入目标，仅复制仍应能使用。
+        h.model.pasteQueueNext(target: nil)
         try await until(h) { !h.model.pasteQueueBusy }
         #expect(h.model.pasteQueuePosition == 1 && !h.model.pasteQueueAwaiting && h.apps.events == 0 && clipboard(h.raw) == "first")
+        h.model.pasteQueueNext(target: h.apps.remembered)
+        try await until(h) { !h.model.pasteQueueBusy }
+        #expect(h.model.pasteQueuePosition == 2 && h.apps.events == 0 && clipboard(h.raw) == "second")
     }
 
     /// A3：等待确认的当前项已删除时，重试只跳过并说明，不顺带粘贴下一项；新建队列与结束都清除等待状态，by AI.Coding。
@@ -439,6 +632,34 @@ import Testing
         h.model.pasteQueueNext(target: h.apps.remembered)
         try await until(h) { h.apps.events == 1 }
         #expect(clipboard(h.raw) == "third")
+    }
+
+    /// 已遇到纯文本不兼容项，切换设置后按钮、提示及下一次实际输出必须一致。
+    @Test func formatChangeUpdatesPausedQueueWithoutWriting() async throws {
+        let h = try await harness()
+        defer { h.model.stopPasteQueue(); h.model.capture.stop(); try? FileManager.default.removeItem(at: h.root) }
+        try await h.model.start(); h.model.capture.stop()
+        h.model.updateSettings { $0.defaultFormat = .plainText }
+        try await until(h) { h.model.settings.defaultFormat == .plainText }
+        let png = try ImageFixtures.image(width: 8, height: 8, type: SupportedType.png)
+        let snapshot = ClipboardSnapshot(payload: .init([.init([.init(SupportedType.png, png)])]), revision: h.model.settings.revision)
+        guard case .inserted(let id) = try await h.store.ingest(snapshot, at: SystemClock().now()) else { throw StoreError.notFound }
+        try await until(h) { h.model.contains(id) && !h.model.historyBusy }
+        h.model.showsQueuePanel = true
+        h.model.startPasteQueue([id, h.ids[0]])
+        h.model.pasteQueueNext(target: h.apps.remembered)
+        try await until(h) { !h.model.pasteQueueBusy && h.model.pasteQueueNeedsOriginal }
+        let warning = try #require(h.model.pasteQueueWarning)
+        for format in [OutputFormat.original, .plainText, .original] {
+            h.model.updateSettings { $0.defaultFormat = format }
+            try await until(h) { h.model.settings.defaultFormat == format }
+            #expect(h.model.pasteQueueNeedsOriginal == (format == .plainText))
+            #expect(h.model.pasteQueueWarning == (format == .plainText ? warning : nil))
+            #expect(h.model.pasteQueuePosition == 0 && h.raw.items.isEmpty && h.apps.events == 0)
+        }
+        h.model.pasteQueueNext(target: h.apps.remembered)
+        try await until(h) { !h.model.pasteQueueBusy }
+        #expect(h.raw.items.first?[SupportedType.png] == png && h.apps.events == 1 && h.model.pasteQueuePosition == 1)
     }
 
     /// A3：等待确认时浮窗显示两个按钮，宽度不超出浮窗，高度大于普通状态，by AI.Coding。

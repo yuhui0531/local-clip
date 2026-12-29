@@ -8,10 +8,18 @@ import LocalClipCore
 /// 异步恢复焦点期间，新的面板会话不能替换本次请求记住的控件。
 @MainActor protocol PasteSessionProviding: ApplicationClient {
     func pasteSession(for target: TargetToken) -> any ApplicationClient
+    func queuePasteSession(for target: TargetToken) -> any ApplicationClient
+    var terminalFocusFailure: String? { get }
+}
+extension PasteSessionProviding {
+    func queuePasteSession(for target: TargetToken) -> any ApplicationClient { pasteSession(for: target) }
+    var terminalFocusFailure: String? { nil }
 }
 @MainActor public final class MacApplicationClient: ApplicationClient, PasteSessionProviding {
     private var focusTarget: TargetToken?
     private var rememberedFocus: AXUIElement?
+    private var queueWindow: WeChatQueueWindow?
+    private(set) var terminalFocusFailure: String?
     private let logger = Logger(subsystem: "local.localclip.dev", category: "Paste")
     public private(set) var pasteFailureReason: String?
     /// 仅用户开启阶段计时时采集总AX阶段耗时，不记录正文，by AI.Coding。
@@ -22,6 +30,41 @@ import LocalClipCore
         session.timingEnabled = timingEnabled
         session.focusTarget = target
         if focusTarget == target { session.rememberedFocus = rememberedFocus }
+        return session
+    }
+    /// 队列在前台直接触发，独立记录本次按键的目标，不借用或覆盖历史面板的控件。
+    func queuePasteSession(for target: TargetToken) -> any ApplicationClient {
+        let session = MacApplicationClient()
+        session.timingEnabled = timingEnabled
+        guard session.permitted, session.isFrontmost(target) else {
+            session.terminalFocusFailure = "请先切换到目标应用"
+            return session
+        }
+        if WeChatQueueWindow.isWeChat(target) {
+            // 微信队列不可在首次超时后启用辅助模式再认领新控件。仅明确无控件时才降级。
+            session.focusTarget = target
+            if let input = WeChatQueueWindow.inputSnapshot(for: target) {
+                let focus = session.readFocusedElement(in: target)
+                switch WeChatQueueWindow.focusPolicy(focus.status, validElement: focus.element != nil,
+                                                     initial: input, current: WeChatQueueWindow.inputSnapshot(for: target)) {
+                case .element: session.rememberedFocus = focus.element
+                case .window:
+                    session.queueWindow = WeChatQueueWindow.capture(target: target, input: input)
+                    logger.notice("stage=queue_window pid=\(target.pid) captured=\(session.queueWindow != nil)")
+                case .stop: break
+                }
+            }
+        } else {
+            session.rememberFocus(for: target)
+        }
+        guard session.isFrontmost(target) else {
+            session.terminalFocusFailure = "请先切换到目标应用"
+            return session
+        }
+        if session.rememberedFocus == nil && session.queueWindow == nil {
+            // 没有原始身份时，等待不会恢复它，也不能事后认领另一个输入位置。
+            session.terminalFocusFailure = "无法确认输入位置，请在目标处按 ⌘V"
+        }
         return session
     }
     /// 只为智能文件转换分类，不收紧原生粘贴焦点检查；不读取输入框正文，by AI.Coding。
@@ -179,6 +222,16 @@ import LocalClipCore
         let began = ContinuousClock.now
         defer { if timingEnabled { StageTiming.record("ax_focus_check", since: began, count: 1) } }
         guard focusTarget == target else { return reject("未记住目标应用") }
+        if let terminalFocusFailure { return reject(terminalFocusFailure) }
+        if let queueWindow {
+            // 一旦观察到切窗、用户输入或新控件，本次操作永久失效，即使随后切回也不补发。
+            guard permitted, isFrontmost(target), queueWindow.matches(target) else {
+                let reason = "微信窗口或输入位置已变化"
+                terminalFocusFailure = reason
+                return reject(reason)
+            }
+            return true
+        }
         guard let rememberedFocus else { return reject("未记住目标焦点") }
         guard let focused = focusedElement(in: target), CFEqual(rememberedFocus, focused) else { return reject("原目标焦点尚未恢复或已经改变") }
         guard let role = attribute(kAXRoleAttribute, of: focused) as? String, !role.isEmpty else { return reject("无法确认目标控件") }
@@ -211,15 +264,21 @@ import LocalClipCore
     }
     /// 给无响应应用设置短超时，避免原生查询长时间卡住面板。
     private func focusedElement(in target: TargetToken) -> AXUIElement? {
+        readFocusedElement(in: target).element
+    }
+    /// 保留首次 AX 状态，仅返回身份匹配的控件。成功但数据异常与不支持属性分开处理，by AI.Coding。
+    private func readFocusedElement(in target: TargetToken) -> (status: AXError, element: AXUIElement?) {
         let application = AXUIElementCreateApplication(target.pid)
         AXUIElementSetMessagingTimeout(application, 0.1)
-        guard let value = attribute(kAXFocusedUIElementAttribute, of: application),
-              CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
+        var value: CFTypeRef?
+        let status = AXUIElementCopyAttributeValue(application, kAXFocusedUIElementAttribute as CFString, &value)
+        guard status == .success, let value,
+              CFGetTypeID(value) == AXUIElementGetTypeID() else { return (status, nil) }
         let element = value as! AXUIElement
         AXUIElementSetMessagingTimeout(element, 0.1)
         var pid: pid_t = 0
-        guard AXUIElementGetPid(element, &pid) == .success, pid == target.pid else { return nil }
-        return element
+        guard AXUIElementGetPid(element, &pid) == .success, pid == target.pid else { return (status, nil) }
+        return (status, element)
     }
     /// 统一读取身份/角色元数据，失败时不给未知目标发送输入。
     private func attribute(_ name: String, of element: AXUIElement) -> CFTypeRef? {
@@ -229,7 +288,8 @@ import LocalClipCore
     }
     /// 最多一次激活，后续由协调层观察，不循环抢焦点。
     public func activate(_ target: TargetToken) -> Bool {
-        guard isAlive(target), let app = NSRunningApplication(processIdentifier: target.pid) else { return false }
+        // 窗口级核对仅适用于一直在前台的微信，不能靠重新激活恢复。
+        guard queueWindow == nil, isAlive(target), let app = NSRunningApplication(processIdentifier: target.pid) else { return false }
         return app.activate(options: [])
     }
     /// 紧邻发送核对原焦点身份与前台，Command-V由目标应用处理格式和插入行为。
@@ -240,7 +300,8 @@ import LocalClipCore
               let down = CGEvent(keyboardEventSource: source, virtualKey: 9, keyDown: true),
               let up = CGEvent(keyboardEventSource: source, virtualKey: 9, keyDown: false) else { return false }
         down.flags = .maskCommand; up.flags = .maskCommand
-        guard stillValid(), permitted, isFrontmost(target), !IsSecureEventInputEnabled() else { return false }
+        guard stillValid(), permitted, isFrontmost(target), !IsSecureEventInputEnabled(),
+              queueWindow?.inputUnchanged != false else { return false }
         // 向已核对的应用进程投递一次按键，避免全局HID路由仍指向刚关闭的面板。
         down.postToPid(target.pid); up.postToPid(target.pid)
         logger.notice("stage=command_sent pid=\(target.pid)")
