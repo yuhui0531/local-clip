@@ -397,7 +397,7 @@ public actor HistoryStore: HistoryRepository, ClipboardOutputRepository {
                         .map { (empty.since, empty.at, $0) }
                 }
             }) { db in
-                let previousRevision = try revision(db)
+                let previousRevision = try self.revision(db)
                 guard previousRevision < .max else { throw StoreError.corruptPayload }
                 if let previousTextStamp { textVersion = cachedDataVersion(db, stamp: previousTextStamp) }
                 if preservesEmptyImageQueue, let empty = emptyImageQueue {
