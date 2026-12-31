@@ -59,11 +59,12 @@ final class SQLiteConnection {
             guard !bytes.isEmpty, let value = String(bytes: bytes, encoding: .utf8) else { sqlite3_result_int(context, 0); return }
             sqlite3_result_int(context, BasicTextDecoder.isBlank(value) ? 0 : 1)
         }, nil, nil, nil) == SQLITE_OK else { throw StoreError.ioFailure }
-        // 图片筛选与卡片共用同一判定，文件引用的路径是否为可解码图片，by AI.Coding。
-        guard sqlite3_create_function_v2(handle, "clip_image_path", 1, SQLITE_UTF8 | SQLITE_DETERMINISTIC, nil, { context, count, values in
-            guard count == 1, let values, let text = sqlite3_value_text(values[0]) else { sqlite3_result_int(context, 0); return }
-            let path = String(decoding: UnsafeBufferPointer(start: text, count: Int(sqlite3_value_bytes(values[0]))), as: UTF8.self)
-            sqlite3_result_int(context, ClipboardPayload.isImageFile(path) ? 1 : 0)
+        // 图片筛选与卡片共用原始本地文件 URL 的解析规则。
+        guard sqlite3_create_function_v2(handle, "clip_image_file_url", 1, SQLITE_UTF8 | SQLITE_DETERMINISTIC, nil, { context, count, values in
+            guard count == 1, let values, let bytes = sqlite3_value_blob(values[0]) else { sqlite3_result_int(context, 0); return }
+            let data = Data(bytes: bytes, count: Int(sqlite3_value_bytes(values[0])))
+            let file = PasteboardItemValue([.init(SupportedType.fileURL, data)]).fileURL
+            sqlite3_result_int(context, file.map { ClipboardPayload.isImageFile($0.path) } == true ? 1 : 0)
         }, nil, nil, nil) == SQLITE_OK else { throw StoreError.ioFailure }
     }
     deinit { if let handle { sqlite3_close(handle) } }

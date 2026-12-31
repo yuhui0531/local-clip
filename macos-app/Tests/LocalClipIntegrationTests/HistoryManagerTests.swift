@@ -126,6 +126,32 @@ import LocalClipCore
         try await until { model.selection == [newest[55], newest[56]] }
         #expect(model.page == 2 && model.literal.isEmpty && model.total == 60)
     }
+    /// 右击锚点单独定位；跨页原选区只选择可见部分并给出数量提示。
+    @Test func revealAnchorsTheClickedRowAcrossPages() async throws {
+        let (model, _, _, newest, root) = try await make(60)
+        defer { model.stop(); try? FileManager.default.removeItem(at: root) }
+        model.pageSize = 50
+        model.reveal(newest, anchor: newest[54])
+        try await until { !model.loading && model.revealAnchor == newest[54] }
+        #expect(model.page == 1 && model.rows.contains { $0.id == newest[54] })
+        #expect(model.targetIDs == Array(newest[50...]))
+        #expect(model.toast?.text == "已选本页 10 条，另有 50 条未在本页选择")
+    }
+    /// 行动作只删除自身；键盘在明确提示范围内删除整批选择。
+    @Test func rowDeleteAndDeleteKeyKeepTheirOwnScopes() async throws {
+        let (model, store, _, newest, root) = try await make(5)
+        defer { model.stop(); try? FileManager.default.removeItem(at: root) }
+        model.selection = Set(newest.prefix(3))
+        #expect(HistoryManagerModel.deleteRowTitle == "仅删除本条")
+        #expect(model.selectionDeleteTitle(model.targetIDs, selectAll: nil) == "删除所选 3 条 · ⌫")
+        model.deleteRow(newest[4])
+        try await until { model.total == 4 && model.canUndo }
+        #expect(model.targetIDs == Array(newest.prefix(3)))
+        #expect(!model.handleKey(code: 51, flags: [], editing: true))
+        #expect(model.handleKey(code: 51, flags: [], editing: false))
+        try await until { model.total == 1 }
+        #expect(try await store.searchSummaries(.init()).items.map(\.id) == [newest[3]])
+    }
     @Test func hiddenContentsBlocksWrites() async throws {
         let (model, _, _, newest, root) = try await make(3)
         defer { model.stop(); try? FileManager.default.removeItem(at: root) }
@@ -671,6 +697,225 @@ import LocalClipCore
         try await until { searches >= 1 && !model.refreshing && model.total == count }
         model.readHook = nil
     }
+    /// 首段到期必须重取整页；脱落的首条不能仍在结果并挤掉另一条。
+    @Test(arguments: [false, true])
+    func splitPageRevalidatesWholeRetentionWindow(_ changeAfterTail: Bool) async throws {
+        let (model, _, clock, newest, root) = try await make(101)
+        defer { model.stop(); try? FileManager.default.removeItem(at: root) }
+        clock.advance(30 * dayMS - 102)
+        var changed = false
+        model.readHook = { kind, request in
+            guard !changed, changeAfterTail ? kind == .memberships : (kind == .search && request?.cursor != nil) else { return }
+            changed = true; clock.advance(1)
+        }
+        model.pageSize = 100; model.sort = .recentAsc
+        try await until { !model.loading && model.total == 100 }
+        #expect(changed && !model.failed)
+        #expect(model.rows.map(\.id) == Array(newest.dropLast().reversed()))
+    }
+    /// 时钟回拨能恢复先前被保留期过滤的记录，旧偏移无法继续读取。
+    @Test func browseCursorRejectsClockRollback() async throws {
+        let (model, store, clock, _, root) = try await make(26)
+        defer { model.stop(); try? FileManager.default.removeItem(at: root) }
+        var request = SearchRequest(pageSize: 25)
+        let page = try await store.searchSummaries(request)
+        let cursor = try #require(page.next)
+        request.cursor = cursor
+        clock.advance(-1)
+        await #expect(throws: StoreError.invalidCursor) { try await store.searchSummaries(request) }
+    }
+    /// 唤醒式复核立即收回过期正文，收藏与分类的旧内容继续可见，迟到详情不会恢复旧选择。
+    @Test(arguments: [false, true])
+    func expiryWithdrawsDetailAndPreservesProtectedRows(_ suspended: Bool) async throws {
+        let (model, store, clock, newest, root) = try await make(4)
+        defer { model.stop(); try? FileManager.default.removeItem(at: root) }
+        let category = try await afterChange(model) { try await store.createCategory(name: "保留", colorHex: "007AFF") }
+        _ = try await afterChange(model) { try await store.apply(store.preview(.category([newest[1]], category.id, true)).token) }
+        _ = try await afterChange(model) { try await store.apply(store.preview(.favorites([newest[0]], true)).token) }
+        let gate = Gate()
+        if suspended { model.readHook = { kind, _ in if kind == .detail { await gate.wait() } } }
+        model.selection = [newest[3]]
+        try await until { suspended ? gate.arrivals == 1 : model.detail?.detail.summary.id == newest[3] }
+        clock.advance(30 * dayMS)
+        model.revalidateVisibleContent()
+        #expect(model.rows.map(\.id) == Array(newest.prefix(2)) && model.selection.isEmpty && model.detail == nil)
+        gate.open()
+        try await until { !model.refreshing && model.total == 2 && (!suspended || gate.passed == 1) }
+        #expect(model.rows.map(\.id) == Array(newest.prefix(2)) && model.detail == nil)
+    }
+    /// 后台归属持续读取失败时，剩余旧行及正文仍在下一次截止自动撤下。
+    @Test func membershipFailureKeepsVisibleExpirationScheduled() async throws {
+        let (model, store, clock, _, root) = try await make(0)
+        defer { model.stop(); try? FileManager.default.removeItem(at: root) }
+        let base = clock.now()
+        let first = try await ingest(store, clock, "最早")
+        clock.advance(199)
+        let second = try await ingest(store, clock, "第二")
+        clock.advance(1_000)
+        let recent = try await ingest(store, clock, "最近")
+        try await until { model.total == 3 && !model.refreshing }
+        model.selection = [second]
+        try await until { model.detail?.detail.summary.id == second }
+        model.readHook = { kind, _ in if kind == .memberships { throw StoreError.ioFailure } }
+        clock.advance(base + 30 * dayMS - clock.now())
+        model.revalidateVisibleContent()
+        try await until { model.membershipsFailed && !model.refreshing }
+        #expect(!model.rows.contains { $0.id == first } && model.detail?.detail.summary.id == second)
+        clock.advance(200)
+        try await until { model.rows.map(\.id) == [recent] && model.detail == nil }
+        #expect(model.selection.isEmpty && model.membershipsFailed)
+    }
+    /// 单选定位查不到、保留多选失败时，等待期间到期的首段也不能短暂发布。
+    @Test(arguments: [false, true])
+    func failedSelectionRelocationRevalidatesBeforePublishing(_ multiple: Bool) async throws {
+        let (model, store, clock, newest, root) = try await make(26)
+        defer { model.stop(); try? FileManager.default.removeItem(at: root) }
+        model.literal = "row-"
+        try await until { !model.loading && model.total == 26 }
+        let edited = newest[24], expiring = newest[25]
+        model.selection = multiple ? [newest[23], edited] : [edited]
+        clock.advance(30 * dayMS - 27)
+        let original = try await store.loadPayload(id: edited, at: clock.now())
+        var shifted = false, publishedExpired = false
+        let watch = model.$rows.dropFirst().sink { publishedExpired = publishedExpired || $0.contains { $0.id == expiring } }
+        defer { watch.cancel() }
+        model.readHook = { kind, _ in
+            guard !shifted, kind == (multiple ? .retained : .offset) else { return }
+            shifted = true; clock.advance(1)
+        }
+        try await store.updateText(id: edited, text: "不再匹配", expectedFingerprint: original.fingerprint)
+        try await until { shifted && !model.refreshing && model.total == 24 }
+        #expect(!publishedExpired && model.rows.count == 24 && model.selection.isEmpty)
+    }
+    /// 浏览首页挤走多选时保留全部原目标，编号和纯类型筛选采用同一规则。
+    @Test(arguments: [25, 50, 100], [false, true])
+    func backgroundBrowseDoesNotShrinkPageSelection(_ size: Int, _ typeFilter: Bool) async throws {
+        let (model, store, clock, newest, root) = try await make(size + 2)
+        defer { model.stop(); try? FileManager.default.removeItem(at: root) }
+        model.pageSize = size
+        if typeFilter { model.scope = .kind(.text) }
+        try await until { !model.loading && model.rows.count == size }
+        let selected = Array(newest[(size - 2)..<size])
+        model.selection = Set(selected)
+        _ = try await ingest(store, clock, "new capture")
+        try await until { !model.refreshing && model.total == size + 3 }
+        #expect(model.targetIDs == selected && model.rangeText.hasPrefix("已保留本页"))
+    }
+    /// 首次或后台归属读取失败都不发布伪空分类；成功重试恢复写入。
+    @Test(arguments: [false, true])
+    func membershipFailureNeverPublishesEmptyLinks(_ initial: Bool) async throws {
+        let (model, store, _, newest, root) = try await make(4)
+        defer { model.stop(); try? FileManager.default.removeItem(at: root) }
+        let category = try await afterChange(model) { try await store.createCategory(name: "保序", colorHex: "007AFF") }
+        _ = try await afterChange(model) { try await store.apply(store.preview(.category([newest[2], newest[0]], category.id, true)).token) }
+        model.readHook = { kind, _ in if kind == .memberships { throw StoreError.ioFailure } }
+        model.reload(background: !initial)
+        try await until { model.failed }
+        #expect(model.membershipsFailed)
+        #expect(initial ? model.rows.isEmpty : model.memberships[newest[0]] == [category.id])
+        model.setCategory([newest[0], newest[1]], category.id, true)
+        #expect(model.toast?.text == "分类读取失败，请重试后再操作")
+        #expect(try await store.categoryMemberships([newest[1]]).isEmpty)
+        model.readHook = nil; model.retry()
+        try await until { !model.loading && !model.refreshing && !model.membershipsFailed }
+        #expect(model.categoryMembershipCount([newest[0], newest[1]], categoryID: category.id) == 1)
+        model.setCategory([newest[0], newest[1]], category.id, true)
+        try await until { model.memberships[newest[1]] == [category.id] }
+        let ordered = try await store.searchSummaries(.init(categoryIDs: [category.id]))
+        #expect(ordered.items.map(\.id) == [newest[1], newest[2], newest[0]])
+    }
+    /// 预览前和确认后分别变更 OCR；字面全选拒绝旧集合，无词全选继续提交原目标。
+    @Test(arguments: ["before-preview", "after-preview", "unfiltered"])
+    func ocrInvalidatesCollectedSelectionAtCommit(_ stage: String) async throws {
+        let (model, store, clock, newest, root) = try await make(30)
+        defer { model.stop(); try? FileManager.default.removeItem(at: root) }
+        let (id, digest) = try await picture(store, clock, 9)
+        try await enableImageText(model, store, count: 31)
+        if stage != "unfiltered" { model.literal = "row-"; try await until { !model.loading && model.total == 30 } }
+        model.selectAllMatching()
+        try await until { model.allMatching?.count == model.total }
+        let ids = model.targetIDs
+        var selected = model.request(offset: 0, pageSize: 50)
+        selected.cursor = nil
+        let scope = try await store.selectionSnapshot(selected).validity
+        let preview = stage == "before-preview" ? nil : try await store.preview(.favorites(ids, true), matching: [:], validating: scope)
+        #expect(try await store.saveImageText(.init(clipID: id, itemIndex: 0), digest: digest, text: "row-ocr"))
+        if stage == "before-preview" {
+            model.setFavorite(ids, true, selectAll: model.selectAllID)
+            try await until { model.toast?.text == "全选结果已过期，请重新选择" }
+        } else if stage == "after-preview" {
+            let token = try #require(preview?.token)
+            await #expect(throws: StoreError.stalePreview) { try await store.apply(token) }
+        } else {
+            _ = try await store.apply(try #require(preview?.token))
+        }
+        #expect(try await favoriteCount(store) == (stage == "unfiltered" ? newest.count + 1 : 0))
+    }
+    /// 在载荷组装后变更 OCR，字面全选不写剪贴板，无词筛选仍只写原选择。
+    @Test(arguments: ["added", "cleared", "unfiltered"])
+    func ocrInvalidatesCopyAfterOutputPreparation(_ scenario: String) async throws {
+        let raw = RawBoard(), gate = Gate()
+        let (model, store, clock, _, root) = try await make(30, raw: raw)
+        defer { gate.open(); model.history.paste.outputPreparedForTesting = nil; model.stop(); try? FileManager.default.removeItem(at: root) }
+        let (id, digest) = try await picture(store, clock, 9)
+        try await enableImageText(model, store, count: 31)
+        if scenario == "cleared" {
+            #expect(try await store.saveImageText(.init(clipID: id, itemIndex: 0), digest: digest, text: "row-ocr"))
+        }
+        if scenario == "unfiltered" { model.scope = .kind(.text) } else { model.literal = "row-" }
+        let expected = scenario == "cleared" ? 31 : 30
+        try await until { !model.loading && model.total == expected }
+        model.selectAllMatching()
+        try await until { model.allMatching?.count == expected }
+        model.history.paste.outputPreparedForTesting = { await gate.wait() }
+        raw.user("keep")
+        let unchanged = raw.count
+        model.copy(model.targetIDs, selectAll: model.selectAllID)
+        try await until { gate.arrivals == 1 }
+        if scenario == "cleared" { try await store.clearImageText() }
+        else { #expect(try await store.saveImageText(.init(clipID: id, itemIndex: 0), digest: digest, text: "row-ocr")) }
+        gate.open()
+        let message = scenario == "unfiltered" ? "已复制 30 条" : "全选结果已过期，请重新选择"
+        try await until { !model.history.paste.isPerforming && model.toast?.text == message }
+        if scenario == "unfiltered" {
+            let expectedText = (0..<30).reversed().map { "row-\($0)" }.joined(separator: "\n")
+            #expect(raw.count == unchanged + 1 && raw.items.count == 1)
+            #expect(raw.items.first?[SupportedType.string] == Data(expectedText.utf8))
+            let used = try await store.searchSummaries(.init(kind: .text))
+            #expect(used.items.count == 30 && used.items.allSatisfy { $0.copyCount == 2 })
+            try await until { !model.refreshing && model.rows.count == 25 && model.rows.allSatisfy { $0.copyCount == 2 } }
+            #expect(model.toast?.text == message)
+        } else {
+            #expect(raw.count == unchanged && raw.items.first?[SupportedType.string] == Data("keep".utf8))
+            #expect(model.allMatching == nil)
+        }
+    }
+    /// 混合选择提示收藏其余项；同一全已收藏选择的按钮文案与快捷键均指向取消收藏。
+    @Test(arguments: [false, true])
+    func favoriteActionReportsMixedAndAllStates(_ acrossPages: Bool) async throws {
+        let (model, store, _, newest, root) = try await make(26)
+        defer { model.stop(); try? FileManager.default.removeItem(at: root) }
+        let expected = acrossPages ? newest : Array(newest.prefix(2))
+        model.selection = Set(expected.prefix(2))
+        #expect(model.favoriteActionTitle(model.targetIDs) == "收藏")
+        _ = try await afterChange(model) { try await store.apply(store.preview(.favorites([newest[0]], true)).token) }
+        if acrossPages {
+            model.selectAllMatching()
+            try await until { model.allMatching?.count == 26 }
+            #expect(model.selectionDeleteTitle(model.targetIDs, selectAll: model.selectAllID) == "删除跨页所选 26 条 · ⌫")
+        }
+        #expect(model.favoriteActionTitle(model.targetIDs) == "收藏其余 \(expected.count - 1) 条")
+        #expect(model.handleKey(code: 2, flags: .command, editing: false))
+        try await until { model.rows.prefix(2).allSatisfy(\.isFavorite) && !model.refreshing }
+        if acrossPages {
+            model.selectAllMatching()
+            try await until { model.allMatching?.count == 26 }
+        }
+        #expect(model.targetIDs == expected && model.favoriteActionTitle(model.targetIDs) == "取消收藏")
+        #expect(model.handleKey(code: 2, flags: .command, editing: false))
+        try await until { model.toast?.text == "已取消收藏" }
+        #expect(try await favoriteCount(store) == 0)
+    }
     // R7 无关图片文字更新：浏览两段取页不失败、不重读；依赖图片文字的字面检索重取整页、只发布一次。
     @Test func imageTextUpdateAffectsOnlyLiteralPages() async throws {
         let (model, store, clock, _, root) = try await make(130)
@@ -799,7 +1044,8 @@ import LocalClipCore
         if imageText { #expect(try await store.saveImageText(.init(clipID: picture, itemIndex: 0), digest: digest, text: "row-ocr")) }
         gate.open()
         try await until { !model.selectingAll }
-        #expect(model.toast?.text == "选择全部失败：记录已变化，请重新选择" && model.toast?.failed == true)
+        let failure = imageText ? "选择全部失败：记录已变化，请重新选择" : "选择全部失败：分类读取失败，请重试"
+        #expect(model.toast?.text == failure && model.toast?.failed == true)
         #expect(model.allMatching == nil && model.selection.isEmpty && model.targetIDs.isEmpty)
         _ = model.handleKey(code: 2, flags: .command, editing: false)
         _ = model.handleKey(code: 51, flags: [], editing: false)
@@ -811,6 +1057,7 @@ import LocalClipCore
         let undo = await store.undoAvailable()
         #expect(try await store.categoryMemberships(picked).isEmpty && !undo)
         model.readHook = nil
+        if !imageText { model.retry() }
         try await until { !model.refreshing && model.total == (imageText ? 121 : 120) }
         model.selectAllMatching()
         try await until { !model.selectingAll }

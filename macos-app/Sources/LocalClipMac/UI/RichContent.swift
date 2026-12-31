@@ -311,8 +311,15 @@ extension ClipPreviewPresenting {
     private var quickLook: QLPreviewView?
     private var imageView: ImageScrollView?
     private var appearance: NSKeyValueObservation?
-    var isVisible: Bool { window?.isVisible == true }
+    private let presentsWindow: Bool
+    var isVisible: Bool { presentsWindow ? window?.isVisible == true : window != nil && itemCount > 0 }
     var previewWindow: NSWindow? { window }
+
+    /// 测试由同一窗口构造与预览逻辑运行，隐藏呈现器永远不加入父窗口或调用置前。
+    init(presentsWindow: Bool = true) {
+        self.presentsWindow = presentsWindow
+        super.init()
+    }
     /// 打开期间切换“共享时隐藏”也立即生效，不等下次打开。
     func setSharing(excluded: Bool) { window?.sharingType = excluded ? .none : .readOnly }
 
@@ -341,22 +348,24 @@ extension ClipPreviewPresenting {
         let reopening = !isVisible
         items = values; index = 0; currentClipID = clipID
         let window = self.window ?? makeWindow()
-        if reopening, !place(window, parent: parent) { close(); return }
         window.sharingType = excludeFromSharing ? .none : .readOnly
-        if let parent, window.parent !== parent {
-            window.parent?.removeChildWindow(window)
-            window.level = parent.level; window.collectionBehavior = parent.collectionBehavior
-            parent.addChildWindow(window, ordered: .above)
+        if presentsWindow {
+            if reopening, !place(window, parent: parent) { close(); return }
+            if let parent, window.parent !== parent {
+                window.parent?.removeChildWindow(window)
+                window.level = parent.level; window.collectionBehavior = parent.collectionBehavior
+                parent.addChildWindow(window, ordered: .above)
+            }
         }
         displayItem(values[0])
         if source != nil { items.removeAll() }
-        window.orderFront(nil)
+        if presentsWindow { window.orderFront(nil) }
     }
     /// 关闭后若预览曾是key窗口，把键盘交还历史面板，避免焦点落空触发面板收起。
     func close() {
         clearBody()
         source = nil; items.removeAll(); index = 0; currentClipID = nil
-        guard let window else { return }
+        guard presentsWindow, let window else { return }
         let parent = window.parent, wasKey = window.isKeyWindow
         parent?.removeChildWindow(window)
         window.orderOut(nil)
@@ -524,6 +533,7 @@ extension ClipPreviewPresenting {
                     let next = current + direction
                     if direction != 0, source.pages.indices.contains(next), case .image = source.pages[next] {
                         self.prefetch = Task(priority: .utility) { [weak self] in
+                            defer { if !Task.isCancelled { self?.prefetch = nil } }
                             guard let adjacent = try? await source.load(next, maxPixelSize: maxPixels),
                                   case .image = adjacent, !Task.isCancelled, self?.index == current else { return }
                             self?.neighbor = (next, adjacent)
@@ -568,6 +578,11 @@ extension ClipPreviewPresenting {
         appearance != nil || imageView != nil || quickLook != nil || source != nil || !items.isEmpty ||
         loading != nil || prefetch != nil || neighbor != nil
     }
+    var imageForTesting: NSImage? { imageView?.image }
+    var imagePageForTesting: Int? { imageView?.image == nil ? nil : index }
+    var heldImagesForTesting: Int { items.count + (imageView?.image == nil ? 0 : 1) + (neighbor == nil ? 0 : 1) }
+    var pendingImageTasksForTesting: Int { (loading == nil ? 0 : 1) + (prefetch == nil ? 0 : 1) }
+    func nextImageForTesting() { nextItem() }
     #endif
     /// Space/Esc/关闭按钮统一走owner的关闭，文本视图获得焦点时也不吞掉Space，by AI.Coding。
     final class PreviewWindow: NSPanel {

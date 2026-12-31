@@ -4,6 +4,13 @@ import LocalClipCore
 import LocalClipPasteboardEvents
 import os
 
+#if DEBUG
+enum CaptureTrace: Hashable, Sendable {
+    case observed, bodyRead, queueUnavailable, enqueued, stored, skipped(SkipReason)
+    case emptyPublication, publicationSettling, temporarilyUnavailable, generationChanged, bodyScheduled, bodyStarted, bodyReturned
+}
+#endif
+
 /// 只在连续观察到紧邻的变化时短暂加密采样。单次复制、空闲和事件对账保持原间隔。
 struct PasteboardPollingCadence {
     private var previousChange: ContinuousClock.Instant?
@@ -92,11 +99,14 @@ private final class PasteboardEventLifetime: Sendable {
     private var deferWorkerActivation = false
     private var activeReads = 0
     private var readPermission: PasteboardReadPermission?
+    private var filePreparation: (source: SourceAttribution, permission: PasteboardReadPermission, task: Task<ClipboardSnapshot, Never>)?
     private var unavailable = PasteboardReadRetries()
     private var sleeping = false
     private var readWaiters: [CheckedContinuation<Void, Never>] = []
     private var queue: [ClipboardSnapshot] = []
     private var queueBytes: Int64 = 0
+    private let captureSession = UUID().uuidString
+    private var captureOrder: Int64 = 0
     /// 磁盘不足是唯一可确认未提交的瞬时错误：保留已解码快照（原captureID）有限重试；条数、字节、次数与退避都有上限，by AI.Coding。
     private var retries: [(snapshot: ClipboardSnapshot, epoch: UUID, attempt: Int)] = []
     private var retryTask: Task<Void, Never>?
@@ -116,12 +126,28 @@ private final class PasteboardEventLifetime: Sendable {
     #if DEBUG
     /// 测试用屏障替代退避计时，按步骤放行重试而不依赖时间窗口，by AI.Coding。
     var retryBarrier: (() async -> Void)?
+    /// 在截止前与恢复就绪之间插入可重复的测试操作。
+    var timedResumeBarrier: (() async -> Void)?
+    var afterPeriodicPollForTesting: ((ContinuousClock.Instant) -> Void)?
     var beforeCaptureCommit: ((Int) async -> Void)?
+    var acceptedSnapshotForTesting: ((ClipboardSnapshot) -> Void)?
+    var storedSnapshotForTesting: ((ClipboardSnapshot, IngestResult) -> Void)?
     var committingChangeCount: Int? { pendingFirstWrite?.changeCount }
     var waitingForQueueSpace: Bool { spaceWaiter != nil }
+    var preparingFileCopiesForTesting: Bool { filePreparation != nil }
+    var traceForTesting: (@Sendable (Int, CaptureTrace) -> Void)? {
+        didSet {
+            let trace = traceForTesting
+            (board as? MacPasteboardClient)?.traceForTesting = trace
+            preReader?.traceForTesting.withLock { $0 = trace }
+        }
+    }
     /// 仅用于命名板回归，屏障运行在后台读取线程，不能阻塞主线程。
     func beforeWorkerReadForTesting(_ callback: (@Sendable () -> Bool)?) {
         preReader?.beforeReadingBody.withLock { $0 = callback }
+    }
+    func enqueuePreReaderOperationForTesting(_ operation: @escaping @Sendable () -> Void) {
+        preReader?.queue.async(execute: operation)
     }
     /// 注入已封存的内存快照。没有系统订阅，也不会打开剪贴板。
     func installSealedPreReadsForTesting(_ snapshots: [ClipboardSnapshot]) async {
@@ -138,6 +164,8 @@ private final class PasteboardEventLifetime: Sendable {
     /// 首次提交后不可用的那一条才是"结果未确认"；之后的复制在入口即被拒绝，确定未记录。
     private var storeUnavailable = false
     private var timedPauseActive = false
+    private var timedResume: Task<Void, Never>?
+    var isTimedPausePending: Bool { timedPauseActive }
     private var pausePending = false
     // 新实例可恢复上次暂停；本次用户暂停一旦到达，启动不能再次覆盖，by AI.Coding。
     private var startupResumeAllowed = true
@@ -169,8 +197,16 @@ private final class PasteboardEventLifetime: Sendable {
         capacityBlocked = try await !store.canCapture()
         try await beforeMonitoring?()
         try Task.checkCancellation()
+        beginMonitoring(initialStart: true)
+    }
+
+    /// 监听从当前世代起步；换包失败后也用新基线，不补读暂停监听期间的正文。
+    private func beginMonitoring(initialStart: Bool) {
+        let wasTimedPaused = timedPauseActive
         baseline = board.changeCount; timedPauseActive = (policy.pauseUntil ?? 0) > clock.now()
-        setState(!policy.captureEnabled ? "用户暂停" : timedPauseActive ? "定时暂停" : capacityBlocked ? "容量已满" : "正常")
+        if initialStart || (wasTimedPaused != timedPauseActive && !storeUnavailable) {
+            setState(!policy.captureEnabled ? "用户暂停" : timedPauseActive ? "定时暂停" : capacityBlocked ? "容量已满" : "正常")
+        }
         stopObservingChanges()
         eventFallback = nil
         if preferChangeEvents {
@@ -184,13 +220,9 @@ private final class PasteboardEventLifetime: Sendable {
                 let token = LCStartPasteboardEventsOnQueue(self, reader.queue) { @Sendable [weak reader] in
                     reader?.handleEventOnWorkerQueue()
                 }
-                if token != 0 {
-                    eventLifetime.set(token: token, preReader: reader)
-                } else {
-                    preReader = nil
-                    subscribed = false
-                    reader.invalidate()
-                }
+                // 注册失败仍可串行补读原生板。显式关闭事件时才完全走普通轮询。
+                subscribed = token != 0
+                eventLifetime.set(token: token, preReader: reader)
             } else {
                 let token = LCStartPasteboardEventsOnQueue(self, nil) { [weak self] in
                     MainActor.assumeIsolated { self?.pasteboardDidChange() }
@@ -202,9 +234,38 @@ private final class PasteboardEventLifetime: Sendable {
             }
             if !usesChangeEvents { eventFallback = .registrationFailed }
             // 注册过程也可能发生外部复制。只补读新世代，不把旧内容算成新复制。
-            if usesChangeEvents && board.changeCount != baseline { pasteboardDidChange(genuineHint: false) }
+            if (usesChangeEvents || preReader != nil) && board.changeCount != baseline {
+                preReader?.resumeAfterPolicyChange()
+                pasteboardDidChange(genuineHint: false)
+            }
         }
         startPeriodicChecks()
+        scheduleTimedResume()
+    }
+
+    /// 到点单独重建隐私基线，常规轮询仍负责系统时间改变等情况。
+    private func scheduleTimedResume() {
+        timedResume?.cancel()
+        timedResume = nil
+        guard polling != nil, !sleeping, !pausePending, policy.captureEnabled, timedPauseActive,
+              let deadline = policy.pauseUntil else { return }
+        let now = clock.now()
+        let (remaining, overflow) = deadline.subtractingReportingOverflow(now)
+        let delay = Duration.milliseconds(deadline > now ? (overflow ? dayMS : min(remaining, dayMS)) : 0)
+        timedResume = Task { [weak self] in
+            do {
+                #if DEBUG
+                if let barrier = self?.timedResumeBarrier { await barrier() }
+                else { try await Task.sleep(for: delay) }
+                #else
+                try await Task.sleep(for: delay)
+                #endif
+            } catch { return }
+            guard let self, !Task.isCancelled, !self.finishing else { return }
+            self.timedResume = nil
+            if self.clock.now() < deadline { self.scheduleTimedResume(); return }
+            if !self.checkCaptureActive(), self.waitingForNextCheck { self.startPeriodicChecks() }
+        }
     }
 
     /// 更换采集策略时可以提前结束睡眠，不能取消已经开始的读取。
@@ -217,25 +278,29 @@ private final class PasteboardEventLifetime: Sendable {
             var cadence = PasteboardPollingCadence()
             while !Task.isCancelled {
                 guard let interval = self?.pollInterval(cadence: cadence) else { return }
+                let timeSensitivePreflight = self?.requiresFrontmostPreflight == true && interval <= .milliseconds(20)
                 self?.waitingForNextCheck = true
                 do {
-                    try await clock.sleep(until: previousStart + interval, tolerance: .milliseconds(2))
+                    try await clock.sleep(until: previousStart + interval, tolerance: timeSensitivePreflight ? .zero : .milliseconds(2))
                 } catch { return }
                 guard let self, !Task.isCancelled else { return }
                 self.waitingForNextCheck = false
                 previousStart = clock.now
                 let previousHint = self.lastHintedCount
                 let previousWorkerHint = self.preReader?.lastObservedEventCount
-                let verifyHint = self.needsHintCheck(since: previousHint)
+                let unhintedGeneration = self.generationNeedingHintCheck(since: previousHint)
                 let previousCount = self.baseline
                 await self.poll()
-                if verifyHint && self.usesChangeEvents && self.lastHintedCount == previousHint
+                #if DEBUG
+                self.afterPeriodicPollForTesting?(.now)
+                #endif
+                if let unhintedGeneration, self.usesChangeEvents, self.lastHintedCount == previousHint
                     && self.preReader?.lastObservedEventCount == previousWorkerHint {
                     // 对账先保存当前正文。给可能已在主队列排队的系统提示一次交接机会。
                     do { try await clock.sleep(for: .milliseconds(10)) } catch { return }
                     if !Task.isCancelled && !self.captureSuspended && self.lastHintedCount == previousHint
                         && self.preReader?.lastObservedEventCount == previousWorkerHint {
-                        self.fallBackToPolling()
+                        self.fallBackToPolling(missing: unhintedGeneration)
                     }
                 }
                 if !self.captureSuspended && !self.usesChangeEvents && self.baseline != previousCount {
@@ -245,19 +310,23 @@ private final class PasteboardEventLifetime: Sendable {
         }
     }
     private var captureSuspended: Bool {
-        sleeping || pausePending || !policy.captureEnabled || capacityBlocked || (policy.pauseUntil ?? 0) > clock.now()
+        sleeping || timedPauseActive || pausePending || !policy.captureEnabled || capacityBlocked || (policy.pauseUntil ?? 0) > clock.now()
+    }
+    private var requiresFrontmostPreflight: Bool {
+        policy.pauseWhenExcludedFrontmost && !policy.excludedBundleIDs.isEmpty
     }
 
     /// 订阅暂时漏提示时也保留原生串行抢读，避免让正在等待入库的主线程成为唯一采集入口。
     private var allowsBackgroundPreRead: Bool {
-        (usesChangeEvents || (eventFallback == .missingHint && (board as? MacPasteboardClient)?.nativeEventBoardName != nil))
+        preReader != nil
+            && (usesChangeEvents || (board as? MacPasteboardClient)?.nativeEventBoardName != nil)
             && !sleeping
             && !deferWorkerActivation
             && !pausePending
             && policy.captureEnabled
             && !capacityBlocked
             && !timedPauseActive
-            && !(policy.pauseWhenExcludedFrontmost && !policy.excludedBundleIDs.isEmpty)
+            && !requiresFrontmostPreflight
     }
 
     private func syncPreReader(discardFIFO: Bool = false, skipToWakeBaseline: Bool = false) {
@@ -278,17 +347,17 @@ private final class PasteboardEventLifetime: Sendable {
         if captureSuspended { return .milliseconds(200) }
         // 原生后台在漏提示时也能唤醒消费者。主线程仅保留低频健康核对，避免两套高速定时器。
         if preReader != nil && allowsBackgroundPreRead { return .milliseconds(500) }
-        // 需要主线程核验前台排除时禁用后台读取，同样缩短漏提示后的盲区。
-        if usesChangeEvents, preReader != nil, !allowsBackgroundPreRead { return .milliseconds(80) }
-        if usesChangeEvents { return .milliseconds(500) }
-        return cadence.interval(at: .now)
+        // 前台排除检查走主线程的保底采样，事件失效时仍先核验前台再读取正文。
+        if usesChangeEvents, preReader == nil { return .milliseconds(500) }
+        let interval = cadence.interval(at: .now)
+        return requiresFrontmostPreflight ? min(interval, .milliseconds(20)) : interval
     }
 
-    private func needsHintCheck(since lastHint: Int?) -> Bool {
-        guard usesChangeEvents, !captureSuspended else { return false }
+    private func generationNeedingHintCheck(since lastHint: Int?) -> Int? {
+        guard usesChangeEvents, !captureSuspended else { return nil }
         let current = board.changeCount
-        if preReader?.lastObservedEventCount == current || ownReceipt?.count == current { return false }
-        return (current != baseline || preReader?.unhintedGeneration == current) && current != lastHint
+        if preReader?.lastObservedEventCount == current || ownReceipt?.count == current { return nil }
+        return (current != baseline || preReader?.unhintedGeneration == current) && current != lastHint ? current : nil
     }
 
     /// 消费后台唤醒；只有工作线程收到该代通知才允许结束降级。
@@ -299,7 +368,7 @@ private final class PasteboardEventLifetime: Sendable {
 
     /// 只有后续外部世代的通知可恢复事件模式。保底读取尚未结束时先完成交接。
     func pasteboardDidChange(genuineHint: Bool = true) {
-        guard subscribed, !finishing else { return }
+        guard (subscribed || preReader != nil), !finishing else { return }
         let count = board.changeCount
         if eventFallback == .missingHint, genuineHint, !captureSuspended, count != missedGeneration,
            count != baseline, count != ownReceipt?.count {
@@ -339,8 +408,13 @@ private final class PasteboardEventLifetime: Sendable {
                 let age = self.hintStarted.duration(to: .now)
                 // 持续空板保留未读基线，交由对账或下一次事件接手，避免永久高频补读。
                 guard age < .seconds(1) else { return }
-                let interval = Duration.milliseconds(age < .milliseconds(100) ? 10 : 24)
-                let delay = Task<Void, Never> { try? await Task.sleep(for: interval) }
+                let interval: Duration
+                if age < .milliseconds(10) { interval = .milliseconds(3) }
+                else if age < .milliseconds(100) { interval = .milliseconds(10) }
+                else { interval = .milliseconds(24) }
+                let delay = Task<Void, Never> {
+                    try? await ContinuousClock().sleep(for: interval, tolerance: age < .milliseconds(10) ? .zero : nil)
+                }
                 self.hintDelay = delay
                 await delay.value
                 guard self.observationSession == session else { return }
@@ -350,9 +424,9 @@ private final class PasteboardEventLifetime: Sendable {
     }
 
     /// 缺少提示时恢复常规采样，订阅继续探测恢复，原生预读队列继续接受新条目。
-    func fallBackToPolling() {
+    func fallBackToPolling(missing generation: Int? = nil) {
         guard usesChangeEvents, !finishing else { return }
-        missedGeneration = board.changeCount
+        missedGeneration = generation ?? board.changeCount
         eventFallback = .missingHint
         lastHintedCount = nil
         hintDelay?.cancel()
@@ -382,6 +456,7 @@ private final class PasteboardEventLifetime: Sendable {
     public func stop() {
         stopObservingChanges()
         polling?.cancel(); polling = nil; draining?.cancel(); draining = nil; rebaseline()
+        scheduleTimedResume()
     }
     private var hasUnreadGeneration: Bool {
         polling != nil && !sleeping && !timedPauseActive && !pausePending && policy.captureEnabled
@@ -408,6 +483,16 @@ private final class PasteboardEventLifetime: Sendable {
         await drainForTermination { stop() }
     }
 
+    /// 手动换包在创建新进程前排空已有任务；老实例继续持锁，失败时用新监听接回。
+    func prepareForManualRelaunch() async -> Bool {
+        let wasMonitoring = polling != nil
+        if hasPendingWork { await stopAndDrain() }
+        else if wasMonitoring { stop() }
+        return wasMonitoring
+    }
+
+    func resumeAfterFailedRelaunch() { beginMonitoring(initialStart: false) }
+
     /// 配置更新保留已采集队列；只有暂停状态转变需要丢弃和重建基线，by AI.Coding。
     public func updatePolicy(_ policy: SettingsSnapshot) {
         let previouslyHandledByWorker = allowsBackgroundPreRead
@@ -418,21 +503,27 @@ private final class PasteboardEventLifetime: Sendable {
         if !policy.captureEnabled { startupResumeAllowed = false }
         let sourceChanged = self.policy.excludedBundleIDs != policy.excludedBundleIDs
             || self.policy.pauseWhenExcludedFrontmost != policy.pauseWhenExcludedFrontmost
-        if sourceChanged { readPermission?.revoke() }
+        if sourceChanged {
+            readPermission?.revoke()
+            if let filePreparation, policy.rejection(source: filePreparation.source, types: [], at: now) == .excluded {
+                cancelFilePreparation()
+            }
+        }
         self.policy = policy; pausePending = false
         if preReader != nil, activeReads > 0, !previouslyHandledByWorker, allowsBackgroundPreRead {
             deferWorkerActivation = true
         }
         if wasPaused != isPaused || isPaused { rebaseline() }
         timedPauseActive = (policy.pauseUntil ?? 0) > now
+        scheduleTimedResume()
         syncPreReader()
         // 切到前台排除检查时后台已停止抢读，不能再睡满原来的 500 ms。
         if preReader != nil, waitingForNextCheck, !captureSuspended, !allowsBackgroundPreRead,
            previouslyHandledByWorker || wasPaused { startPeriodicChecks() }
         // 旧会话可能在提供者返回时作废，不依赖同一代再发一次通知。
-        if sourceChanged && usesChangeEvents {
+        if sourceChanged {
             if allowsBackgroundPreRead, let preReader { preReader.resumeAfterPolicyChange() }
-            else { pasteboardDidChange(genuineHint: false) }
+            else if usesChangeEvents { pasteboardDidChange(genuineHint: false) }
         }
         setState(!policy.captureEnabled ? "用户暂停" : capacityBlocked ? "容量已满" : retries.isEmpty ? "正常" : Self.retryingState)
     }
@@ -530,6 +621,7 @@ private final class PasteboardEventLifetime: Sendable {
     /// 睡眠期间不接收未知变化。已经完成读取的队列和磁盘补存仍按原策略提交。
     func prepareForSleep() {
         sleeping = true
+        scheduleTimedResume()
         readPermission?.revoke()
         syncPreReader(skipToWakeBaseline: true)
     }
@@ -540,6 +632,7 @@ private final class PasteboardEventLifetime: Sendable {
         ownReceipt = nil
         let wasTimed = timedPauseActive
         timedPauseActive = (policy.pauseUntil ?? 0) > clock.now()
+        scheduleTimedResume()
         syncPreReader(skipToWakeBaseline: true)
         if wasTimed && !timedPauseActive { setState(capacityBlocked ? "容量已满" : "正常") }
         if preReader?.hasEntries == true { pasteboardDidChange(genuineHint: false) }
@@ -547,6 +640,7 @@ private final class PasteboardEventLifetime: Sendable {
     /// 暂停、恢复和容量状态转变才失效在途快照，普通设置不能吞复制。
     public func rebaseline() {
         readPermission?.revoke()
+        cancelFilePreparation()
         captureEpoch = UUID(); baseline = board.changeCount; queue.removeAll(); queueBytes = 0
         discardedCaptureIDs.removeAll()
         readDeletions.removeAll()
@@ -558,6 +652,11 @@ private final class PasteboardEventLifetime: Sendable {
         currentPreparation?.cancel(); currentPreparation = nil
         nextPreparation?.cancel(); nextPreparation = nil
         retries.removeAll(); retryTask?.cancel(); retryTask = nil
+    }
+    /// 已进入 I/O 的提供者可自行返回；本次文件准备不得再打开其余文件。
+    private func cancelFilePreparation() {
+        filePreparation?.permission.revoke()
+        filePreparation?.task.cancel()
     }
     /// 离开排除应用时推进计数，覆盖两次轮询之间的复制；关闭该选项时不影响采集。
     public func applicationDidDeactivate(_ bundleID: String?) {
@@ -574,12 +673,18 @@ private final class PasteboardEventLifetime: Sendable {
         setState(capacityBlocked ? "容量已满" : "正常")
     }
     /// 用户请求暂停即阻止在途快照，持久化完成前不假装配置已经保存，by AI.Coding。
-    public func requestPause() { startupResumeAllowed = false; pausePending = true; rebaseline(); setState("正在暂停") }
+    public func requestPause() {
+        startupResumeAllowed = false
+        pausePending = true
+        scheduleTimedResume()
+        rebaseline()
+        setState("正在暂停")
+    }
     /// 写入阶段同步在 MainActor 内完成，计数与指纹是精确收据。
     public func recordOwnWrite(_ receipt: WriteReceipt) {
         ownReceipt = receipt
         syncPreReader()
-        if usesChangeEvents { pasteboardDidChange(genuineHint: false) }
+        if usesChangeEvents || allowsBackgroundPreRead { pasteboardDidChange(genuineHint: false) }
     }
     /// 容量恢复不覆盖主动暂停；不会重采旧剪贴板。
     public func refreshCapacity() async {
@@ -592,7 +697,13 @@ private final class PasteboardEventLifetime: Sendable {
     private func checkCaptureActive() -> Bool {
         guard !sleeping || finishing else { return false }
         let timed = (policy.pauseUntil ?? 0) > clock.now()
-        if timed != timedPauseActive { timedPauseActive = timed; rebaseline(); setState(timed ? "定时暂停" : "正常"); return false }
+        if timed != timedPauseActive {
+            timedPauseActive = timed
+            rebaseline()
+            scheduleTimedResume()
+            setState(timed ? "定时暂停" : capacityBlocked ? "容量已满" : "正常")
+            return false
+        }
         if timed || pausePending || !policy.captureEnabled || capacityBlocked {
             baseline = board.changeCount
             syncPreReader(discardFIFO: true)
@@ -639,7 +750,7 @@ private final class PasteboardEventLifetime: Sendable {
             if activeReads == 0 && deferWorkerActivation {
                 deferWorkerActivation = false
                 syncPreReader()
-                if usesChangeEvents && allowsBackgroundPreRead { preReader?.resumeAfterPolicyChange() }
+                if allowsBackgroundPreRead { preReader?.resumeAfterPolicyChange() }
             }
             if activeReads == 0 && !readWaiters.isEmpty {
                 let waiters = readWaiters
@@ -655,9 +766,9 @@ private final class PasteboardEventLifetime: Sendable {
             repeat {
                 needsSpace = false
                 let unread = !sleeping && board.changeCount != baseline
-                // 降级时留住监听器，读完已有队列后由普通采集负责。仅退出时封存工作线程。
-                if (workerOwnsRead && unread) || finishing || preReader.hasEntries {
-                    let status = await preReader.reconcile(readLatest: workerOwnsRead && unread, seal: finishing)
+                // 已完成的 FIFO 正文可以立即消费。只有需要读新代或封存退出时才等串行工作线程。
+                if finishing || (workerOwnsRead && unread && !preReader.hasEntries) {
+                    let status = await preReader.reconcile(readLatest: workerOwnsRead && unread, seal: finishing, waitForPublication: false)
                     fallbackGeneration = status.fallback
                     needsSpace = status.needsSpace
                 }
@@ -744,10 +855,13 @@ private final class PasteboardEventLifetime: Sendable {
             // 最新一代可能刚刚稳定，下一轮重新核对类型、来源和正文。
             ignored(.changedDuringRead)
         case .skipped(let reason, let count):
-            // 正文或类型暂不可取，不要过早推进基线。下次事件补读或常规检查会重走完整预检。
+            // 来源、正文或类型暂不可取时，下次事件或常规检查重走完整预检。
             if reason == .accessUnavailable, !alreadyRetried, !finishing,
                (board as? MacPasteboardClient)?.canRetryUnavailableRead == true,
                unavailable.nextDelay(for: count) != nil { return }
+            #if DEBUG
+            traceForTesting?(count, .skipped(reason))
+            #endif
             baseline = count
             if let receipt = ownReceipt, receipt.count == count { ownReceipt = nil; syncPreReader(); ignored(.selfWrite); return }
             if let receipt = ownReceipt, receipt.count < count { ownReceipt = nil }
@@ -759,6 +873,10 @@ private final class PasteboardEventLifetime: Sendable {
     }
 
     private func accept(_ snapshot: ClipboardSnapshot, advancingBaseline: Bool = true) -> Bool {
+        #if DEBUG
+        traceForTesting?(snapshot.changeCount, .bodyRead)
+        acceptedSnapshotForTesting?(snapshot)
+        #endif
         if advancingBaseline { baseline = snapshot.changeCount }
         guard !pausePending, policy.captureEnabled else { syncPreReader(); ignored(.paused); return false }
         defer {
@@ -775,7 +893,21 @@ private final class PasteboardEventLifetime: Sendable {
 
     private func enqueue(_ snapshot: ClipboardSnapshot, compactText: Bool = false) {
         let bytes = snapshot.payload.byteCount
-        guard hasQueueSpace(for: bytes, compactText: compactText) else { ignored(.busy); return }
+        guard hasQueueSpace(for: bytes, compactText: compactText) else {
+            #if DEBUG
+            traceForTesting?(snapshot.changeCount, .queueUnavailable)
+            #endif
+            ignored(.busy)
+            return
+        }
+        #if DEBUG
+        traceForTesting?(snapshot.changeCount, .enqueued)
+        #endif
+        // 消费后台 FIFO 与普通读取时按原顺序编号，磁盘补存沿用第一次的编号。
+        var snapshot = snapshot
+        captureOrder += 1
+        snapshot.captureSession = captureSession
+        snapshot.captureOrder = captureOrder
         queue.append(snapshot)
         queueBytes += bytes
         if queue.count == 1 { prepareNextImage() }
@@ -832,9 +964,26 @@ private final class PasteboardEventLifetime: Sendable {
     }
     /// 暂停、定时暂停与世代失效后，在途或等待重试的快照都不能落库。
     private func capturable(_ epoch: UUID) -> Bool { !pausePending && policy.captureEnabled && (policy.pauseUntil ?? 0) <= clock.now() && epoch == captureEpoch }
+    /// 剪贴板读取与文件正文准备可能并行，两个阶段分别持有可跨线程撤销的许可。
+    private func prepareFileCopies(_ snapshot: ClipboardSnapshot) async -> ClipboardSnapshot? {
+        let permission = PasteboardReadPermission()
+        let task = Task { [store] in
+            await store.prepareFileCopies(snapshot, isAllowed: { permission.isValid })
+        }
+        filePreparation = (snapshot.source, permission, task)
+        defer { filePreparation = nil }
+        let result = await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            permission.revoke()
+            task.cancel()
+        }
+        return permission.isValid ? result : nil
+    }
     /// attempt：已失败次数；每次提交前都用最新持久策略重新校验暂停、排除与敏感规则。
     private func save(_ snapshot: ClipboardSnapshot, epoch: UUID, attempt: Int) async {
         var snapshot = snapshot
+        var shouldPrepareFileCopies = attempt == 0 && snapshot.payload.hasFileReferences
         do {
             // UI偏好、收藏、分类提交不改变复制资格；用最新策略重新校验并盖章。
             var result: IngestResult?
@@ -847,25 +996,46 @@ private final class PasteboardEventLifetime: Sendable {
                 defer { releaseCaptureCommit() }
                 guard !Task.isCancelled, capturable(epoch), !discardedCaptureIDs.contains(snapshot.captureID) else { return }
                 if attempt > 0 && !retries.contains(where: { $0.snapshot.captureID == snapshot.captureID }) { return }
-                if let reason = persisted.rejection(source: snapshot.source, types: snapshot.payload.items.map(\.declaredTypes), at: clock.now()) {
+                let types = snapshot.payload.items.map(\.declaredTypes), now = clock.now()
+                if let reason = policy.rejection(source: snapshot.source, types: types, at: now)
+                    ?? persisted.rejection(source: snapshot.source, types: types, at: now) {
                     result = .skipped(reason); break
+                }
+                if shouldPrepareFileCopies {
+                    // 首次读取的文件版本随快照保留；即使持久策略变化，也不再次读取路径。
+                    shouldPrepareFileCopies = false
+                    guard let prepared = await prepareFileCopies(snapshot) else {
+                        if !Task.isCancelled, capturable(epoch),
+                           let reason = policy.rejection(source: snapshot.source, types: types, at: clock.now()) { ignored(reason) }
+                        return
+                    }
+                    snapshot = prepared
+                    guard !Task.isCancelled, capturable(epoch), !discardedCaptureIDs.contains(snapshot.captureID) else { return }
                 }
                 snapshot.policyRevision = persisted.revision
                 onSourcePending?(snapshot.source)
-                do { result = try await store.ingest(snapshot, at: snapshot.capturedAt); break }
+                do { result = try await store.ingest(snapshot, at: snapshot.capturedAt, expiringAt: clock.now()); break }
                 catch StoreError.policyChanged { continue }
             }
             guard let result else { ignored(epoch == captureEpoch ? .busy : .paused); return }
             switch result {
             case .inserted, .deduplicated:
+                #if DEBUG
+                traceForTesting?(snapshot.changeCount, .stored)
+                storedSnapshotForTesting?(snapshot, result)
+                #endif
                 // 只为新内容出声；虚拟机/远程桌面同步会反复写回相同内容，去重命中不响，by AI.Coding。
                 if case .inserted = result, policy.captureSounds { NSSound(named: "Pop")?.play() }
                 setState("正常"); onCommit?()
                 do { _ = try await store.expire(at: clock.now()) }
                 catch { setState("已记录；期限清理失败，未报告释放") }
             // 空白复制静默丢弃，不进入“最近忽略”提示，by AI.Coding。
-            case .skipped(.blank): setState("正常")
-            case .skipped(let reason): ignored(reason)
+            case .skipped(let reason):
+                #if DEBUG
+                traceForTesting?(snapshot.changeCount, .skipped(reason))
+                #endif
+                if reason == .blank { setState("正常") }
+                else { ignored(reason) }
             }
         } catch StoreError.policyChanged { ignored(.paused) }
         catch StoreError.quotaExceeded {
@@ -887,7 +1057,7 @@ private final class PasteboardEventLifetime: Sendable {
         guard !Task.isCancelled, epoch == captureEpoch else { return false }
         if attempt > 1 { retries.removeAll { $0.snapshot.captureID == snapshot.captureID } }
         guard attempt <= Self.maxRetryAttempts, retries.count < 4,
-              retries.reduce(snapshot.payload.byteCount, { $0 + $1.snapshot.payload.byteCount }) <= 64 * MiB else { return false }
+              retries.reduce(snapshot.retryByteCount, { $0 + $1.snapshot.retryByteCount }) <= 64 * MiB else { return false }
         retries.append((snapshot, epoch, attempt))
         if retryTask == nil { retryTask = Task { [weak self] in await self?.runRetries() } }
         return true
@@ -917,5 +1087,8 @@ private final class PasteboardEventLifetime: Sendable {
     /// 忽略状态只有类别与时间，不包含正文或 URL。
     private func ignored(_ reason: SkipReason) { lastIgnored = (reason, clock.now()); onState?(state) }
     /// 暂停优先展示，独立容量状态仍保留。
-    private func setState(_ value: String) { state = pausePending ? "正在暂停" : (policy.pauseUntil ?? 0) > clock.now() ? "定时暂停" : policy.captureEnabled ? value : "用户暂停"; onState?(state) }
+    private func setState(_ value: String) {
+        state = pausePending ? "正在暂停" : timedPauseActive || (policy.pauseUntil ?? 0) > clock.now() ? "定时暂停" : policy.captureEnabled ? value : "用户暂停"
+        onState?(state)
+    }
 }

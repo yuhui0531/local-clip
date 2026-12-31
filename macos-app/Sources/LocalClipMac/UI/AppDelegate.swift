@@ -89,6 +89,7 @@ import LocalClipCore
     private var activatedObserver: NSObjectProtocol?
     private var sleepObserver: NSObjectProtocol?
     private var wakeObserver: NSObjectProtocol?
+    private var clockObserver: NSObjectProtocol?
     private var screenObserver: NSObjectProtocol?
     private var panelScreenID: NSNumber?
     private var maintenance: Task<Void, Never>?
@@ -117,9 +118,17 @@ import LocalClipCore
     private weak var captureCoordinator: CaptureCoordinator?
     private var terminationTask: Task<Void, Never>?
     private var startup: Task<Void, Never>?
+    private var storeStartup: Task<Void, Never>?
+    private var storageStartupFailed = false
     private var modelStartup: Task<Void, Never>?
     private var launchDatabasePrefetched = false
-    private var relaunchRequested = false
+    private enum ManualRelaunch: Equatable { case preparing, approved }
+    private var manualRelaunch: ManualRelaunch?
+    private var manualRelaunchReply: ((Bool) -> Void)?
+    private var incomingHandoff: SingleInstanceService.IncomingHandoff?
+    private var incomingHandoffFailed = false
+    private var storageYieldedForHandoff = false
+    private var deferredVersionReopen = false
     private var sourceObserver: SourceApplicationObserver?
     /// Release始终使用自有Application Support，忽略测试环境覆盖。
     public static func storageLocation() -> URL {
@@ -136,13 +145,23 @@ import LocalClipCore
         startup = Task { [weak self] in
             guard let self else { return }
             do {
-                try await instances.takeOver()
+                if let incoming = try instances.incomingHandoff() {
+                    incomingHandoff = incoming
+                    try await instances.takeOver(incoming)
+                } else {
+                    try await instances.takeOver()
+                }
                 guard !Task.isCancelled else { return }
                 startServices()
             } catch SingleInstanceService.StartupError.superseded {
                 NSApp.terminate(nil)
             } catch {
                 guard !Task.isCancelled else { return }
+                if CommandLine.arguments.contains(ManualHandoffSession.argument) {
+                    incomingHandoffFailed = true
+                    requestTermination()
+                    return
+                }
                 let alert = NSAlert(); alert.messageText = "LocalClip无法接替旧实例"
                 alert.informativeText = (error as? SingleInstanceService.StartupError)?.message ?? "启动未完成，未开启采集或存储"
                 alert.runModal(); NSApp.terminate(nil)
@@ -151,13 +170,43 @@ import LocalClipCore
     }
     /// 获得独占启动权限后自动监听，恢复与隐私检查仍先于正文采集，by AI.Coding。
     private func startServices() {
-        if status == nil { makeMenu() }
+        guard storeStartup == nil else { return }
+        storageStartupFailed = false
+        if status == nil { makeMenu() } else { updateMenu() }
         let location = Self.storageLocation()
+        let initialSettings = SettingsSnapshot()
+        let prefetch = !launchDatabasePrefetched
+        launchDatabasePrefetched = true
+        storeStartup = Task { [weak self] in
+            await self?.openAndConfigureServices(location: location, initialSettings: initialSettings, prefetch: prefetch)
+        }
+    }
+    /// SQLite 开库与必要校验在后台执行，退出取消后即使校验成功也不发布存储或启动采集。
+    nonisolated static func openStoreForLaunch(_ location: URL, initialSettings: SettingsSnapshot, prefetch: Bool,
+                                             make: @Sendable @escaping (URL, SettingsSnapshot, Bool) throws -> HistoryStore = {
+                                                 try HistoryStore(location: $0, initialSettings: $1, prefetchForAppLaunch: $2, extractor: ContentDecoder.extract)
+                                             }) async throws -> HistoryStore {
+        let opening = Task.detached(priority: .userInitiated) {
+            try Task.checkCancellation()
+            return try make(location, initialSettings, prefetch)
+        }
+        return try await withTaskCancellationHandler {
+            let store = try await opening.value
+            try Task.checkCancellation()
+            return store
+        } onCancel: { opening.cancel() }
+    }
+    /// 系统剪贴板、窗口和快捷键仍在主线程组装，采集完成初始隐私基线后才发布服务。
+    private func openAndConfigureServices(location: URL, initialSettings: SettingsSnapshot, prefetch: Bool) async {
+        defer { storeStartup = nil }
         do {
-            let initialSettings = SettingsSnapshot()
-            let prefetch = !launchDatabasePrefetched
-            launchDatabasePrefetched = true
-            let store = try HistoryStore(location: location, initialSettings: initialSettings, prefetchForAppLaunch: prefetch, extractor: ContentDecoder.extract)
+            let allowsMigration = incomingHandoff == nil
+            let store = try await Self.openStoreForLaunch(location, initialSettings: initialSettings, prefetch: prefetch) {
+                try HistoryStore(location: $0, initialSettings: $1, prefetchForAppLaunch: $2,
+                                 allowSchemaChanges: allowsMigration, extractor: ContentDecoder.extract)
+            }
+            try Task.checkCancellation()
+            if incomingHandoff?.cancelled == true { throw ManualHandoffSession.Failure.cancelled }
             let access: NativePasteboardAccess
             #if DEBUG
             if GUIAcceptanceProbe.usesExternalPasteboard { access = NativePasteboardAccess() }
@@ -175,6 +224,12 @@ import LocalClipCore
             let capture = CaptureCoordinator(board: board, store: store, preferChangeEvents: useLocalEvents)
             if !Self.isolatedRun, UpdateInstaller.isUpdateLaunch {
                 capture.beforeMonitoring = { try await UpdateInstaller.confirmStartup() }
+            } else if let incoming = incomingHandoff {
+                capture.beforeMonitoring = { [weak self] in
+                    try await incoming.session.awaitCaptureApproval(for: getpid(), from: incoming.parent)
+                    incoming.session.remove()
+                    self?.incomingHandoff = nil
+                }
             }
             captureCoordinator = capture
             // 前台暂停按实际区间收尾，不把展示用的来源推断当作可靠排除标记。
@@ -196,18 +251,23 @@ import LocalClipCore
             model.panelInteractionChanged = { [weak self] in self?.scheduleFocusDismissal() }
             model.openSettings = { [weak self] in self?.showSettings() }
             model.openHistoryManager = { [weak self] ids in self?.showHistoryManager(reveal: ids) }
+            model.revealInHistoryManager = { [weak self] anchor, ids in self?.showHistoryManager(reveal: ids, anchor: anchor) }
             model.quitApplication = { [weak self] in self?.quitApplication(nil) }
-            model.registerShortcut = { [weak self] in self?.hotkeys.register($0) ?? false }
+            model.registerShortcut = { [weak self] in
+                guard let self, !self.storageYieldedForHandoff else { return false }
+                return self.hotkeys.register($0)
+            }
             model.focusResults = { [weak self] in guard let panel = self?.panel else { return }; panel.makeFirstResponder(panel) }
             model.previewParent = { [weak self] in self?.panel }
             model.settingsChanged = { [weak self] in self?.applyAppearanceSettings() }
+            if !Self.isolatedRun { model.automaticUpdatesChanged = { UpdateChecker.shared.automaticUpdatesChanged(enabled: $0) } }
             model.resizePanel = { [weak self] height, persist in self?.resizeHistory(height, persist: persist) }
             model.showPasteFeedback = { [weak self] message, failed in self?.showPasteFeedback(message, failed: failed) }
             let pinnedController = PinnedClipController(
                 store: store,
                 initialSettings: initialSettings,
-                onCopy: { [weak self] id in await self?.copyPinnedClip(id) ?? .failed("应用尚未就绪") },
-                onPaste: { [weak self] id in await self?.pastePinnedClip(id) ?? .failed("应用尚未就绪") },
+                onCopy: { [weak self] id in await self?.copyPinnedClip(id) ?? .failed(.other("应用尚未就绪")) },
+                onPaste: { [weak self] id in await self?.pastePinnedClip(id) ?? .failed(.other("应用尚未就绪")) },
                 onFeedback: { [weak self] message, failed in self?.showPasteFeedback(message, failed: failed) }
             )
             pinnedClips = pinnedController
@@ -240,9 +300,15 @@ import LocalClipCore
             let copyJournal = location.appendingPathComponent("FinderCopyJournal", isDirectory: true)
             paste.copyJournal = copyJournal
             hotkeys.onInvoke = { [weak self] in self?.toggleHistory() }
-            model.registerQueueShortcut = { [weak self] in self?.hotkeys.registerQueue($0) ?? false }
+            model.registerQueueShortcut = { [weak self] in
+                guard let self, !self.storageYieldedForHandoff else { return false }
+                return self.hotkeys.registerQueue($0)
+            }
             model.unregisterQueueShortcut = { [weak self] in self?.hotkeys.unregisterQueue() }
-            model.registerQuickSwitchShortcut = { [weak self] in self?.hotkeys.registerQuickSwitch($0) ?? false }
+            model.registerQuickSwitchShortcut = { [weak self] in
+                guard let self, !self.storageYieldedForHandoff else { return false }
+                return self.hotkeys.registerQuickSwitch($0)
+            }
             model.unregisterQuickSwitchShortcut = { [weak self] in self?.hotkeys.unregisterQuickSwitch() }
             model.pasteQueueChanged = { [weak self] in self?.updateMenu(); self?.updateQueuePanel() }
             model.showsQueuePanel = true
@@ -260,6 +326,7 @@ import LocalClipCore
                     startMaintenance(for: model)
                     // 上次进程崩溃遗留的已登记Finder复制暂存；后台执行，不阻塞回执与采集。
                     Task.detached(priority: .utility) { CopyStagingJournal.recover(copyJournal) }
+                    if !Self.isolatedRun { Task.detached(priority: .utility) { PreviewDocumentLease.recoverInterrupted() } }
                     if !Self.isolatedRun { UpdateChecker.shared.startupFinished() }
                     if !hotkeys.register(model.settings.shortcut) { model.message = "快捷键注册冲突，菜单栏仍可使用" }
                     if let quick = model.settings.quickSwitcherShortcut, !hotkeys.registerQuickSwitch(quick) {
@@ -267,12 +334,12 @@ import LocalClipCore
                     }
                     applyAppearanceSettings(); updateMenu()
                     // 再次打开应用触发接替时，新进程完成启动后继续展示用户请求的历史。
-                    if CommandLine.arguments.contains("--show-history") { showHistory() }
+                    if !deferredVersionReopen, CommandLine.arguments.contains("--show-history") { showHistory() }
                     // 首次启动引导开启辅助功能并检查新版本；隔离验收进程不弹出、不联网。
                     if !Self.isolatedRun {
                         AccessibilityGuide.shared.showOnFirstLaunch()
                         UpdateChecker.shared.onChange = { [weak self] in self?.updateMenu() }
-                        UpdateChecker.shared.checkIfDue(enabled: model.settings.autoCheckUpdates)
+                        UpdateChecker.shared.checkIfDue(enabled: model.automaticUpdatesEnabled)
                     }
                     #if DEBUG
                     GUIAcceptanceProbe.attach(model: model, board: access, show: { [weak self] in self?.showHistory() }, hide: { [weak self] in self?.dismissHistory(animated: false) })
@@ -288,6 +355,7 @@ import LocalClipCore
                                                    "backdrop": { GUIAcceptanceProbe.showBackdrop() }, "quiet": { GUIAcceptanceProbe.quiet.toggle() },
                                                    "transform": { if let id = model.items.first(where: { $0.kind == .text })?.id { model.select(id); model.showTransformMenu(atSelectedCard: true) } }]
                     #endif
+                    consumeDeferredVersionReopen(reopenInstalledApplication)
                     // 等首屏查询完成再隐藏预热；若用户已经打开，则复用其面板，不重复创建或夺取焦点。
                     let preparationDeadline = ContinuousClock.now + .seconds(2)
                     while (model.historyBusy || model.preparingFirstScreen) && panel == nil && ContinuousClock.now < preparationDeadline && !Task.isCancelled {
@@ -307,26 +375,34 @@ import LocalClipCore
                 }
             }
         } catch {
+            guard !Task.isCancelled else { return }
             handleStorageStartupFailure(error)
         }
     }
 
     private func startMaintenance(for model: HistoryViewModel) {
-        maintenance = Task { [weak model] in
+        maintenance = Task { [weak self, weak model] in
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(60))
-                guard let model, !Task.isCancelled else { break }
+                guard let self, let model, !Task.isCancelled else { break }
+                guard !self.storageYieldedForHandoff else { continue }
                 await model.maintenance()
                 if !Self.isolatedRun {
                     // 更新残留补偿在每轮维护重试；会话活跃时跳过，不阻塞采集与界面。
                     await UpdateChecker.shared.maintain()
-                    UpdateChecker.shared.checkIfDue(enabled: model.settings.autoCheckUpdates)
+                    UpdateChecker.shared.checkIfDue(enabled: model.automaticUpdatesEnabled)
                 }
             }
         }
     }
 
     private func handleStorageStartupFailure(_ error: any Error) {
+        storageStartupFailed = true; updateMenu()
+        if incomingHandoff != nil {
+            incomingHandoffFailed = true
+            requestTermination()
+            return
+        }
         // 更新启动失败时由仍持有会话锁的安装器处理回滚，不能在待还原的数据目录中重试。
         if !Self.isolatedRun, UpdateInstaller.isUpdateLaunch { quitApplication(nil); return }
         switch promptToRetryStorage(error) {
@@ -392,28 +468,122 @@ import LocalClipCore
     }
     /// 同版本再次打开直接显示历史；只有磁盘上已安装新版本时才启动新实例接替，by AI.Coding。
     public func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        guard !relaunchRequested else { return false }
-        if !Self.installedVersionChanged(running: Bundle.main.infoDictionary, installed: NSDictionary(contentsOf: Bundle.main.bundleURL.appendingPathComponent("Contents/Info.plist")) as? [String: Any]) {
-            requestSurface(activeSurface ?? .cards); return false
+        reopenInstalledApplication()
+        return false
+    }
+    private func reopenInstalledApplication() {
+        let installed = NSDictionary(contentsOf: Bundle.main.bundleURL.appendingPathComponent("Contents/Info.plist")) as? [String: Any]
+        let changed = Self.installedVersionChanged(running: Bundle.main.infoDictionary, installed: installed)
+        handleInstalledVersionReopen(changed: changed, openCurrent: { requestSurface(activeSurface ?? .cards) }) {
+            guard installed?[ManualHandoffSession.versionKey] as? Int == ManualHandoffSession.version else {
+                let alert = NSAlert(); alert.messageText = "此安装包不支持运行中接替"
+                alert.informativeText = "当前实例仍在运行。如需使用刚安装的版本，请先退出 LocalClip，再打开应用。"
+                alert.runModal()
+                return
+            }
+            beginManualRelaunch(openReplacement: { await self.transferToReplacement() }) {
+                let alert = NSAlert(); alert.messageText = "LocalClip新实例启动失败"
+                alert.informativeText = self.storageYieldedForHandoff
+                    ? "原实例未能重新获得历史存储锁。请退出 LocalClip 后重新打开应用。"
+                    : "原实例继续运行，请重新打开应用。"
+                alert.runModal()
+            }
         }
-        relaunchRequested = true
+    }
+    /// 后台开库尚未就绪时只记住换包重开意图，由启动完成后的同一入口重新判断磁盘版本。
+    func handleInstalledVersionReopen(changed: Bool, openCurrent: () -> Void, replace: () -> Void) {
+        guard manualRelaunch == nil else { return }
+        if !changed { openCurrent() }
+        else if model == nil { deferredVersionReopen = true }
+        else { replace() }
+    }
+    @discardableResult func consumeDeferredVersionReopen(_ replay: () -> Void) -> Bool {
+        guard model != nil, deferredVersionReopen else { return false }
+        deferredVersionReopen = false
+        replay()
+        return true
+    }
+    /// 老实例先结束可取消的草稿确认并排空采集，再执行接管协议。
+    @discardableResult func beginManualRelaunch(openReplacement: @escaping @MainActor () async -> Bool,
+                                               onLaunchFailure: @escaping @MainActor () -> Void) -> Task<Void, Never>? {
+        guard model != nil, manualRelaunch == nil, terminationTask == nil, canPrepareTermination,
+              UpdateChecker.shared.phase != .installing else { return nil }
+        manualRelaunch = .preparing
+        let preparation = Task {
+            let owners = Self.windowFamily([panel, managerWindow, settingsWindow, queuePanel, quickSwitcher?.window]
+                + (pinnedClips?.windows ?? [])).map { ($0, $0.ignoresMouseEvents) }
+            owners.forEach { $0.0.ignoresMouseEvents = true }
+            guard await resolveTerminationDrafts() else {
+                owners.forEach { $0.0.ignoresMouseEvents = $0.1 }
+                finishManualRelaunch(approved: false)
+                return
+            }
+            let capture = captureCoordinator
+            let resumeMonitoring = await capture?.prepareForManualRelaunch() ?? false
+            let launched = await openReplacement()
+            if !launched, resumeMonitoring, !storageYieldedForHandoff { capture?.resumeAfterFailedRelaunch() }
+            owners.forEach { $0.0.ignoresMouseEvents = $0.1 }
+            finishManualRelaunch(approved: launched)
+            if !launched { onLaunchFailure() }
+        }
+        terminationTask = preparation
+        return preparation
+    }
+    /// 接替请求可能先于创建结果到达。已有 AppKit 退出回调时直接回复，避免再次发起退出。
+    private func finishManualRelaunch(approved: Bool) {
+        let deferredReply = manualRelaunchReply
+        manualRelaunchReply = nil
+        manualRelaunch = approved ? .approved : nil
+        terminationTask = nil
+        if let deferredReply { deferredReply(approved) }
+        else if approved { requestTermination() }
+    }
+    private func transferToReplacement() async -> Bool {
+        guard let model, let session = try? instances.beginHandoff() else { return false }
+        var keepReservation = false
+        defer { if !keepReservation { instances.endHandoff(session) } }
+        guard let replacement = await Self.openReplacement(arguments: session.arguments) else { return false }
+        let launched = await session.transfer(to: replacement) {
+            storageYieldedForHandoff = true
+            hotkeys.stop()
+            await model.store.pauseForManualHandoff()
+            try instances.yieldStoreForHandoff()
+        }
+        if launched {
+            // 保留预留锁直至旧进程真正退出，防止第三个进程打断已确认接替。
+            // 候选已核验的最终批准由它读取和清理，即使旧进程先退出也有效。
+            keepReservation = true
+        } else if storageYieldedForHandoff {
+            do {
+                try await instances.restoreStoreAfterHandoff()
+                await model.store.resumeAfterManualHandoff()
+                await model.refreshAfterManualHandoff()
+                storageYieldedForHandoff = false
+                applyAppearanceSettings()
+                model.restoreQueueShortcutAfterManualHandoff()
+            } catch {
+                model.message = "历史存储锁未恢复，监控保持停止"
+            }
+        }
+        return launched
+    }
+
+    private static func openReplacement(arguments: [String]) async -> ManualHandoffSession.Peer? {
         let configuration = NSWorkspace.OpenConfiguration()
         configuration.createsNewApplicationInstance = true
         configuration.activates = false
-        configuration.arguments = ["--show-history"]
-        NSWorkspace.shared.openApplication(at: Bundle.main.bundleURL, configuration: configuration) { [weak self] application, error in
-            Task { @MainActor in
-                guard let self else { return }
-                if error == nil, let application, application.processIdentifier != ProcessInfo.processInfo.processIdentifier {
-                    self.requestTermination()
-                } else {
-                    self.relaunchRequested = false
-                    let alert = NSAlert(); alert.messageText = "LocalClip新实例启动失败"
-                    alert.informativeText = "原实例继续运行，请重新打开应用。"; alert.runModal()
+        configuration.arguments = ["--show-history"] + arguments
+        return await ManualHandoffSession.awaitLaunch { complete in
+            NSWorkspace.shared.openApplication(at: Bundle.main.bundleURL, configuration: configuration) { application, error in
+                Task { @MainActor in
+                    if error == nil, let application, !application.isTerminated,
+                       application.processIdentifier != ProcessInfo.processInfo.processIdentifier {
+                        complete(.init(pid: application.processIdentifier,
+                            isAlive: { !application.isTerminated }, requestExit: { _ = application.terminate() }))
+                    } else { complete(nil) }
                 }
             }
         }
-        return false
     }
     /// 读不到磁盘版本时按未变化处理，避免误杀当前实例。
     static func installedVersionChanged(running: [String: Any]?, installed: [String: Any]?) -> Bool {
@@ -484,14 +654,17 @@ import LocalClipCore
         menu.addItem(.separator())
         let settings = menu.addItem(withTitle: "设置…", action: #selector(showSettings), keyEquivalent: ","); settings.target = self
         settings.image = Self.statusMenuIcon("gearshape")
+        settings.isEnabled = model != nil
         menu.addItem(.separator())
         // 原生分区标题显示面向用户的状态，与面板用词一致，by AI.Coding。
         menu.addItem(.sectionHeader(title: statusMenuTitle))
         let show = menu.addItem(withTitle: "打开历史", action: #selector(showHistory), keyEquivalent: ""); show.target = self
         show.image = Self.statusMenuIcon("clock.arrow.circlepath")
+        show.isEnabled = model != nil
         let manage = menu.addItem(withTitle: "历史管理…", action: #selector(showHistoryManagerFromMenu), keyEquivalent: "h"); manage.target = self
         manage.keyEquivalentModifierMask = [.command, .option]
         manage.image = Self.statusMenuIcon("tablecells")
+        manage.isEnabled = model != nil
         let pause = menu.addItem(withTitle: "", action: #selector(toggleCapture), keyEquivalent: ""); pause.target = self
         updateCaptureItem(pause)
         if let model, model.pasteQueueActive {
@@ -543,6 +716,7 @@ import LocalClipCore
     }
     /// 用户显式触发，结果用模态弹框告知；设置页按钮仍在页内显示结果，二者共用同一检查流程，by AI.Coding。
     @objc private func checkForUpdates() {
+        guard manualRelaunch == nil else { return }
         Task { [weak self] in
             let updates = UpdateChecker.shared
             // 发现新版本即告知并转入后台下载；下载结果等首个弹框关闭后再弹，避免模态叠加。
@@ -570,7 +744,10 @@ import LocalClipCore
                     }
                     alert.informativeText = "安装后自动重启，历史与设置会保留。"
                     alert.addButton(withTitle: "安装并重启"); alert.addButton(withTitle: "稍后")
-                    primary = { Task { await updates.installAndRestart() } }
+                    primary = { [weak self] in
+                        guard let self, self.manualRelaunch == nil else { return }
+                        Task { await updates.installAndRestart() }
+                    }
                 case .manualOnly:
                     alert.messageText = "发现新版本 \(release.version)"
                     alert.informativeText = "此版本尚未提供签名更新包，请从发布页手动安装。"
@@ -592,6 +769,7 @@ import LocalClipCore
     }
     /// 菜单与设置共享唯一显式安装入口，下载中只展示设置状态，by AI.Coding。
     @objc private func openUpdate() {
+        guard manualRelaunch == nil else { return }
         if UpdateChecker.shared.phase == .ready { Task { await UpdateChecker.shared.installAndRestart() } }
         else { showSettings() }
     }
@@ -603,7 +781,10 @@ import LocalClipCore
         false
         #endif
     }
-    private var statusMenuTitle: String { "LocalClip · " + HistoryView.statusLabel(model?.capture.state ?? "准备中") }
+    private var statusMenuTitle: String {
+        if storageYieldedForHandoff { return manualRelaunch == nil ? "LocalClip · 存储未就绪" : "LocalClip · 正在接替" }
+        return "LocalClip · " + HistoryView.statusLabel(model?.capture.state ?? (storageStartupFailed ? "存储未就绪" : "准备中"))
+    }
     /// 暂停与继续入口复用统一菜单图标，状态更新不改变图标占位，by AI.Coding。
     private func updateCaptureItem(_ item: NSMenuItem) {
         item.isEnabled = model != nil
@@ -627,25 +808,25 @@ import LocalClipCore
     }
     @objc private func stopPasteQueue() { model?.stopPasteQueue() }
     /// 钉住卡片内复制：沿用统一输出与使用记录管线，by AI.Coding。
-    private func copyPinnedClip(_ id: ClipID) async -> PasteResult {
-        guard let model else { return .failed("应用尚未就绪") }
-        guard let fingerprint = pinnedClips?.summary(for: id)?.outputFingerprint else { return .failed("请等待卡片加载完成") }
-        let result = await model.output(.init(ids: [id], format: model.settings.defaultFormat, action: .copy),
-                                        expectedFingerprints: [id: fingerprint])
-        model.notifyPasteResult(result, includeCopy: true)
-        return result
+    private func copyPinnedClip(_ id: ClipID) async -> PasteOutcome {
+        guard let model else { return .failed(.other("应用尚未就绪")) }
+        guard let fingerprint = pinnedClips?.summary(for: id)?.outputFingerprint else { return .failed(.other("请等待卡片加载完成")) }
+        let outcome = await model.outputOutcome(.init(ids: [id], format: model.settings.defaultFormat, action: .copy),
+                                               expectedFingerprints: [id: fingerprint])
+        model.notifyPasteResult(outcome.result, includeCopy: true)
+        return outcome
     }
     /// 钉住卡片内粘贴：非激活浮窗不抢前台，粘贴前像队列一样重新记录当前前台应用与焦点，by AI.Coding。
-    private func pastePinnedClip(_ id: ClipID) async -> PasteResult {
-        guard let model else { return .failed("应用尚未就绪") }
-        guard !model.paste.isPerforming else { return .failed("正在粘贴，请稍后重试") }
+    private func pastePinnedClip(_ id: ClipID) async -> PasteOutcome {
+        guard let model else { return .failed(.other("应用尚未就绪")) }
+        guard !model.paste.isPerforming else { return .failed(.other("正在粘贴，请稍后重试")) }
         let target = applications.target()
         if let target { lastExternal = target; applications.rememberFocus(for: target) }
-        guard let fingerprint = pinnedClips?.summary(for: id)?.outputFingerprint else { return .failed("请等待卡片加载完成") }
-        let result = await model.output(.init(ids: [id], format: model.settings.defaultFormat, action: .directPaste, target: target),
-                                        expectedFingerprints: [id: fingerprint])
-        model.notifyPasteResult(result, includeCopy: true)
-        return result
+        guard let fingerprint = pinnedClips?.summary(for: id)?.outputFingerprint else { return .failed(.other("请等待卡片加载完成")) }
+        let outcome = await model.outputOutcome(.init(ids: [id], format: model.settings.defaultFormat, action: .directPaste, target: target),
+                                               expectedFingerprints: [id: fingerprint])
+        model.notifyPasteResult(outcome.result, includeCopy: true)
+        return outcome
     }
     /// 快速切换浮层粘贴：沿用统一输出与使用记录管线，多选时按点击顺序合并粘贴，by AI.Coding。
     private func pasteFromQuickSwitcher(clips: [ClipSummary], target: TargetToken?, format: OutputFormat?) async -> PasteResult {
@@ -791,7 +972,7 @@ import LocalClipCore
     }
     /// 隐藏图标必须仍有已注册快捷键；共享设置使用系统公开窗口属性。
     private func applyAppearanceSettings() {
-        guard let model else { return }
+        guard let model, !storageYieldedForHandoff else { return }
         // 应用级外观覆盖同时作用于历史、设置及后续创建的窗口；nil恢复跟随系统。
         switch model.settings.appearance {
         case .system: NSApp.appearance = nil
@@ -960,11 +1141,12 @@ import LocalClipCore
         guard let editor = responder as? NSTextView, editor.isEditable, editor.isFieldEditor else { return false }
         return editor.delegate is NSSearchField
     }
-    /// 原底栏复制按钮的⌘C在搜索框中复制所选记录；按钮移除后显式保留，无选择或输入法组合时仍归文字，by AI.Coding。
+    /// 搜索框无文字选区时保留所选历史的⌘C；组字和文字选区交给原生编辑器，by AI.Coding。
     static func copiesRecordFromSearch(_ event: NSEvent, responder: NSResponder?, model: HistoryViewModel) -> Bool {
         guard event.modifierFlags.intersection([.command, .option, .control, .shift]) == [.command], event.keyCode == 8,
-              isHistorySearchEditor(responder), (responder as? NSTextView)?.hasMarkedText() != true, model.selectedID != nil else { return false }
-        guard model.canActOnResults else { return true }
+              isHistorySearchEditor(responder), let editor = responder as? NSTextView, !editor.hasMarkedText(),
+              !editor.selectedRanges.contains(where: { $0.rangeValue.length > 0 }), model.selectedID != nil,
+              model.canActOnResults else { return false }
         model.perform(action: .copy); return true
     }
     /// 状态槽焦点提示的归类：搜索编辑器、结果响应者，其余控件不提示，by AI.Coding。
@@ -1083,10 +1265,11 @@ import LocalClipCore
     /// 所有入口只提交目标，保护、准备、动画与释放在一处完成。
     @objc public func showSettings() { requestSurface(.settings) }
     @objc private func showHistoryManagerFromMenu() { showHistoryManager() }
-    func showHistoryManager(reveal ids: [ClipID] = []) { requestSurface(.manager, reveal: ids) }
+    func showHistoryManager(reveal ids: [ClipID] = [], anchor: ClipID? = nil) { requestSurface(.manager, reveal: ids, revealAnchor: anchor) }
 
     /// 已有确认不接受排队；草稿确认期间冻结原目标。普通动画则允许随时改向。
-    private func requestSurface(_ destination: AppSurface?, reveal ids: [ClipID] = [], historyToggleBegan: ContinuousClock.Instant? = nil) {
+    private func requestSurface(_ destination: AppSurface?, reveal ids: [ClipID] = [], revealAnchor: ClipID? = nil,
+                                historyToggleBegan: ContinuousClock.Instant? = nil) {
         guard let model, terminationTask == nil, !model.surfaceEdits.resolving else { return }
         let windows = [managerWindow, settingsWindow, panel].compactMap { $0 }
         let contentEditor = manager?.editor ?? (model.contentEditorPresented ? model.contentEditor : nil)
@@ -1101,7 +1284,7 @@ import LocalClipCore
         guard !model.surfaceOperationPending, manager?.surfaceOperationPending != true, contentEditor?.saving != true else { return }
         if destination == activeSurface, destination == requestedSurface, let destination, let window = window(for: destination), window.alphaValue >= 1 {
             if presentsSurfaces { Self.presentWithoutActivation(window) }
-            if destination == .manager, !ids.isEmpty { manager?.reveal(ids) }
+            if destination == .manager, !ids.isEmpty { manager?.reveal(ids, anchor: revealAnchor) }
             return
         }
         // 已确认关闭但淡出未结束时，新呼出先隐藏旧帧并接管重置，by AI.Coding。
@@ -1137,7 +1320,7 @@ import LocalClipCore
             guard !Task.isCancelled, request == self.surfaceRequestID else { return }
             if destination == nil { self.closingHistorySession = true }
             self.requestedSurface = destination
-            await self.prepareSurface(destination, reveal: ids, request: request, historyToggleBegan: historyToggleBegan)
+            await self.prepareSurface(destination, reveal: ids, revealAnchor: revealAnchor, request: request, historyToggleBegan: historyToggleBegan)
         }
     }
     private func registerEditor(_ editor: ClipContentEditorState?, in surface: AppSurface, model: HistoryViewModel) -> UUID? {
@@ -1197,13 +1380,14 @@ import LocalClipCore
         window.orderFrontRegardless()
     }
     /// 新窗口先完成布局。历史管理随即显示加载状态，首页结果返回后再填表，by AI.Coding。
-    private func prepareSurface(_ destination: AppSurface?, reveal ids: [ClipID], request: UUID, historyToggleBegan: ContinuousClock.Instant?) async {
+    private func prepareSurface(_ destination: AppSurface?, reveal ids: [ClipID], revealAnchor: ClipID?,
+                                request: UUID, historyToggleBegan: ContinuousClock.Instant?) async {
         guard let model else { return }
         let target: NSWindow?
         switch destination {
         case .manager:
             target = managerWindow ?? makeHistoryManager(model)
-            if !ids.isEmpty { manager?.reveal(ids) }
+            if !ids.isEmpty { manager?.reveal(ids, anchor: revealAnchor) }
         case .settings: target = settingsWindow ?? makeSettings(model)
         case .cards: target = nil
         case nil: target = nil
@@ -1301,6 +1485,7 @@ import LocalClipCore
     }
     /// 按点击时的状态保存明确意图，恢复仍从新计数开始，by AI.Coding。
     @objc private func toggleCapture() {
+        guard manualRelaunch == nil else { return }
         model?.toggleRecording()
     }
     /// 外部前台身份由系统公开事件更新，不用于复制来源归因。
@@ -1359,7 +1544,7 @@ import LocalClipCore
             let activated = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
             let activatedPID = activated?.processIdentifier, activatedBundleID = activated?.bundleIdentifier
             MainActor.assumeIsolated {
-                self?.model?.capture.applicationDidActivate(activatedBundleID)
+                if self?.storageYieldedForHandoff == false { self?.model?.capture.applicationDidActivate(activatedBundleID) }
                 guard let self, activatedPID != ProcessInfo.processInfo.processIdentifier else { return }
                 if let target = self.applications.target() {
                     // 外部应用切换使旧面板的目标失效；不能沿用旧textarea去抢焦点粘贴。
@@ -1379,15 +1564,21 @@ import LocalClipCore
             }
         }
         sleepObserver = NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.model?.capture.prepareForSleep() }
+            MainActor.assumeIsolated {
+                if self?.storageYieldedForHandoff == false { self?.model?.capture.prepareForSleep() }
+            }
         }
         wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
-                guard let model = self?.model else { return }
+                guard let self, !self.storageYieldedForHandoff, let model = self.model else { return }
                 model.capture.resumeAfterWake()
-                self?.pinnedClips?.revalidateExpirations()
+                self.pinnedClips?.revalidateExpirations()
+                self.manager?.revalidateVisibleContent()
                 Task { await model.maintenance() }
             }
+        }
+        clockObserver = NotificationCenter.default.addObserver(forName: .NSSystemClockDidChange, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.manager?.revalidateVisibleContent() }
         }
     }
     /// 仅面板本地按键；Esc优先关闭，其余组合输入交给输入法，不使用全局监听。
@@ -1560,13 +1751,25 @@ import LocalClipCore
 
     /// 菜单、系统接替和更新安装均由 AppKit 进入此处。异步确认期间只保留首次退出请求的回执。
     func decideTermination(reply: @escaping (Bool) -> Void) -> NSApplication.TerminateReply {
-        if terminationTask != nil { return .terminateLater }
-        guard model?.surfaceEdits.resolving != true, model?.surfaceOperationPending != true,
-              model?.contentEditor?.saving != true, manager?.surfaceOperationPending != true,
-              model?.confirmingChange != true, surfaceConfirmation == nil else {
-            relaunchRequested = false
-            return .terminateCancel
+        if incomingHandoffFailed { return .terminateNow }
+        if let incoming = incomingHandoff, !incoming.cancelled { return .terminateCancel }
+        if manualRelaunch == .approved { return .terminateNow }
+        if manualRelaunch == .preparing {
+            if manualRelaunchReply == nil { manualRelaunchReply = reply }
+            return .terminateLater
         }
+        if terminationTask != nil { return .terminateLater }
+        if let opening = storeStartup, !storageStartupFailed {
+            opening.cancel()
+            terminationTask = Task {
+                // 等待 SQLite 打开的事务收尾，退出期间不会启动其余服务或释放实例锁。
+                await opening.value
+                terminationTask = nil
+                reply(true)
+            }
+            return .terminateLater
+        }
+        guard canPrepareTermination else { return .terminateCancel }
         let hasDrafts = model?.surfaceEdits.hasChanges() == true || model?.contentEditor?.hasChanges == true ||
             manager?.editor?.hasChanges == true
         guard hasDrafts || captureCoordinator?.hasPendingWork == true else { return .terminateNow }
@@ -1576,7 +1779,6 @@ import LocalClipCore
             owners.forEach { $0.0.ignoresMouseEvents = true }
             @MainActor func finish(_ accepted: Bool) {
                 owners.forEach { $0.0.ignoresMouseEvents = $0.1 }
-                if !accepted { self.relaunchRequested = false }
                 self.terminationTask = nil
                 reply(accepted)
             }
@@ -1588,6 +1790,13 @@ import LocalClipCore
             }
         }
         return .terminateLater
+    }
+
+    /// 正常退出和手动接替共用草稿与进行中操作的保护条件。
+    private var canPrepareTermination: Bool {
+        model?.surfaceEdits.resolving != true && model?.surfaceOperationPending != true &&
+            model?.contentEditor?.saving != true && manager?.surfaceOperationPending != true &&
+            model?.confirmingChange != true && surfaceConfirmation == nil
     }
 
     private func resolveTerminationDrafts() async -> Bool {
@@ -1611,7 +1820,7 @@ import LocalClipCore
         surfaceTask?.cancel(); surfaceAnimator.cancel()
         manager?.stop(); model?.surfaceEdits.removeAll(.cards); model?.surfaceEdits.removeAll(.manager); model?.surfaceEdits.removeAll(.settings)
         sourceObserver?.stop(); sourceObserver = nil
-        startup?.cancel(); modelStartup?.cancel()
+        startup?.cancel(); storeStartup?.cancel(); modelStartup?.cancel()
         captureCoordinator?.stop(); maintenance?.cancel(); hotkeys.stop()
         feedbackTask?.cancel(); feedbackPanel?.orderOut(nil); queueFade?.cancel(); queuePanel?.orderOut(nil)
         pinnedClips?.stop(); pinnedClips = nil
@@ -1626,6 +1835,7 @@ import LocalClipCore
         if let activatedObserver { NSWorkspace.shared.notificationCenter.removeObserver(activatedObserver) }
         if let sleepObserver { NSWorkspace.shared.notificationCenter.removeObserver(sleepObserver) }
         if let wakeObserver { NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver) }
+        if let clockObserver { NotificationCenter.default.removeObserver(clockObserver) }
         if let screenObserver { NotificationCenter.default.removeObserver(screenObserver) }
     }
 }
@@ -1654,7 +1864,10 @@ struct PasteQueueView: View {
                 Button("结束") { model.stopPasteQueue() }.controlSize(.small).accessibilityLabel("结束粘贴队列")
             }
             Text((model.pasteQueueAwaiting ? "当前项：" : "下一项：") + model.pasteQueueNextSummary).font(.system(size: 12)).lineLimit(1).truncationMode(.tail)
-            if model.pasteQueueModified {
+            if let hint = model.pasteQueueFileSourceHint { Text(hint).font(.system(size: 11)).foregroundStyle(.secondary) }
+            if let item = model.pasteQueueProcessingItem {
+                Text("正在处理第 \(item) 项").font(.system(size: 11)).foregroundStyle(.secondary)
+            } else if model.pasteQueueModified {
                 HStack(spacing: 6) {
                     Button("使用新版") { model.acceptModifiedQueueItem() }.disabled(!model.canDisplayContents)
                     Button("跳过此项") { model.skipModifiedQueueItem() }
@@ -1671,6 +1884,9 @@ struct PasteQueueView: View {
                     Button("重试当前项", action: retry)
                     Button("已手动粘贴，继续") { model.confirmPasteQueueManualPaste() }
                 }.controlSize(.small).disabled(model.pasteQueueBusy)
+            } else if model.pasteQueueRetryAfterChange {
+                Button("重试当前项", action: retry).controlSize(.small).disabled(model.pasteQueueBusy)
+                    .help("确认目标后点按此处，或按 \(model.pasteQueueShortcutLabel) 重试")
             } else {
                 Text("\(model.pasteQueueShortcutLabel) \(model.pasteQueueActionLabel)").font(.system(size: 11)).foregroundStyle(.secondary)
             }

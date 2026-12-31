@@ -27,7 +27,8 @@ public enum ThumbnailRenderer {
         guard let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary) else { return .unavailable }
         return render(source)
     }
-    private static func render(_ data: Data) -> ThumbnailResult {
+    // 已校验的历史副本可以直接从内存下采样。
+    static func render(_ data: Data) -> ThumbnailResult {
         guard let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary) else { return .unavailable }
         return render(source)
     }
@@ -105,7 +106,13 @@ public enum TextFilePreview {
     public static func read(_ url: URL, limit: Int = 4096) -> String? {
         guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
         defer { try? handle.close() }
-        guard let data = try? handle.read(upToCount: limit), !data.isEmpty, !data.contains(0) else { return nil }
+        guard let data = try? handle.read(upToCount: limit) else { return nil }
+        return decode(data, limit: limit)
+    }
+    /// 与原件共享同一有界 UTF-8 解码策略。
+    static func decode(_ bytes: Data, limit: Int = 4096) -> String? {
+        let data = bytes.prefix(limit)
+        guard !data.isEmpty, !data.contains(0) else { return nil }
         // 只有读满上限时截断处才可能切开多字节字符，最多回退3字节再按UTF-8校验。
         for trim in 0...(data.count == limit ? min(3, data.count - 1) : 0) {
             if let text = String(data: data.dropLast(trim), encoding: .utf8) { return text }

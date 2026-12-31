@@ -17,6 +17,8 @@ public enum StoreError: String, Error, Sendable {
     case diskFull, quotaExceeded, ioFailure, corruptPayload, incompatibleSchema, stalePreview
     case postCommitUnavailable, notFound, invalidSettings, invalidCursor, unavailable, policyChanged
 }
+package struct QueueFileUnavailable: Error {}
+package struct SearchSnapshotChanged: Error {}
 public enum SkipReason: String, Codable, Sendable {
     case sensitive, unsupported, tooLarge, paused, excluded, changedDuringRead, accessUnavailable, busy, selfWrite, blank
 }
@@ -181,6 +183,9 @@ public struct ClipboardSnapshot: Sendable {
     /// 只复用本次预处理产出的纯文字，载荷或其中任一表示被修改后按原始字节重新解码。
     public var payload: ClipboardPayload {
         didSet {
+            preparedFileCopies = nil
+            preparedFileFingerprint = nil
+            fileCopyCaptureGroup = nil
             guard hasPreparedText else { return }
             hasPreparedText = false
             // 修改原始表示后，旧的派生文字也不能在新表示为空时作为备用值复活。
@@ -191,6 +196,17 @@ public struct ClipboardSnapshot: Sendable {
         }
     }
     private(set) var hasPreparedText = false
+    /// 同一采集会话内的顺序打破毫秒平局。
+    package var captureSession: String?
+    package var captureOrder: Int64?
+    /// 非 nil 表示已尝试读取。磁盘补存重用该结果，包括本次没有读到任何副本。
+    var preparedFileCopies: [(Int, VerifiedExportPayload)]?
+    var preparedFileFingerprint: String?
+    var fileCopyCaptureGroup: FileCopyCaptureGroup?
+    /// 磁盘补存预算覆盖快照持有的原始表示、缓存文件副本及缩略图。
+    package var retryByteCount: Int64 {
+        payload.byteCount + (preparedFileCopies ?? []).reduce(0) { $0 + Int64($1.1.data.count) } + Int64(thumbnail?.count ?? 0)
+    }
     public var source: SourceAttribution
     public var policyRevision: Int64
     /// 采集后台解码阶段生成的派生缩略图；不参与内容身份。
@@ -426,6 +442,21 @@ public struct SearchCursor: Sendable, Equatable {
     public var offset: Int
     public var signature: String
     public var derivedGeneration: Int64 = 0
+    var validity: SearchValidity? = nil
+}
+/// 查询按同一可见时间段连续读取；回拨或下一条普通记录到期都需要重新定位。
+package struct SearchValidity: Sendable, Equatable {
+    package let signature: String
+    let revision: Int64
+    let settingsRevision: Int64
+    let imageGeneration: Int64?
+    let at: Instant
+    package let expiresAt: Instant?
+    package let retentionDays: Int
+
+    package func contains(_ current: Instant) -> Bool {
+        current >= at && (expiresAt.map { current < $0 } ?? true)
+    }
 }
 // 所有筛选参与分页身份，分类取并集，其他条件取交集，by AI.Coding。
 public struct SearchRequest: Sendable {
@@ -468,6 +499,7 @@ public struct SearchPage: Sendable {
     public var total: Int? = nil
     /// 图片文字派生索引代次，仅图片文字参与匹配的字面检索返回，其余为0；它不推进revision，同一游标两次读取代次不同即可能混合新旧命中，by AI.Coding。
     public var derivedGeneration: Int64 = 0
+    package var validity: SearchValidity? = nil
 }
 public enum HistoryChange: Sendable, Equatable {
     case favorite(ClipID, Bool), favorites([ClipID], Bool), delete([ClipID]), clearOrdinary, retention(Int), quota(Int64)
@@ -493,6 +525,8 @@ public struct ChangeResult: Sendable {
     public var reclaimedBytes: Int64
     public var revision: Int64
     public var removedFingerprints: Set<String> = []
+    /// 提交成功后可能暂时读不到物理占用；此时移除记录和存储版本仍有效。
+    public var reclaimMeasurementAvailable: Bool = true
 }
 public struct StorageUsage: Equatable, Sendable {
     public var measuredTotal: Int64
@@ -518,10 +552,20 @@ public struct ImageTextJob: Hashable, Sendable {
 }
 public enum HistoryEvent: Sendable { case changed(Int64), settings(Int64), derived(ClipID), unavailable(StoreError) }
 public enum FaultPoint: String, Sendable, CaseIterable { case candidateCreated, candidateWritten, candidateValidated, beforeReplace, afterReplace, reopen }
-public protocol StorageFaultInjector: Sendable { func check(_ point: FaultPoint) throws }
+public protocol StorageFaultInjector: Sendable {
+    func check(_ point: FaultPoint) throws
+    func checkPostCommitMeasurement() throws
+}
+extension StorageFaultInjector {
+    /// 提交后的统计故障独立于写入故障。
+    public func checkPostCommitMeasurement() throws {}
+}
 public struct NoStorageFault: StorageFaultInjector { public init() {}; public func check(_ point: FaultPoint) throws {} }
 public protocol HistoryRepository: Sendable {
     func ingest(_ snapshot: ClipboardSnapshot, at: Instant) async throws -> IngestResult
+    func ingest(_ snapshot: ClipboardSnapshot, at: Instant, expiringAt: Instant) async throws -> IngestResult
+    func prepareFileCopies(_ snapshot: ClipboardSnapshot) async -> ClipboardSnapshot
+    func prepareFileCopies(_ snapshot: ClipboardSnapshot, isAllowed: @escaping @Sendable () -> Bool) async -> ClipboardSnapshot
     func search(_ request: SearchRequest) async throws -> SearchPage
     func detail(id: ClipID, at: Instant) async throws -> ClipDetail
     func metadata(id: ClipID, at: Instant) async throws -> ClipMetadata
@@ -535,6 +579,25 @@ public protocol HistoryRepository: Sendable {
     func updateCaptureSettings(_ settings: SettingsSnapshot) async throws -> SettingsSnapshot
     func events() async -> AsyncStream<HistoryEvent>
     func recover() async throws -> RecoveryReport
+}
+
+/// 队列可按照已确认的副本版本交付。普通恢复继续使用原文件引用。
+package protocol ClipboardOutputRepository: HistoryRepository {
+    func prepareClipboardOutput(id: ClipID, at: Instant, confirmedFingerprint: String?) async throws -> PreparedClipboardOutput
+}
+
+extension HistoryRepository {
+    /// 仅实际维护文件副本的仓库需要预读。
+    public func prepareFileCopies(_ snapshot: ClipboardSnapshot) async -> ClipboardSnapshot { snapshot }
+    /// 协调器可撤销当前快照的文件预读授权。
+    public func prepareFileCopies(_ snapshot: ClipboardSnapshot, isAllowed: @escaping @Sendable () -> Bool) async -> ClipboardSnapshot {
+        guard isAllowed() else { return snapshot }
+        return await prepareFileCopies(snapshot)
+    }
+    /// 替代仓库可继续沿用以采集时点为输入的原入库实现。
+    public func ingest(_ snapshot: ClipboardSnapshot, at: Instant, expiringAt: Instant) async throws -> IngestResult {
+        try await ingest(snapshot, at: at)
+    }
 }
 public struct TargetToken: Sendable, Equatable {
     public var pid: Int32
@@ -562,11 +625,17 @@ public struct WriteReceipt: Sendable, Equatable { public var count: Int; public 
     func capture(after: Int, policy: SettingsSnapshot) -> CaptureOutcome
     func captureAsync(after: Int, policy: SettingsSnapshot) async -> CaptureOutcome
     func write(_ payload: ClipboardPayload, fingerprint: String) -> WriteReceipt
+    /// 仅在预期剪贴板代次仍有效时写入；未尝试写入时没有自写收据。
+    func write(_ payload: ClipboardPayload, fingerprint: String, expectedCount: Int) -> WriteReceipt?
     func matches(_ receipt: WriteReceipt) -> Bool
 }
 extension PasteboardClient {
     /// 测试边界可同步读取，实际系统适配器覆写后台正文读取。
     public func captureAsync(after: Int, policy: SettingsSnapshot) async -> CaptureOutcome { capture(after: after, policy: policy) }
+    public func write(_ payload: ClipboardPayload, fingerprint: String, expectedCount: Int) -> WriteReceipt? {
+        guard changeCount == expectedCount else { return nil }
+        return write(payload, fingerprint: fingerprint)
+    }
 }
 public enum PasteTargetKind: Sendable { case text, files, unknown }
 @MainActor public protocol ApplicationClient: AnyObject {

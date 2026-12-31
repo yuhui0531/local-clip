@@ -273,6 +273,39 @@ private actor SuspendingPinnedStore: HistoryRepository {
         #expect(codeWindow.displayedText == "print('pinned')\n")
     }
 
+    /// 浮窗翻页仍输出整条记录；最小尺寸、长文件名与多项目数均使用隐藏窗口验证。
+    @Test(arguments: [1, 3, 32]) func filePagesKeepWholeRecordActions(_ count: Int) async throws {
+        _ = NSApplication.shared
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try HistoryStore(location: root.appendingPathComponent("Store"))
+        let urls = (0..<count).map { root.appendingPathComponent("\($0)-" + String(repeating: "long-file-", count: 12) + ".txt") }
+        let payload = ClipboardPayload(urls.map { .init([.init(SupportedType.fileURL, Data($0.absoluteString.utf8))]) })
+        let now = SystemClock().now()
+        guard case .inserted(let id) = try await store.ingest(.init(payload: payload), at: now) else {
+            Issue.record("未写入文件夹具"); return
+        }
+        let detail = try await store.detail(id: id, at: now)
+        let window = PinnedClipWindow(clipID: id, contentRect: .init(x: 0, y: 0, width: 280, height: 190))
+        defer { window.tearDown() }
+        let output = try OutputComposer.combine([detail.payload], format: .original)
+        var copies: [Int] = [], pastes: [Int] = []
+        window.onCopy = { copies.append(output.items.count) }
+        window.onPaste = { pastes.append(output.items.count) }
+        window.display(detail: detail, previewItems: urls.map { .file($0, hasSavedCopy: false, imageFallback: nil) }, mixedImage: nil)
+        let scope = count > 1 ? "整条，记录含 \(count) 项" : ""
+        func buttons(_ view: NSView) -> [NSButton] { (view as? NSButton).map { [$0] } ?? view.subviews.flatMap(buttons) }
+        let actions = buttons(try #require(window.contentView))
+        #expect(actions.contains { $0.accessibilityLabel() == "复制" + scope })
+        #expect(actions.contains { $0.accessibilityLabel() == "粘贴" + scope })
+        for index in 0..<count {
+            if count > 1 { #expect(window.titleText.hasPrefix("预览 \(index + 1)/\(count) · ")) }
+            window.performCopyAction(); window.performPasteAction(); window.showNextItem()
+        }
+        #expect(copies == Array(repeating: count, count: count) && pastes == copies)
+        #expect(!window.isVisible)
+    }
+
     /// 修订事件驱动逐条复核：重命名更新标题、编辑刷新正文、删除后清空并关闭窗口，by AI.Coding。
     @Test func revisionEventsRefreshEditedRenamedAndCloseDeleted() async throws {
         _ = NSApplication.shared
@@ -486,16 +519,16 @@ private actor SuspendingPinnedStore: HistoryRepository {
         let controller = PinnedClipController(
             store: store,
             onCopy: { clipID in
-                let result = await paste.perform(.init(ids: [clipID], format: .original, action: .copy))
-                copyResults.append(result)
-                return result
+                let outcome = await paste.performOutcome(.init(ids: [clipID], format: .original, action: .copy))
+                copyResults.append(outcome.result)
+                return outcome
             },
             onPaste: { clipID in
                 // 参照 pasteQueueNext：粘贴前重新读取当前前台应用作为目标。
                 let target = apps.target()
-                let result = await paste.perform(.init(ids: [clipID], format: .original, action: .directPaste, target: target))
-                pasteResults.append(result)
-                return result
+                let outcome = await paste.performOutcome(.init(ids: [clipID], format: .original, action: .directPaste, target: target))
+                pasteResults.append(outcome.result)
+                return outcome
             }
         )
         controller.presentsWindows = false
@@ -522,6 +555,32 @@ private actor SuspendingPinnedStore: HistoryRepository {
         // 关闭按钮移除窗口并清空正文。
         window.performCloseAction()
         #expect(controller.count == 0)
+        #expect(window.contentMode == .empty)
+    }
+
+    /// 显示文字相同的普通失败也保留卡片，只有明确的失效结果移除它，by AI.Coding。
+    @Test func pinnedActionsCloseOnlyForMissingHistory() async throws {
+        _ = NSApplication.shared
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try HistoryStore(location: root)
+        let id = try await insertText("pin", into: store, at: SystemClock().now())
+        let missing = PasteOutcome.failed(.missingContent)
+        let generic = PasteOutcome.failed(.other("内容已删除或到期，请重新选择"))
+        #expect(missing.result == generic.result)
+
+        var copies = 0
+        let controller = PinnedClipController(store: store, onCopy: { _ in copies += 1; return generic }, onPaste: { _ in missing })
+        controller.presentsWindows = false
+        defer { controller.stop() }
+        #expect(controller.pin(id) == .pinned)
+        try await wait { controller.window(for: id)?.displayedText == "pin" }
+        let window = try #require(controller.window(for: id))
+        window.performCopyAction()
+        try await wait { copies == 1 }
+        #expect(controller.pinnedIDs == [id])
+        window.performPasteAction()
+        try await wait { controller.pinnedIDs.isEmpty }
         #expect(window.contentMode == .empty)
     }
 

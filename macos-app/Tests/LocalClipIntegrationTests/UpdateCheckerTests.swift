@@ -1,6 +1,7 @@
 // 更新检查只使用合成响应和独立偏好域，验证失败限频、手动重试和链接校验，by AI.Coding。
 import Foundation
 import Testing
+import LocalClipCore
 import LocalClipUpdateKit
 @testable import LocalClipMac
 
@@ -86,6 +87,22 @@ import LocalClipUpdateKit
         #expect(checker.phase == .idle && !checker.checking)
     }
 
+    @Test func disablingAtDownloadNotificationDoesNotStartTransport() async throws {
+        let suite = "LocalClip.UpdateTests." + UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let checker = UpdateChecker(defaults: defaults, fetch: Self.signedRelease, prepare: { _, _ in
+            Issue.record("关闭后不应启动下载")
+            return Self.fakeDownload()
+        })
+        checker.onChange = { [weak checker] in
+            guard let checker, checker.phase == .downloading else { return }
+            checker.automaticUpdatesChanged(enabled: false)
+        }
+        await checker.check(manual: false)
+        #expect(checker.phase == .idle && !checker.checking)
+    }
+
     /// 普通退出不安装；再次启动只恢复已验签的缓存，关闭后台开关仍可手动安装。
     @Test func verifiedDownloadSurvivesRestartWithoutInstalling() async throws {
         let suite = "LocalClip.UpdateTests." + UUID().uuidString
@@ -106,7 +123,7 @@ import LocalClipUpdateKit
     }
 
     /// 等待版本响应期间关闭开关，晚到的响应也不能发起后台下载。
-    @Test func disablingWhileCheckingPreventsDownload() async throws {
+    @Test(arguments: [false, true]) func disablingWhileCheckingPreventsDownload(_ reenable: Bool) async throws {
         let suite = "LocalClip.UpdateTests." + UUID().uuidString
         let defaults = try #require(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
@@ -118,9 +135,42 @@ import LocalClipUpdateKit
         let work = Task { await checker.check(manual: false) }
         while continuation == nil { await Task.yield() }
         checker.automaticUpdatesChanged(enabled: false)
+        if reenable { checker.automaticUpdatesChanged(enabled: true) }
         continuation?.resume()
         await work.value
         #expect(checker.phase == .idle)
+    }
+
+    /// 设置写入失败时，后台保持关闭，旧文件和重启结果仍反映最后一次提交。
+    @Test(arguments: [false, true]) func automaticPreferenceWaitsForSuccessfulSave(_ enabling: Bool) async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let fault = StoreFault()
+        var settings = SettingsSnapshot(); settings.autoCheckUpdates = !enabling
+        let store = try HistoryStore(location: root, faults: fault, initialSettings: settings)
+        let board = MacPasteboardClient(access: RawBoard()), capture = CaptureCoordinator(board: board, store: store)
+        let model = HistoryViewModel(store: store, capture: capture,
+            paste: PasteCoordinator(board: board, applications: FakeApplications(), store: store, capture: capture),
+            derived: DerivedContentService(store: store))
+        try await model.start(); capture.stop()
+        var notifications: [Bool] = []
+        model.automaticUpdatesChanged = { notifications.append($0) }
+        fault.arm(1)
+        model.setAutomaticUpdatesEnabled(enabling)
+        #expect(!model.automaticUpdatesEnabled)
+        let failureDeadline = ContinuousClock.now + .seconds(5)
+        while model.automaticUpdateMessage == nil, ContinuousClock.now < failureDeadline { await Task.yield() }
+        #expect(model.automaticUpdateMessage != nil && fault.failures == 1)
+        #expect(!model.automaticUpdatesEnabled && !notifications.contains(true))
+        #expect(try await store.settings().autoCheckUpdates == !enabling)
+        let reopened = try HistoryStore(location: root)
+        #expect(try await reopened.settings().autoCheckUpdates == !enabling)
+        model.setAutomaticUpdatesEnabled(enabling)
+        #expect(!model.automaticUpdatesEnabled)
+        let successDeadline = ContinuousClock.now + .seconds(5)
+        while model.settings.autoCheckUpdates != enabling, ContinuousClock.now < successDeadline { await Task.yield() }
+        #expect(model.automaticUpdatesEnabled == enabling && notifications.last == enabling)
+        #expect(try await store.settings().autoCheckUpdates == enabling)
     }
 
     /// 资产必须来自指定仓库和版本，不信任其他 GitHub 仓库或重复资产。
@@ -224,7 +274,11 @@ import LocalClipUpdateKit
         reopened.checkIfDue(enabled: true)
         await Task.yield()
         #expect(requests == 2)
-        now = now.addingTimeInterval(86_401)
+        now = now.addingTimeInterval(86_400)
+        reopened.checkIfDue(enabled: true)
+        await Task.yield()
+        #expect(requests == 2)
+        now = now.addingTimeInterval(1)
         reopened.checkIfDue(enabled: true)
         reopened.checkIfDue(enabled: true)
         let deadline = ContinuousClock.now + .seconds(15)

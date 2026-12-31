@@ -7,7 +7,234 @@ import LocalClipPasteboardEvents
 @testable import LocalClipMac
 
 @Suite(.serialized) @MainActor struct PasteboardChangeEventTests {
+    private final class MutableClock: ClipClock, Sendable {
+        let time = OSAllocatedUnfairLock<Instant>(initialState: SystemClock().now())
+        func now() -> Instant { time.withLock { $0 } }
+    }
+
     #if DEBUG
+    @Test(arguments: ["html", "text", "addsText", "addsSensitive", "addsExcludedSource", "revoked"])
+    func publicationWaitRechecksAllTypesAndReadPermission(_ mode: String) async throws {
+        let raw = RawBoard()
+        let initialType = mode == "text" ? SupportedType.string : SupportedType.html
+        let initialData = Data("original".utf8)
+        let companion = Data("companion".utf8)
+        let sourceType = "org.nspasteboard.source"
+        var policy = SettingsSnapshot()
+        policy.excludedBundleIDs = ["local.excluded"]
+        raw.items = [[initialType: initialData]]
+        let client = MacPasteboardClient(access: raw)
+        let permission = PasteboardReadPermission()
+        var waited = false
+        client.beforePublicationWaitForTesting = {
+            guard !waited else { return }
+            waited = true
+            #expect(raw.reads.isEmpty)
+            if mode == "addsText" { raw.items[0][SupportedType.string] = companion }
+            if mode == "addsSensitive" { raw.items[0]["org.nspasteboard.ConcealedType"] = Data() }
+            if mode == "addsExcludedSource" { raw.items[0][sourceType] = Data("local.excluded".utf8) }
+            if mode == "revoked" { permission.revoke() }
+        }
+        let outcome = await client.captureAsync(after: 0, policy: policy, only: raw.count, permission: permission)
+        #expect(waited)
+        switch mode {
+        case "addsSensitive":
+            guard case .skipped(.sensitive, _) = outcome else { Issue.record("发布期间新增的敏感标记未生效"); return }
+            #expect(raw.reads.isEmpty)
+        case "addsExcludedSource":
+            guard case .skipped(.excluded, _) = outcome else { Issue.record("发布期间新增的排除来源未生效"); return }
+            #expect(raw.reads == [sourceType])
+        case "revoked":
+            guard case .noChange = outcome else { Issue.record("已撤销正文读取授权"); return }
+            #expect(raw.reads.isEmpty)
+        default:
+            guard case .snapshot(let snapshot) = outcome else { Issue.record("稳定后未取得已声明的正文"); return }
+            let values = try #require(snapshot.payload.items.first?.representations)
+            let expected = mode == "addsText" ? [initialType: initialData, SupportedType.string: companion] : [initialType: initialData]
+            #expect(Dictionary(uniqueKeysWithValues: values.map { ($0.type, $0.data) }) == expected)
+        }
+    }
+
+    @Test func publicationStabilityIsBoundedPerGeneration() {
+        var tracker = PasteboardPublication()
+        let start = ContinuousClock.now
+        let html = [SupportedType.html]
+        let multi = [SupportedType.html, SupportedType.string]
+        #expect(tracker.observe(generation: 4, types: [html], now: start) == .waiting(until: start + .milliseconds(2)))
+        #expect(tracker.observe(generation: 4, types: [multi], now: start + .milliseconds(1)) == .waiting(until: start + .milliseconds(3)))
+        #expect(tracker.observe(generation: 4, types: [Array(multi.reversed())], now: start + .milliseconds(3)) == .ready)
+        #expect(tracker.observe(generation: 4, types: [html], now: start + .milliseconds(10)) == .unstable)
+        #expect(tracker.observe(generation: 5, types: [html], now: start + .milliseconds(11)) == .waiting(until: start + .milliseconds(13)))
+        #expect(tracker.observe(generation: 5, types: [html], now: start + .milliseconds(13)) == .ready)
+    }
+
+    @Test func duplicatePublicationChecksDoNotExtendTheDeadline() {
+        var tracker = PasteboardPublication()
+        let start = ContinuousClock.now
+        let types = [[SupportedType.html, SupportedType.string]]
+        let deadline = start + .milliseconds(2)
+        #expect(tracker.observe(generation: 1, types: types, now: start) == .waiting(until: deadline))
+        #expect(tracker.observe(generation: 1, types: types, now: start + .microseconds(1900)) == .waiting(until: deadline))
+        #expect(tracker.observe(generation: 1, types: types, now: deadline) == .ready)
+    }
+
+    @Test func sameGenerationEmptyGapRestartsStabilityWithoutExtendingBudget() {
+        var tracker = PasteboardPublication()
+        let start = ContinuousClock.now
+        let types = [[SupportedType.html]]
+        #expect(tracker.observe(generation: 1, types: types, now: start) == .waiting(until: start + .milliseconds(2)))
+        #expect(tracker.observeUnpublished(generation: 1, now: start + .milliseconds(1)) == .waiting(until: start + .milliseconds(3)))
+        #expect(tracker.observe(generation: 1, types: types, now: start + .milliseconds(2)) == .waiting(until: start + .milliseconds(4)))
+        #expect(tracker.observe(generation: 1, types: types, now: start + .milliseconds(4)) == .ready)
+        #expect(tracker.observeUnpublished(generation: 1, now: start + .milliseconds(9)) == .waiting(until: start + .milliseconds(10)))
+        #expect(tracker.observe(generation: 1, types: types, now: start + .milliseconds(10)) == .unstable)
+    }
+
+    @Test(arguments: ["stop", "pause", "exclude"])
+    func pendingNativePublicationRespectsRevocation(_ mode: String) async throws {
+        let board = NSPasteboard(name: .init("local.localclip.publication-revocation." + UUID().uuidString))
+        defer { board.releaseGlobally() }
+        let epoch = UUID()
+        let reader = NativePasteboardPreReader(boardName: board.name.rawValue, clock: SystemClock(), inferFrontmost: false) {}
+        defer { reader.invalidate() }
+        let baseline = board.changeCount
+        reader.sync(active: true, epoch: epoch, policy: .init(), allowPreRead: true,
+                    baseline: baseline, ownReceiptCount: nil)
+        let trace = OSAllocatedUnfairLock(initialState: Set<CaptureTrace>())
+        reader.traceForTesting.withLock { callback in
+            callback = { [weak reader] _, phase in
+                let first = trace.withLock { $0.insert(phase).inserted }
+                guard first, phase == .publicationSettling, let reader else { return }
+                if mode == "stop" {
+                    reader.invalidate()
+                } else {
+                    var policy = SettingsSnapshot()
+                    policy.captureEnabled = mode != "pause"
+                    if mode == "exclude" { policy.excludedBundleIDs = ["local.excluded"] }
+                    reader.sync(active: true, epoch: epoch, policy: policy, allowPreRead: policy.captureEnabled,
+                                baseline: baseline, ownReceiptCount: nil)
+                }
+            }
+        }
+        let item = NSPasteboardItem()
+        try #require(item.setString("pending", forType: .string))
+        try #require(item.setString("local.excluded", forType: .init("org.nspasteboard.source")))
+        board.clearContents()
+        try #require(board.writeObjects([item]))
+        _ = await reader.reconcile(readLatest: true, seal: false)
+        if mode == "exclude" {
+            let deadline = ContinuousClock.now + .seconds(1)
+            while !reader.hasEntries, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+        }
+        let stages = trace.withLock { $0 }
+        #expect(stages.contains(.publicationSettling))
+        #expect(!stages.contains(.bodyStarted))
+        if mode == "exclude" {
+            let entry = try #require(reader.firstEntry(matching: epoch))
+            guard case .skipped(.excluded) = entry.body else { Issue.record("等待发布期间未应用新的来源排除规则"); return }
+        } else {
+            #expect(!reader.hasEntries)
+        }
+    }
+
+    /// 正文稍后仍可能用同一计数发布。单次专用任务取消后，保底读必须能重新接手。
+    @Test func sameGenerationPublicationSurvivesCancelledEmptyRetry() async throws {
+        let board = NSPasteboard(name: .init("local.localclip.empty-retry." + UUID().uuidString))
+        defer { board.releaseGlobally() }
+        let epoch = UUID()
+        let reader = NativePasteboardPreReader(boardName: board.name.rawValue, clock: SystemClock(), inferFrontmost: false) {}
+        defer { reader.invalidate() }
+        reader.sync(active: true, epoch: epoch, policy: .init(), allowPreRead: true,
+                    baseline: board.changeCount, ownReceiptCount: nil)
+        board.clearContents()
+        let generation = board.changeCount
+        _ = await reader.reconcile(readLatest: true, seal: false)
+        try #require(await reader.cancelPendingEmptyRetryForTesting(generation: generation))
+        let published = NSPasteboardItem()
+        try #require(published.setString("same-generation", forType: .string))
+        try #require(board.writeObjects([published]))
+        try #require(board.changeCount == generation)
+        let deadline = ContinuousClock.now + .milliseconds(250)
+        while !reader.hasEntries, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        let entry = try #require(reader.firstEntry(matching: epoch))
+        #expect(entry.changeCount == generation)
+        guard case .payload(let payload) = entry.body else { Issue.record("同代发布未完成"); return }
+        #expect(payload.items.first?.representations.first?.data == Data("same-generation".utf8))
+    }
+
+    @Test func sameGenerationItemWithoutTypesDoesNotAdvanceBaseline() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let raw = RawBoard()
+        let store = try HistoryStore(location: root)
+        let capture = CaptureCoordinator(board: MacPasteboardClient(access: raw), store: store, preferChangeEvents: false)
+        defer { capture.stop() }
+        try await capture.start()
+        raw.count += 1
+        raw.items = [[:]]
+        await capture.poll()
+        #expect(raw.reads.isEmpty)
+        raw.items = [[SupportedType.string: Data("type-published-later".utf8)]]
+        await capture.poll()
+        await capture.stopAndDrain()
+        #expect(try await store.search(.init()).items.map(\.preview) == ["type-published-later"])
+    }
+
+    /// 使用独立命名板和后台提供者替身，验证同代来源从暂不可读到稳定，by AI.Coding。
+    @Test(arguments: ["excluded", "allowed", "unavailable", "undeclared", "invalid", "sensitive", "unrestricted"])
+    func workerRetriesSourceBeforeReadingBody(_ mode: String) async throws {
+        let board = NSPasteboard(name: .init("local.localclip.source." + UUID().uuidString))
+        defer { board.releaseGlobally() }
+        let epoch = UUID()
+        let reader = NativePasteboardPreReader(boardName: board.name.rawValue, clock: SystemClock(), inferFrontmost: false) {}
+        defer { reader.invalidate() }
+        var policy = SettingsSnapshot()
+        if mode != "unrestricted" { policy.excludedBundleIDs = ["local.excluded"] }
+        reader.sync(active: true, epoch: epoch, policy: policy, allowPreRead: true,
+                    baseline: board.changeCount, ownReceiptCount: nil)
+        let attempts = OSAllocatedUnfairLock(initialState: 0)
+        let bodyReads = OSAllocatedUnfairLock(initialState: 0)
+        reader.readSourceForTesting.withLock { hook in
+            hook = {
+                let attempt = attempts.withLock { $0 += 1; return $0 }
+                if mode == "invalid" { return Data([0xFF]) }
+                if attempt == 1 || mode == "unavailable" || mode == "unrestricted" { return nil }
+                return Data((mode == "excluded" ? "local.excluded" : "local.allowed").utf8)
+            }
+        }
+        reader.beforeReadingBody.withLock { hook in
+            hook = { bodyReads.withLock { $0 += 1 }; return true }
+        }
+        let item = NSPasteboardItem()
+        try #require(item.setString("copy", forType: .string))
+        if mode != "undeclared" { try #require(item.setString("local.placeholder", forType: .init("org.nspasteboard.source"))) }
+        if mode == "sensitive" { try #require(item.setData(Data(), forType: .init("org.nspasteboard.ConcealedType"))) }
+        board.clearContents()
+        try #require(board.writeObjects([item]))
+        _ = await reader.reconcile(readLatest: true, seal: false)
+        let deadline = ContinuousClock.now + .seconds(2)
+        while !reader.hasEntries && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+        let entry = try #require(reader.firstEntry(matching: epoch))
+        let expectedAttempts = ["excluded": 2, "allowed": 2, "unavailable": 5, "invalid": 1, "unrestricted": 1]
+        #expect(attempts.withLock { $0 } == expectedAttempts[mode, default: 0])
+        switch entry.body {
+        case .skipped(let reason):
+            let reasons: [String: SkipReason] = ["excluded": .excluded, "unavailable": .accessUnavailable, "sensitive": .sensitive]
+            #expect(reasons[mode] == reason)
+            #expect(bodyReads.withLock { $0 } == 0)
+        case .payload(let payload):
+            #expect(["allowed", "undeclared", "invalid", "unrestricted"].contains(mode))
+            #expect(payload.items.first?.representations.first?.data == Data("copy".utf8))
+            #expect(bodyReads.withLock { $0 } == 1)
+            #expect(entry.declaredSource?.bundleID == (mode == "allowed" ? "local.allowed" : nil))
+        }
+        reader.consume(entry)
+        _ = await reader.reconcile(readLatest: true, seal: false)
+        #expect(!reader.hasEntries)
+    }
+
     /// 反复收到相同提示，提供者在第五次尝试才成功。高频对账不能提前耗尽退避次数。
     @Test(.enabled(if: ProcessInfo.processInfo.environment["LOCALCLIP_EVENT_TESTS"] == "1"))
     func workerBackoffSurvivesRepeatedHints() async throws {
@@ -57,6 +284,55 @@ import LocalClipPasteboardEvents
             return reads > failureCount ? Data("delayed-copy".utf8) : nil
         }
         func write(_ payload: ClipboardPayload, fingerprint: String) -> Bool { false }
+    }
+
+    /// 来源声明存在，但值暂不可读取。正文次数单独记账，避免以落库结果代替权限边界，by AI.Coding。
+    @MainActor private final class DelayedSourceAccess: PasteboardAccess {
+        let mode: String
+        var count = 1
+        var sourceReads = 0
+        var bodyReads = 0
+        init(mode: String) { self.mode = mode }
+        var types: [[String]]? {
+            [[SupportedType.string] + (mode == "undeclared" ? [] : ["org.nspasteboard.source"])
+                + (mode == "sensitive" ? ["org.nspasteboard.ConcealedType"] : [])]
+        }
+        func data(item: Int, type: String) -> Data? {
+            guard type == "org.nspasteboard.source" else { bodyReads += 1; return Data("copy".utf8) }
+            sourceReads += 1
+            if mode == "invalid" { return Data([0xFF]) }
+            guard sourceReads > 1, !["unavailable", "unrestricted"].contains(mode) else { return nil }
+            return Data((mode == "excluded" ? "local.excluded" : "local.allowed").utf8)
+        }
+        func write(_ payload: ClipboardPayload, fingerprint: String) -> Bool { false }
+    }
+
+    @Test(arguments: ["excluded", "allowed", "unavailable", "undeclared", "invalid", "sensitive", "unrestricted"], [true, false])
+    func pollingRetriesSourceBeforeReadingBody(_ mode: String, synchronous: Bool) async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try HistoryStore(location: root), access = DelayedSourceAccess(mode: mode)
+        let capture = CaptureCoordinator(board: MacPasteboardClient(access: access), store: store)
+        defer { capture.stop() }
+        var policy = SettingsSnapshot()
+        if mode != "unrestricted" { policy.excludedBundleIDs = ["local.excluded"] }
+        capture.updatePolicy(try await store.updateCaptureSettings(policy))
+        access.count += 1
+        for _ in 0..<8 {
+            if synchronous { capture.tick() } else { await capture.poll() }
+        }
+        await capture.stopAndDrain()
+        let rows = try await store.search(.init()).items
+        let expectedAttempts = ["excluded": 2, "allowed": 2, "unavailable": 5, "invalid": 1, "unrestricted": 1]
+        #expect(access.sourceReads == expectedAttempts[mode, default: 0])
+        let skipped: [String: SkipReason] = ["excluded": .excluded, "unavailable": .accessUnavailable, "sensitive": .sensitive]
+        if let reason = skipped[mode] {
+            #expect(rows.isEmpty && access.bodyReads == 0)
+            #expect(capture.lastIgnored?.0 == reason)
+        } else {
+            #expect(rows.map(\.preview) == ["copy"] && rows.map(\.copyCount) == [1])
+            #expect(access.bodyReads == 1)
+        }
     }
 
     /// 同一代必须重走隐私检查，且持久不可读的提供者不能让采集器无限重试。
@@ -288,6 +564,101 @@ import LocalClipPasteboardEvents
         }
         #expect(raw.reads.count == 1)
     }
+
+    /// 计数不变而项目列表被替换时，不能把新列表的第二种表示拼进已开始读取的正文。
+    @Test(arguments: [false, true])
+    func representationsStayBoundToTheApprovedItems(_ addsSensitiveMarker: Bool) {
+        let types = [SupportedType.html, SupportedType.string].sorted()
+        let first = Dictionary(uniqueKeysWithValues: types.map { ($0, Data("old-\($0)".utf8)) })
+        var replacement = Dictionary(uniqueKeysWithValues: types.map { ($0, Data("new-\($0)".utf8)) })
+        if addsSensitiveMarker { replacement["org.nspasteboard.ConcealedType"] = Data() }
+        var current = [first]
+        var readTypes: [String] = []
+        let outcome = PasteboardBody.readPinnedApproved(types: [types], expectedCount: 10, approvedItems: [first],
+                                                        currentCount: { 10 }, currentItems: { current },
+                                                        itemTypes: { Array($0.keys) }) { item, type in
+            readTypes.append(type)
+            current = [replacement]
+            return item[type]
+        }
+        if addsSensitiveMarker {
+            guard case .failure(.sensitive) = outcome else { Issue.record("更新后的敏感标记未拦截正文"); return }
+            #expect(readTypes == [types[0]])
+        } else {
+            guard case .payload(let payload) = outcome else { Issue.record("最初获准项目的正文未完整读取"); return }
+            #expect(payload.items.first?.representations.map(\.data) == types.compactMap { first[$0] })
+            #expect(readTypes == types)
+        }
+    }
+
+    #if DEBUG
+    /// 排除前台来源时，连声明来源和正文提供者都不能调用。
+    @Test func excludedForegroundPreflightDoesNotRequestSourceOrBody() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        var settings = SettingsSnapshot()
+        settings.pauseWhenExcludedFrontmost = true
+        settings.excludedBundleIDs = ["local.excluded"]
+        let store = try HistoryStore(location: root, initialSettings: settings)
+        let access = DelayedSourceAccess(mode: "allowed")
+        let client = MacPasteboardClient(access: access)
+        client.frontmostBundleIDForTesting = { "local.excluded" }
+        let capture = CaptureCoordinator(board: client, store: store)
+        defer { capture.stop() }
+        try await capture.start()
+        for _ in 0..<30 {
+            access.count += 1
+            await capture.poll()
+            #expect(capture.lastIgnored?.0 == .excluded)
+        }
+        #expect(access.sourceReads == 0)
+        #expect(access.bodyReads == 0)
+        #expect(try await store.search(.init()).items.isEmpty)
+
+        client.frontmostBundleIDForTesting = { "local.allowed" }
+        access.sourceReads = 1 // 提供者已就绪。
+        access.count += 1
+        await capture.poll()
+        await capture.stopAndDrain()
+        #expect(access.sourceReads == 2)
+        #expect(access.bodyReads == 1)
+        #expect(try await store.search(.init()).items.map(\.copyCount) == [1])
+    }
+
+    /// 跨过对账宽限期后才到的新提示不能被当成旧缺失代次。
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["LOCALCLIP_EVENT_TESTS"] == "1"))
+    func fallbackRetainsTheGenerationOriginallyMissingItsHint() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let clock = MutableClock(), raw = RawBoard()
+        let store = try HistoryStore(location: root, clock: clock)
+        let capture = CaptureCoordinator(board: MacPasteboardClient(access: raw, clock: clock),
+                                         store: store, clock: clock, preferChangeEvents: true)
+        defer { capture.stop() }
+        var committed: [Int] = []
+        capture.storedSnapshotForTesting = { snapshot, _ in committed.append(snapshot.changeCount) }
+        try await capture.start()
+        try #require(capture.usesChangeEvents)
+        LCStopPasteboardEvents(capture)
+        raw.user("missing")
+        let missing = raw.count
+        await capture.poll()
+        clock.time.withLock { $0 += 1_000 }
+        raw.user("new-hint")
+        let next = raw.count
+        capture.fallBackToPolling(missing: missing)
+        capture.pasteboardDidChange(genuineHint: false)
+        #expect(capture.eventFallback == .missingHint)
+        capture.pasteboardDidChange()
+        #expect(capture.usesChangeEvents)
+        await capture.poll()
+        await capture.stopAndDrain()
+        let rows = try await store.search(.init()).items
+        #expect(committed == [missing, next])
+        #expect(rows.map(\.preview) == ["new-hint", "missing"])
+    }
+    #endif
+
     /// 每个用例在独立临时目录编译写入工具，所有批次只向指定私有板写入。
     private func buildWriter(in root: URL) throws -> URL {
         let source = try #require(Bundle.module.resourceURL?.appendingPathComponent("PasteboardSoakWriter.m"))
@@ -509,13 +880,9 @@ import LocalClipPasteboardEvents
 
     /// 暂停恰好到期，但采集器还没有运行下一轮检查。保存无关设置不能带回私密内容。
     @Test func preferencesAtPauseExpiryDoNotBackfill() async throws {
-        final class Clock: ClipClock, Sendable {
-            let time = OSAllocatedUnfairLock<Instant>(initialState: SystemClock().now())
-            func now() -> Instant { time.withLock { $0 } }
-        }
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
-        let store = try HistoryStore(location: root), raw = RawBoard(), clock = Clock()
+        let store = try HistoryStore(location: root), raw = RawBoard(), clock = MutableClock()
         let capture = CaptureCoordinator(board: MacPasteboardClient(access: raw, clock: clock), store: store, clock: clock)
         defer { capture.stop() }
         var settings = capture.policy

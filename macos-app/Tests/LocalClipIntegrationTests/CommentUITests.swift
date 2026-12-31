@@ -256,8 +256,7 @@ import LocalClipCore
         _ = bridge.handle(try event(.leftMouseDown)); _ = bridge.handle(try event(.leftMouseUp))
         #expect(model.selectedID == second)
     }
-    /// 现状固定（dea4d44 实测）：搜索框编辑时⌘C被底栏复制按钮快捷键接管，复制所选记录。
-    /// 按钮移除后窗口快捷键不再截获，键盘监听显式保留同一结果；输入法组合与无选择时仍归文字，by AI.Coding。
+    /// 文字选区、组字和查询切换都保留原生⌘C，只有结果稳定且无文字选区才复制历史。
     @Test func searchCommandCopyOwnership() async throws {
         _ = NSApplication.shared
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -280,12 +279,27 @@ import LocalClipCore
         let before = raw.count
         let copy = try #require(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command, timestamp: 0,
             windowNumber: window.windowNumber, context: nil, characters: "c", charactersIgnoringModifiers: "c", isARepeat: false, keyCode: 8))
+        editor.string = "copy"
+        editor.setSelectedRange(NSRange(location: 1, length: 2))
+        #expect(!AppDelegate.copiesRecordFromSearch(copy, responder: editor, model: model))
+        #expect(raw.count == before)
+        editor.setSelectedRange(NSRange(location: 1, length: 0))
         #expect(!window.performKeyEquivalent(with: copy)); #expect(raw.count == before)
         #expect(AppDelegate.copiesRecordFromSearch(copy, responder: editor, model: model))
         try await wait { raw.count != before && model.message == "已复制" }
         editor.setMarkedText("拼", selectedRange: .init(location: 1, length: 0), replacementRange: .init(location: NSNotFound, length: 0))
         #expect(!AppDelegate.copiesRecordFromSearch(copy, responder: editor, model: model))
         editor.unmarkText()
+        let after = raw.count
+        model.query = "switching"
+        model.searchChanged()
+        #expect(!model.canActOnResults)
+        editor.string = "switching"
+        for selectionLength in [0, 2] {
+            editor.setSelectedRange(NSRange(location: 1, length: selectionLength))
+            #expect(!AppDelegate.copiesRecordFromSearch(copy, responder: editor, model: model))
+        }
+        #expect(raw.count == after)
         // 结果区⌘C沿用键盘监听原有分支，不经过此搜索专用路径。
         #expect(!AppDelegate.copiesRecordFromSearch(copy, responder: window, model: model))
         model.select(nil); #expect(!AppDelegate.copiesRecordFromSearch(copy, responder: editor, model: model))
@@ -307,9 +321,11 @@ import LocalClipCore
         #expect(model.historyFocus == .search)
         #expect(model.statusEntry(queryEmpty: true) == nil)
         #expect(model.statusEntry(queryEmpty: false) == .init(level: .hint, text: "↩ 进入结果"))
+        #expect(model.shortReturnHint == "↩ 进入结果")
         try #require(window.makeFirstResponder(window))
         #expect(model.historyFocus == .results)
         #expect(model.statusEntry(queryEmpty: true)?.text.hasPrefix(model.settings.defaultAction == .directPaste ? "↩ 粘贴到 " : "↩ 复制") == true)
+        #expect(model.shortReturnHint == "↩ " + model.settings.defaultAction.historyOutputVerb)
         #expect(!window.isVisible)
     }
     /// 结果区键入转入搜索：仅无⌘⌃⌥的可打印字符；Space、Return、Delete、Tab、Esc、方向、功能与控制字符保留原含义，by AI.Coding。

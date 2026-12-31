@@ -3,6 +3,78 @@ import Testing
 @testable import LocalClipCore
 
 struct LongTextRecoveryTests {
+    /// 检索只登记读到的坏行。后台以小批修复，命中顺序和历史修订不变。
+    @Test func queryQueuesOnlyObservedDamagedSketchesForRepair() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let clock = TestClock(), store = try HistoryStore(location: root, clock: clock)
+        let start = clock.now(), filler = String(repeating: "x", count: 70_000)
+        let older = insertedID(try await store.ingest(fixture(filler + " needle alpha"), at: start))
+        clock.advance(1)
+        let newer = insertedID(try await store.ingest(fixture(filler + " needle bravo"), at: clock.now()))
+        clock.advance(1)
+        let outsideQuery = insertedID(try await store.ingest(fixture(filler + " needle charlie"), at: clock.now()))
+        #expect(try await store.rebuildSearchIndex() == 0)
+        let db = try SQLiteConnection(root.appendingPathComponent("History/history.sqlite"))
+        try db.run("UPDATE long_text_index SET sketch=zeroblob(length(sketch))")
+        func damagedRows() throws -> [String] {
+            try db.rows("SELECT clipID FROM long_text_index WHERE sketch=zeroblob(length(sketch))").map { $0.text("clipID") }
+        }
+        #expect(try damagedRows().count == 3)
+
+        let request = SearchRequest("needle", until: start + 2)
+        let before = try await store.search(request)
+        #expect(before.items.map(\.id) == [newer, older])
+        #expect(await store.longTextRepairPending)
+        #expect(try damagedRows().count == 3)
+        #expect(try await store.rebuildSearchIndex(limit: 1) == 1)
+        #expect(try damagedRows().count == 2)
+        #expect(try await store.rebuildSearchIndex(limit: 1) == 1)
+        #expect(try await store.rebuildSearchIndex(limit: 1) == 0)
+        #expect(try damagedRows() == [outsideQuery])
+        let after = try await store.search(request)
+        #expect(after.items == before.items)
+        #expect(after.revision == before.revision)
+        try db.close()
+    }
+
+    /// 配额不足时保留回退和待修身份，后续成功写入有空间时再继续。
+    @Test func damagedSketchWaitsForSpaceWithoutRegisteringAgainOnSearch() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let clock = TestClock()
+        var settings = SettingsSnapshot()
+        settings.quotaBytes = 4 * MiB
+        let store = try HistoryStore(location: root, clock: clock, initialSettings: settings)
+        let text = String(repeating: "x", count: 70_000) + " needle"
+        let id = insertedID(try await store.ingest(fixture(text), at: clock.now()))
+        let db = try SQLiteConnection(root.appendingPathComponent("History/history.sqlite"))
+        try db.run("UPDATE long_text_index SET sketch=zeroblob(length(sketch)) WHERE clipID=?", [.text(id)])
+        let exports = root.appendingPathComponent("Exports")
+        try FileManager.default.createDirectory(at: exports, withIntermediateDirectories: true)
+        let filler = exports.appendingPathComponent("filler")
+        try Data().write(to: filler)
+        let handle = try FileHandle(forWritingTo: filler)
+        defer { try? handle.close() }
+        try handle.truncate(atOffset: UInt64(settings.quotaBytes))
+
+        #expect(try await store.search(.init("needle")).items.map(\.id) == [id])
+        #expect(try await store.rebuildSearchIndex() == 0)
+        #expect(await store.longTextWaitingForSpace)
+        #expect(try await store.search(.init("eedle")).items.map(\.id) == [id])
+        #expect(!(await store.longTextRepairPending))
+        #expect(try !LongTextIndex.hasValidSketch(db, id: id))
+
+        try handle.truncate(atOffset: 0)
+        try await store.renameClip(id: id, title: "空间已恢复")
+        let revision = try await store.metadata(id: id, at: clock.now()).revision
+        #expect(await store.longTextRepairPending)
+        #expect(try await store.rebuildSearchIndex() == 1)
+        #expect(try LongTextIndex.hasValidSketch(db, id: id))
+        #expect(try await store.metadata(id: id, at: clock.now()).revision == revision)
+        try db.close()
+    }
+
     @Test func damagedOrReplacedIndexNeverHidesMatches() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

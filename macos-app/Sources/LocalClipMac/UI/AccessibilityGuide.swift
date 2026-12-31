@@ -287,9 +287,9 @@ struct AccessibilityGuideView: View {
                     .accessibilityHidden(true)
             }
             VStack(alignment: .leading, spacing: 3) {
-                Text(state.step == .drag ? "拖入 LocalClip 并打开开关" : state.step == .done ? "辅助功能已开启" : "允许 LocalClip 直接粘贴")
+                Text(state.step == .drag ? "在辅助功能中开启 LocalClip" : state.step == .done ? "辅助功能已开启" : "允许 LocalClip 直接粘贴")
                     .font(.headline)
-                Text(state.step == .drag ? "已在列表中，直接打开开关即可。" : state.step == .done ? "现在可以直接粘贴到其他应用。" : "开启辅助功能，可直接粘贴到其他应用。\n暂不开启，也可复制后按 ⌘V 粘贴。")
+                Text(state.step == .drag ? "如果列表中已有 LocalClip，请打开开关。如果找不到，先拖入下方图标，再打开开关。" : state.step == .done ? "现在可以直接粘贴到其他应用。" : "开启辅助功能，可直接粘贴到其他应用。\n暂不开启，也可复制后按 ⌘V 粘贴。")
                     .font(state.step == .intro ? .callout : .caption).foregroundStyle(.secondary)
             }.fixedSize(horizontal: false, vertical: true)
         }
@@ -316,7 +316,7 @@ struct AccessibilityGuideView: View {
                 .background(Color(nsColor: .controlBackgroundColor).opacity(0.7), in: RoundedRectangle(cornerRadius: 8))
                 // 整行仍为真实应用文件的拖拽源，不牺牲鼠标可操作区域。
                 .overlay(AppIconDragSource())
-                .help("将 LocalClip 拖入系统设置的辅助功能列表，再打开开关")
+                .help("列表中找不到 LocalClip 时，将此图标拖入辅助功能列表，再打开开关")
             if state.waitedLong {
                 Text("开关已打开但仍未生效？可移除列表中的旧 LocalClip，再拖入当前应用并开启。")
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
@@ -353,7 +353,7 @@ struct AppIconDragSource: NSViewRepresentable {
             super.init(frame: .zero)
             setAccessibilityElement(true)
             setAccessibilityRole(.image)
-            setAccessibilityLabel("LocalClip 应用，拖到辅助功能列表")
+            setAccessibilityLabel("LocalClip 应用，列表中找不到时可拖入")
         }
         required init?(coder: NSCoder) { nil }
         override var mouseDownCanMoveWindow: Bool { false }

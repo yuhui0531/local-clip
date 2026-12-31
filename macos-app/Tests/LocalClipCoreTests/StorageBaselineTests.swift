@@ -17,7 +17,7 @@ struct StorageBaselineTests {
         let id = insertedID(try await store.ingest(image, at: now))
         try #require(!id.isEmpty)
         try await measureQueue("duplicate-50MiB", store: store) { store in
-            let result = try store.ingest(.init(payload: image.payload), at: image.capturedAt)
+            let result = try await store.ingest(.init(payload: image.payload), at: image.capturedAt)
             #expect(result == .deduplicated(id))
         }
 
@@ -25,7 +25,7 @@ struct StorageBaselineTests {
         let file = ClipboardSnapshot(payload: .init([.init([.init(SupportedType.fileURL, Data(source.absoluteString.utf8))])]))
         try Data(repeating: 171, count: Int(50 * MiB) - 4096).write(to: source)
         try await measureQueue("file-copy-50MiB", store: store) { store in
-            let fileID = insertedID(try store.ingest(file, at: file.capturedAt))
+            let fileID = insertedID(try await store.ingest(file, at: file.capturedAt))
             try #require(!fileID.isEmpty)
         }
         let check = try SQLiteConnection(database, readonly: true)
@@ -311,14 +311,14 @@ struct StorageBaselineTests {
 
     // 重操作先进入 actor；发出信号后到操作结束之间没有挂起点，by AI.Coding。
     private func run(_ store: isolated HistoryStore, entered: AsyncStream<Void>.Continuation,
-                     operation: @Sendable (isolated HistoryStore) throws -> Void) throws {
+                     operation: @Sendable (isolated HistoryStore) async throws -> Void) async throws {
         entered.yield()
         entered.finish()
-        try operation(store)
+        try await operation(store)
     }
 
     private func measureQueue(_ label: String, store: HistoryStore,
-                              operation: @escaping @Sendable (isolated HistoryStore) throws -> Void) async throws {
+                              operation: @escaping @Sendable (isolated HistoryStore) async throws -> Void) async throws {
         let (entered, signal) = AsyncStream<Void>.makeStream()
         async let heavy: Void = run(store, entered: signal, operation: operation)
         for await _ in entered {

@@ -247,7 +247,7 @@ import Testing
         try await store.updateText(id: id, text: "not displayed", expectedFingerprint: previous.fingerprint)
         controller.confirmPaste()
         try await wait { result != nil }
-        #expect(result == .failed(PasteCoordinator.changedContentReason))
+        #expect(result == .failed("内容已修改，请重新选择"))
         #expect(board.changeCount == 0)
     }
 
@@ -459,12 +459,13 @@ import Testing
     }
 
     /// 点选当前高亮项不会取消高亮且能获得编号，再点移除后后续序号前移，by AI.Coding。
-    @Test func pickingHighlightedItemPreservesHighlightAndRenumbersOnRemoval() async throws {
+    @Test(arguments: [false, true]) func pickingHighlightedItemPreservesHighlightAndRenumbersOnRemoval(_ hidden: Bool) async throws {
         _ = NSApplication.shared
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let (store, recentIDs) = try await makeStoreWithItems(count: 4, root: root)
-        let settings = try await store.settings()
+        var settings = try await store.settings(); settings.hideContents = hidden
+        settings = try await store.updateCaptureSettings(settings)
 
         var pastedBatches: [[ClipID]] = []
         let controller = QuickSwitcherController(
@@ -487,6 +488,12 @@ import Testing
         // 高亮在第 1 项，此时未点选
         #expect(controller.selectedID == recentIDs[0])
         #expect(controller.pickedSelection.isEmpty)
+        for confirmOnRelease in [false, true] {
+            let hint = QuickSwitcherView.footerHint(pickedCount: 0, snapshot: controller.items, selected: controller.selectedID,
+                                                    confirmOnRelease: confirmOnRelease, hidden: hidden, previewID: nil)
+            #expect(hint.contains("空格预览") == !hidden)
+            #expect(hint.contains(confirmOnRelease ? "松开粘贴" : "↩ 粘贴"))
+        }
 
         // ⌘ 点选当前高亮项：不取消高亮，且获得编号 1
         controller.choose(recentIDs[0], modifiers: .command)
@@ -503,6 +510,10 @@ import Testing
         controller.choose(recentIDs[0], modifiers: .command)
         #expect(controller.selectedID == recentIDs[0])
         #expect(controller.pickedSelection == [recentIDs[2], recentIDs[1]])
+        #expect(QuickSwitcherView.rowAccessibilityValue(highlighted: true, pickOrder: nil) == "当前浏览")
+        for (index, id) in controller.pickedSelection.enumerated() {
+            #expect(QuickSwitcherView.rowAccessibilityValue(highlighted: controller.selectedID == id, pickOrder: index + 1) == "输出第 \(index + 1) 项")
+        }
 
         #expect(controller.handleFlagsChanged([]))
         try await wait { pastedBatches.count == 1 }

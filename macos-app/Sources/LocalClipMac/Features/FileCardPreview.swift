@@ -9,9 +9,14 @@ enum FileCardPreview: Sendable {
     case image(Data), text(String), unavailable
 
     /// 文件预览失败时先尝试原文件副本，再用同一个剪贴板项携带的图片生成缩略图。
-    static func fallback(item: PasteboardItemValue?, savedCopy: URL?) async -> Self {
-        if let savedCopy {
-            switch await render(fileAt: savedCopy) {
+    static func fallback(item: PasteboardItemValue?, savedCopy: ClipExportAccess?) async -> Self {
+        if let savedCopy, let url = item?.fileURL, !Task.isCancelled,
+           let bytes = await Task.detached(priority: .utility, operation: { try? savedCopy.savedFileData(index: 0) }).value {
+            let preview = await render(savedData: bytes, originalURL: url)
+            // Quick Look 可能在历史被删除、过期或重新采集后才完成。
+            guard !Task.isCancelled,
+                  await Task.detached(priority: .utility, operation: { (try? savedCopy.checkValid()) != nil }).value else { return .unavailable }
+            switch preview {
             case .unavailable: break
             case let preview: return preview
             }
@@ -39,16 +44,51 @@ enum FileCardPreview: Sendable {
         return await document(url)
     }
 
+    /// 已校验副本优先在内存中预览；仅文档缩略图需要系统可读的临时 URL。
+    static func render(savedData data: Data, originalURL: URL, previewRoot: URL = PreviewDocumentLease.defaultRoot,
+                       document: @Sendable (URL) async -> Self = leasedDocumentPreview) async -> Self {
+        guard !Task.isCancelled else { return .unavailable }
+        let worker = Task.detached(priority: .utility) {
+            let preview = localPreview(path: originalURL.path, image: { ThumbnailRenderer.render(data) }, pdf: {
+                CGDataProvider(data: data as CFData).flatMap { CGPDFDocument($0) }
+            }, text: { TextFilePreview.decode(data) })
+            if case .text = preview, originalURL.pathExtension.lowercased() == "svg" { return (preview, true) }
+            return (preview, preview == nil)
+        }
+        let (local, needsDocument) = await withTaskCancellationHandler { await worker.value } onCancel: { worker.cancel() }
+        guard !Task.isCancelled else { return .unavailable }
+        if needsDocument {
+            let preview = await renderDocument(data, name: originalURL.lastPathComponent, root: previewRoot, document: document)
+            guard !Task.isCancelled else { return .unavailable }
+            if case .image = preview { return preview }
+        }
+        return local ?? .unavailable
+    }
+
+    /// 临时文件在缩略图生成或取消后立即收尾，异常中断由下次启动补偿。
+    private static func renderDocument(_ data: Data, name: String, root: URL, document: @Sendable (URL) async -> Self) async -> Self {
+        guard !Task.isCancelled, let lease = PreviewDocumentLease.create(data, name: name, at: root) else { return .unavailable }
+        defer { lease.release() }
+        guard !Task.isCancelled else { return .unavailable }
+        return await document(lease.url)
+    }
+
     /// 只读原件；40MP限制不能通过文档回退绕过，PDF即使全为ASCII也应展示页面。
     private static func localPreview(_ url: URL) -> Self? {
         guard FileReferencePreviewVersion.read([url]) != nil else { return .unavailable }
-        switch ThumbnailRenderer.render(fileAt: url) {
+        return localPreview(path: url.path, image: { ThumbnailRenderer.render(fileAt: url) },
+                            pdf: { CGPDFDocument(url as CFURL) }, text: { TextFilePreview.read(url) })
+    }
+
+    /// 原件与内存副本共享图片限制、PDF 绘制和纯文本判断。
+    private static func localPreview(path: String, image: () -> ThumbnailResult, pdf: () -> CGPDFDocument?, text: () -> String?) -> Self? {
+        switch image() {
         case .image(let data): return .image(data)
         case .tooManyPixels: return .unavailable
         case .unavailable: break
         }
         // CoreGraphics按内容识别PDF，包含没有后缀的文件，输出有界首页缩略图。
-        if let document = CGPDFDocument(url as CFURL) {
+        if let document = pdf() {
             // 锁定或无首页的 PDF 不作为文本显示，也不生成空白成功预览。
             guard document.isUnlocked, let page = document.page(at: 1) else { return .unavailable }
             let bounds = page.getBoxRect(.cropBox)
@@ -62,14 +102,31 @@ enum FileCardPreview: Sendable {
             context.drawPDFPage(page)
             return context.makeImage().flatMap(png).map(Self.image) ?? .unavailable
         }
-        if TextFilePreview.isCandidate(url.path), let text = TextFilePreview.read(url) { return .text(text) }
+        if TextFilePreview.isCandidate(path), let text = text() { return .text(text) }
         return nil
     }
 
     /// Office、RTF等常见文档使用系统提供的内容缩略图；不把通用文件图标当成预览。
     private static func documentPreview(_ url: URL) async -> Self {
+        await documentPreview(url, leaseTimeout: nil)
+    }
+
+    /// 系统缩略图一直没有回复时也释放历史副本的临时文件。
+    private static func leasedDocumentPreview(_ url: URL) async -> Self {
+        await documentPreview(url, leaseTimeout: .seconds(30))
+    }
+
+    private static func documentPreview(_ url: URL, leaseTimeout: Duration?) async -> Self {
         let request = ThumbnailRequest(value: QLThumbnailGenerator.Request(fileAt: url, size: CGSize(width: 800, height: 800), scale: 1, representationTypes: .thumbnail))
         let completion = PreviewCompletion()
+        let expiry = leaseTimeout.map { timeout in
+            Task {
+                do { try await Task.sleep(for: timeout) } catch { return }
+                completion.cancel()
+                QLThumbnailGenerator.shared.cancel(request.value)
+            }
+        }
+        defer { expiry?.cancel() }
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
                 guard completion.install(continuation) else { return }

@@ -123,6 +123,7 @@ final class NativePasteboardPreReader: @unchecked Sendable {
         var unhintedGeneration: Int?
         var deliveryVerified = false
         var unavailable = PasteboardReadRetries()
+        var publication = PasteboardPublication()
         var fifo = PreReadBuffer()
         var mainWakePending = false
         var emptyRetryCount: Int?
@@ -134,6 +135,7 @@ final class NativePasteboardPreReader: @unchecked Sendable {
     private var sealed = false
     private var deferredGeneration: Int?
     private var waitingForSpace = false
+    private var pendingPublication: Int?
     // 只在串行队列上调度。空闲时仅读计数，短时加密仅由实际的新世代触发。
     private var recoveryTimer: DispatchSourceTimer?
     private var monitoringStarted = ContinuousClock.now
@@ -153,18 +155,29 @@ final class NativePasteboardPreReader: @unchecked Sendable {
     func beginTermination() {
         queue.async { [self] in
             acceptingHints = false
+            let previousPublication = pendingPublication
             cancelRecovery()
+            // 已在退出前收到提示的这代仍需完成。之后的新代只能由退出对账显式读取。
+            if let previousPublication {
+                readOnWorkerQueue(systemHint: false, only: previousPublication)
+            }
         }
     }
 
     /// 等串行读取和已经封存的正文就绪，主线程可在此期间继续处理界面。
-    func reconcile(readLatest: Bool, seal: Bool) async -> ReadStatus {
+    func reconcile(readLatest: Bool, seal: Bool, waitForPublication: Bool = true) async -> ReadStatus {
         await withCheckedContinuation { reply in
             queue.async { [self] in
                 if readLatest && !sealed { readOnWorkerQueue(systemHint: false) }
                 if !readLatest { waitingForSpace = false }
                 if seal && !waitingForSpace { sealed = true; cancelRecovery() }
-                reply.resume(returning: ReadStatus(fallback: deferredGeneration, needsSpace: waitingForSpace))
+                if waitForPublication && pendingPublication != nil && !sealed {
+                    queue.asyncAfter(deadline: .now() + .milliseconds(10)) { [self] in
+                        reply.resume(returning: ReadStatus(fallback: deferredGeneration, needsSpace: waitingForSpace))
+                    }
+                } else {
+                    reply.resume(returning: ReadStatus(fallback: deferredGeneration, needsSpace: waitingForSpace))
+                }
             }
         }
     }
@@ -174,6 +187,7 @@ final class NativePasteboardPreReader: @unchecked Sendable {
         case invalidated
         case changedDuringRead
         case empty(Int)
+        case publishing(Int, until: ContinuousClock.Instant)
         case deferToMain(Int)
         case entry(PreReadEntry)
     }
@@ -218,6 +232,7 @@ final class NativePasteboardPreReader: @unchecked Sendable {
                 state.blockedGeneration = nil
                 state.unhintedGeneration = nil
                 state.unavailable = PasteboardReadRetries()
+                state.publication = PasteboardPublication()
             }
             state.active = active
             state.epoch = epoch
@@ -296,6 +311,23 @@ final class NativePasteboardPreReader: @unchecked Sendable {
     #if DEBUG
     /// 专项测试可以阻塞或返回 false，模拟外部提供者尚未归还正文。
     let beforeReadingBody = OSAllocatedUnfairLock<(@Sendable () -> Bool)?>(initialState: nil)
+    let readSourceForTesting = OSAllocatedUnfairLock<(@Sendable () -> Data?)?>(initialState: nil)
+    let traceForTesting = OSAllocatedUnfairLock<(@Sendable (Int, CaptureTrace) -> Void)?>(initialState: nil)
+    let afterRecoverySampleForTesting = OSAllocatedUnfairLock<(@Sendable (ContinuousClock.Instant) -> Void)?>(initialState: nil)
+    var verifiedDeliveryForTesting: Bool { lock.withLock { $0.deliveryVerified } }
+
+    func cancelPendingEmptyRetryForTesting(generation: Int) async -> Bool {
+        await withCheckedContinuation { reply in
+            queue.async { [self] in
+                let scheduled = lock.withLock { $0.emptyRetryCount == generation } && retryWork != nil && pendingUnavailable == nil
+                if scheduled {
+                    retryWork?.cancel()
+                    retryWork = nil
+                }
+                reply.resume(returning: scheduled)
+            }
+        }
+    }
 
     func bufferForTesting(_ snapshots: [ClipboardSnapshot]) {
         lock.withLock { state in
@@ -354,10 +386,10 @@ final class NativePasteboardPreReader: @unchecked Sendable {
         let delay: Int
         if age < .milliseconds(48) { delay = 5 }
         else if age < .milliseconds(200) { delay = 15 }
-        // 注册成功不等于能收到通知。启动和恢复时先保护首批写入，仅在实际变化与提示吻合后放宽。
-        else if lock.withLock({ $0.deliveryVerified }) { delay = 80 }
-        else { delay = monitoringStarted.duration(to: now) < .milliseconds(500) ? 8 : 24 }
-        recoveryTimer?.schedule(deadline: .now() + .milliseconds(delay), leeway: .milliseconds(delay == 80 ? 5 : 1))
+        // 注册成功不等于能收到通知。确认前保护启动首批写入；确认后仍要覆盖首次静默失效。
+        else if !lock.withLock({ $0.deliveryVerified }) && monitoringStarted.duration(to: now) < .milliseconds(500) { delay = 8 }
+        else { delay = 24 }
+        recoveryTimer?.schedule(deadline: .now() + .milliseconds(delay), leeway: .milliseconds(1))
     }
 
     /// 定时核对只弥补系统提示空洞。没有变化时不打开项目、不发主线程任务。
@@ -365,9 +397,16 @@ final class NativePasteboardPreReader: @unchecked Sendable {
         guard acceptingHints, !sealed, lock.withLock({ $0.active && $0.allowPreRead })
         else { cancelRecovery(); return }
         let count = NSPasteboard(name: .init(boardName)).changeCount
+        #if DEBUG
+        afterRecoverySampleForTesting.withLock { $0 }?(.now)
+        #endif
+        let hasScheduledRetry = retryWork != nil
         let unread = lock.withLock { state in
-            count != state.baseline && count != state.lastProcessedCount && count != state.blockedGeneration
-                && count != state.ownReceiptCount && count != state.emptyRetryCount
+            guard count != state.baseline, count != state.lastProcessedCount,
+                  count != state.blockedGeneration, count != state.ownReceiptCount else { return false }
+            guard count == state.emptyRetryCount, let started = state.emptyRetryStarted else { return true }
+            // 若专用任务已取消，保底仍可核对这一代。持续空板到达上限后停止补读。
+            return !hasScheduledRetry && started.duration(to: .now) < .seconds(1)
         }
         if unread { handleEventOnWorkerQueue(systemHint: false) }
         armRecoveryTimer()
@@ -380,6 +419,7 @@ final class NativePasteboardPreReader: @unchecked Sendable {
         retryWork?.cancel()
         retryWork = nil
         pendingUnavailable = nil
+        pendingPublication = nil
     }
 
     func markMainWakeHandled() {
@@ -394,9 +434,10 @@ final class NativePasteboardPreReader: @unchecked Sendable {
     }
 
     /// 只在串行队列调用。退出收尾不再追逐持续到达的新世代。
-    private func readOnWorkerQueue(systemHint: Bool) {
+    private func readOnWorkerQueue(systemHint: Bool, only expected: Int? = nil) {
         guard !sealed else { return }
         waitingForSpace = false
+        pendingPublication = nil
         dispatchPrecondition(condition: .onQueue(queue))
 
         let board = NSPasteboard(name: .init(boardName))
@@ -404,6 +445,7 @@ final class NativePasteboardPreReader: @unchecked Sendable {
 
         while processedInWave < (acceptingHints ? PreReadBuffer.limit : 1) {
             let currentCount = board.changeCount
+            if let expected, currentCount != expected { return }
             let observedHint = systemHint && processedInWave == 0
             let snapshot = lock.withLock { state in
                 if state.active && observedHint {
@@ -458,12 +500,15 @@ final class NativePasteboardPreReader: @unchecked Sendable {
             }
 
             guard snapshot.canRead else {
+                #if DEBUG
+                traceForTesting.withLock { $0 }?(currentCount, .queueUnavailable)
+                #endif
                 waitingForSpace = true
                 scheduleMainWake()
                 return
             }
 
-            switch readOneGeneration(board: board, epoch: snapshot.epoch, readSession: snapshot.readSession) {
+            switch readOneGeneration(board: board, epoch: snapshot.epoch, readSession: snapshot.readSession, only: expected) {
             case .noChange, .invalidated:
                 return
             case .changedDuringRead:
@@ -480,9 +525,31 @@ final class NativePasteboardPreReader: @unchecked Sendable {
                 scheduleMainWake()
                 return
             case .empty(let count):
+                #if DEBUG
+                traceForTesting.withLock { $0 }?(count, .emptyPublication)
+                #endif
                 scheduleEmptyRetry(for: count, epoch: snapshot.epoch)
                 return
+            case .publishing(let count, let deadline):
+                #if DEBUG
+                traceForTesting.withLock { $0 }?(count, .publicationSettling)
+                #endif
+                pendingPublication = count
+                let dispatchNow = DispatchTime.now()
+                let remaining = max(.zero, ContinuousClock.now.duration(to: deadline)).components
+                let nanoseconds = Int(remaining.seconds * 1_000_000_000 + remaining.attoseconds / 1_000_000_000)
+                scheduleRetry(at: dispatchNow + .nanoseconds(nanoseconds))
+                return
             case .entry(let entry):
+                #if DEBUG
+                switch entry.body {
+                case .payload:
+                    traceForTesting.withLock { $0 }?(entry.changeCount, .bodyRead)
+                case .skipped(.accessUnavailable):
+                    traceForTesting.withLock { $0 }?(entry.changeCount, .temporarilyUnavailable)
+                case .skipped: break
+                }
+                #endif
                 if case .skipped(.accessUnavailable) = entry.body, acceptingHints, PasteboardReadRetries.permitted(on: board),
                    let delay = lock.withLock({ state -> DispatchTimeInterval? in
                        guard state.readSession == snapshot.readSession else { return nil }
@@ -510,7 +577,13 @@ final class NativePasteboardPreReader: @unchecked Sendable {
                     return true
                 }
                 scheduleMainWake()
-                guard stored else { waitingForSpace = true; return }
+                guard stored else {
+                    #if DEBUG
+                    traceForTesting.withLock { $0 }?(entry.changeCount, .queueUnavailable)
+                    #endif
+                    waitingForSpace = true
+                    return
+                }
                 lastActivity = .now
                 armRecoveryTimer()
                 processedInWave += 1
@@ -520,7 +593,7 @@ final class NativePasteboardPreReader: @unchecked Sendable {
     }
 
     /// 读取每一代时按最新会话复核来源和类型，并在正文 IPC 前登记删除凭据。
-    private func readOneGeneration(board: NSPasteboard, epoch: UUID, readSession: UInt64) -> WorkerReadResult {
+    private func readOneGeneration(board: NSPasteboard, epoch: UUID, readSession: UInt64, only expected: Int?) -> WorkerReadResult {
         for _ in 0..<3 {
             let control = lock.withLock { state in
                 (
@@ -543,9 +616,13 @@ final class NativePasteboardPreReader: @unchecked Sendable {
             }
 
             let before = board.changeCount
+            if let expected, before != expected { return .noChange }
             guard before != control.baseline && before != control.lastProcessedCount else {
                 return .noChange
             }
+            #if DEBUG
+            traceForTesting.withLock { $0 }?(before, .observed)
+            #endif
             if let ownCount = control.ownReceiptCount, before == ownCount {
                 return .deferToMain(before)
             }
@@ -555,8 +632,19 @@ final class NativePasteboardPreReader: @unchecked Sendable {
                 return .entry(.init(epoch: epoch, changeCount: before, capturedAt: now, body: .skipped(.accessUnavailable)))
             }
             let actualTypes = items.map { $0.types.map(\.rawValue) }
-            guard board.changeCount == before else { continue }
-            guard !actualTypes.isEmpty else { return .empty(before) }
+            guard board.changeCount == before else {
+                #if DEBUG
+                traceForTesting.withLock { $0 }?(before, .generationChanged)
+                #endif
+                continue
+            }
+            guard !actualTypes.isEmpty, !actualTypes.contains(where: \.isEmpty) else {
+                lock.withLock { state in
+                    guard state.active, state.allowPreRead, state.readSession == readSession else { return }
+                    _ = state.publication.observeUnpublished(generation: before)
+                }
+                return .empty(before)
+            }
 
             // 检测到本应用自写标记时不在后台读正文，交主线程核销收据，避免触发 PNG->TIFF 延迟生成。
             if actualTypes.contains(where: { $0.contains(NativePasteboardAccess.ownType) }) {
@@ -578,19 +666,37 @@ final class NativePasteboardPreReader: @unchecked Sendable {
                                     body: .skipped(.tooLarge)))
             }
 
-            // 3. 仅读取协作来源标记，再执行来源排除判定（仍零正文读取）。
-            var sources: [String] = []
-            for (index, list) in actualTypes.enumerated() where list.contains("org.nspasteboard.source") {
-                guard isStillValid(readSession: readSession, at: clock.now()) else { return .invalidated }
-                guard board.changeCount == before else { break }
-                let data = items[index].data(forType: .init("org.nspasteboard.source"))
-                guard board.changeCount == before else { break }
-                guard let declaration = PasteboardBody.sourceDeclaration(data) else {
-                    return .entry(.init(epoch: epoch, changeCount: before, capturedAt: clock.now(), body: .skipped(.tooLarge)))
+            // 退出屏障仍对当前代做最后一次完整核验；活跃监听通过异步短补读确认声明已稳定。
+            if acceptingHints {
+                let publication = lock.withLock { state -> PasteboardPublication.Decision? in
+                    guard state.active, state.allowPreRead, state.readSession == readSession else { return nil }
+                    return state.publication.observe(generation: before, types: actualTypes)
                 }
-                sources.append(declaration)
+                guard let publication else { return .invalidated }
+                switch publication {
+                case .ready: break
+                case .waiting(let deadline): return .publishing(before, until: deadline)
+                // 超时后交回普通通知和保底检查。不能靠唤醒主线程立即发起下一轮稳定等待。
+                case .unstable: return .noChange
+                }
             }
+
+            // 3. 仅读取协作来源标记，再执行来源排除判定（仍零正文读取）。
+            let declarations = PasteboardBody.sourceDeclarations(types: actualTypes, hasExclusions: !control.policy.excludedBundleIDs.isEmpty) { index, type in
+                guard isStillValid(readSession: readSession, at: clock.now()), board.changeCount == before else { return nil }
+                #if DEBUG
+                if let source = readSourceForTesting.withLock({ $0 }) { return source() }
+                #endif
+                return items[index].data(forType: .init(type))
+            }
+            guard isStillValid(readSession: readSession, at: clock.now()) else { return .invalidated }
             guard board.changeCount == before else { continue }
+            let sources: [String]
+            switch declarations {
+            case .values(let values): sources = values
+            case .failure(let reason):
+                return .entry(.init(epoch: epoch, changeCount: before, capturedAt: clock.now(), body: .skipped(reason)))
+            }
             let declaredSource = SourceAttribution.declared(sources)
             if let reason = control.policy.rejection(source: declaredSource, types: actualTypes, at: clock.now()) {
                 guard board.changeCount == before else { continue }
@@ -603,30 +709,32 @@ final class NativePasteboardPreReader: @unchecked Sendable {
             guard beginReading(before, session: readSession) else { return .invalidated }
             #if DEBUG
             let available = beforeReadingBody.withLock { $0 }?() ?? true
+            traceForTesting.withLock { $0 }?(before, .bodyStarted)
             #endif
-            var currentItems = items
-            let body = PasteboardBody.readApproved(
+            let body = PasteboardBody.readPinnedApproved(
                 types: actualTypes,
                 expectedCount: before,
+                approvedItems: items,
                 currentCount: { board.changeCount },
-                currentTypes: {
-                    guard let refreshed = board.pasteboardItems else { return nil }
-                    currentItems = refreshed
-                    return refreshed.map { $0.types.map(\.rawValue) }
-                },
-                data: { [weak self] index, type in
+                currentItems: { board.pasteboardItems },
+                itemTypes: { $0.types.map(\.rawValue) },
+                data: { [weak self] item, type in
                     guard let self, self.isStillValid(readSession: readSession, at: self.clock.now()) else { return nil }
                     #if DEBUG
                     if !available { return nil }
                     #endif
-                    guard currentItems.indices.contains(index) else { return nil }
-                    return currentItems[index].data(forType: .init(type))
+                    return item.data(forType: .init(type))
                 }
             )
             guard isStillValid(readSession: readSession, at: clock.now()) else { return .invalidated }
             switch body {
             case .failure(let reason):
-                if reason == .changedDuringRead || board.changeCount != before { continue }
+                if reason == .changedDuringRead || board.changeCount != before {
+                    #if DEBUG
+                    traceForTesting.withLock { $0 }?(before, .generationChanged)
+                    #endif
+                    continue
+                }
                 return .entry(.init(epoch: epoch, changeCount: before, capturedAt: clock.now(),
                                     body: .skipped(reason)))
             case .payload(let payload):
@@ -683,6 +791,10 @@ final class NativePasteboardPreReader: @unchecked Sendable {
 
     /// 每次从计数、类型、隐私与来源预检重新开始，不沿用读取许可或部分正文。
     private func scheduleRetry(after delay: DispatchTimeInterval) {
+        scheduleRetry(at: .now() + delay)
+    }
+
+    private func scheduleRetry(at deadline: DispatchTime) {
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
             self.pendingUnavailable = nil
@@ -690,7 +802,7 @@ final class NativePasteboardPreReader: @unchecked Sendable {
             self.handleEventOnWorkerQueue(systemHint: false)
         }
         retryWork = work
-        queue.asyncAfter(deadline: .now() + delay, execute: work)
+        queue.asyncAfter(deadline: deadline, execute: work)
     }
 
     private func scheduleMainWake() {

@@ -23,9 +23,9 @@ public struct SelectionRow: Sendable {
 public struct SelectionSnapshot: Sendable {
     public let rows: [SelectionRow]
     public let revision: Int64
-    let imageGeneration: Int64?
+    package let validity: SearchValidity
     /// 与 SearchPage 保持一致，未参与图片文字检索的查询使用零。
-    public var derivedGeneration: Int64 { imageGeneration ?? 0 }
+    public var derivedGeneration: Int64 { validity.imageGeneration ?? 0 }
 }
 
 /// 图片文字开启时只检索与当前原图摘要相符的索引。关闭时兼容没有派生表的库。

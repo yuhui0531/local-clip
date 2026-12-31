@@ -1,5 +1,6 @@
 // A4：明确未提交的磁盘不足有限重试；临时SQLite + 注入存储故障 + fake剪贴板，不填满磁盘、不触碰用户剪贴板，by AI.Coding。
 import Foundation
+import os
 import Testing
 import LocalClipCore
 @testable import LocalClipMac
@@ -95,6 +96,146 @@ final class StoreFault: StorageFaultInjector, @unchecked Sendable {
     }
 
     #if DEBUG
+    /// 第一项到达文件读取前暂停或停止，许可撤销后不再进入第二个文件，by AI.Coding。
+    @Test(arguments: [false, true])
+    func filePreparationStopsOpeningFilesWhenCaptureIsRevoked(_ stops: Bool) async throws {
+        let h = try await harness()
+        let fm = FileManager.default
+        let sourceRoot = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { h.capture.stop(); try? fm.removeItem(at: h.root); try? fm.removeItem(at: sourceRoot) }
+        try fm.createDirectory(at: sourceRoot, withIntermediateDirectories: true)
+        let files = [sourceRoot.appendingPathComponent("first.txt"), sourceRoot.appendingPathComponent("second.txt")]
+        for url in files { try Data(url.lastPathComponent.utf8).write(to: url) }
+        let readCandidates = OSAllocatedUnfairLock(initialState: [String]())
+        let release = DispatchSemaphore(value: 0)
+        defer { release.signal() }
+        await h.store.setBeforeFileCopyRead { url in
+            let first = readCandidates.withLock { paths in paths.append(url.lastPathComponent); return paths.count == 1 }
+            if first { _ = release.wait(timeout: .now() + .seconds(10)) }
+        }
+        h.raw.items = files.map { [SupportedType.fileURL: Data($0.absoluteString.utf8)] }
+        h.raw.count += 1
+        await h.capture.poll()
+        try await until { readCandidates.withLock { $0.count } == 1 }
+        if stops { h.capture.stop() } else { h.capture.requestPause() }
+        release.signal()
+        try await until { !h.capture.preparingFileCopiesForTesting }
+        #expect(readCandidates.withLock { $0 } == ["first.txt"])
+        #expect(try await h.store.search(.init()).items.isEmpty)
+    }
+
+    /// 首次提交失败后原址被替换。只有明确再复制才能把新版保存为历史副本，by AI.Coding。
+    @Test(arguments: [false, true])
+    func diskRetryKeepsTheCapturedFileVersion(_ copiesReplacement: Bool) async throws {
+        let h = try await harness()
+        let fm = FileManager.default
+        let sourceRoot = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { h.capture.stop(); try? fm.removeItem(at: h.root); try? fm.removeItem(at: sourceRoot) }
+        try fm.createDirectory(at: sourceRoot, withIntermediateDirectories: true)
+        let source = sourceRoot.appendingPathComponent("cached-file.txt")
+        let first = Data("original".utf8), replacement = Data("replacement".utf8)
+        try first.write(to: source)
+        let gate = RetryGate()
+        h.capture.retryBarrier = { await gate.wait() }
+        defer { gate.open() }
+        h.fault.arm(1)
+        h.raw.items = [[SupportedType.fileURL: Data(source.absoluteString.utf8)]]
+        h.raw.count += 1
+        await h.capture.poll()
+        try await until { gate.arrivals == 1 }
+        #expect(h.fault.failures == 1)
+        #expect(try await h.store.search(.init()).items.isEmpty)
+
+        try replacement.write(to: source, options: .atomic)
+        if copiesReplacement {
+            h.raw.count += 1
+            await h.capture.poll()
+            try await until { try await h.store.search(.init()).items.first?.copyCount == 1 }
+        }
+        try fm.removeItem(at: source)
+        gate.open()
+        await h.capture.stopAndDrain()
+
+        let rows = try await h.store.search(.init()).items
+        try #require(rows.count == 1)
+        #expect(rows[0].copyCount == (copiesReplacement ? 2 : 1))
+        let access = try await h.store.exportAccess(id: rows[0].id)
+        #expect(try access.savedFileData(index: 0) == (copiesReplacement ? replacement : first))
+    }
+
+    /// 用可控时钟区分截止时间与恢复就绪，覆盖定时唤醒和系统唤醒两条基线路径，by AI.Coding。
+    @Test(arguments: [false, true])
+    func timedPauseRebuildsBaselineBeforeRecording(_ wakesFromSleep: Bool) async throws {
+        final class Clock: ClipClock, @unchecked Sendable {
+            private let lock = NSLock()
+            private var time = SystemClock().now()
+            func now() -> Instant { lock.withLock { time } }
+            func advance(_ milliseconds: Int64) { lock.withLock { time += milliseconds } }
+        }
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let clock = Clock(), raw = RawBoard()
+        let store = try HistoryStore(location: root, clock: clock)
+        var settings = try await store.settings()
+        settings.pauseUntil = clock.now() + 60_000
+        _ = try await store.updateCaptureSettings(settings)
+        let capture = CaptureCoordinator(board: MacPasteboardClient(access: raw, clock: clock), store: store, clock: clock)
+        let gate = RetryGate()
+        capture.timedResumeBarrier = { await gate.wait() }
+        defer { capture.stop(); gate.open() }
+        try await capture.start()
+        try await until { gate.arrivals == 1 }
+        raw.user("before-deadline")
+        await capture.poll()
+        #expect(raw.reads.isEmpty && capture.isTimedPausePending)
+        if wakesFromSleep { capture.prepareForSleep() }
+        clock.advance(60_001)
+        raw.user("before-ready")
+        #expect(capture.state == "定时暂停" && capture.isTimedPausePending)
+        if wakesFromSleep { capture.resumeAfterWake() }
+        gate.open()
+        try await until { !capture.isTimedPausePending && capture.state == "正常" }
+        #expect(raw.reads.isEmpty)
+        raw.user("first-after-ready")
+        await capture.poll()
+        await capture.stopAndDrain()
+        let rows = try await store.search(.init()).items
+        #expect(raw.reads == [SupportedType.string])
+        #expect(rows.map(\.preview) == ["first-after-ready"] && rows.map(\.copyCount) == [1])
+    }
+
+    /// 后台读取新一代时可被提供者阻塞，已固定正文仍应及时释放 FIFO 空位。
+    @Test func completedPreReadsDrainWhileWorkerIsBlocked() async throws {
+        let h = try await harness()
+        defer { h.capture.stop(); try? FileManager.default.removeItem(at: h.root) }
+        let buffered = (0..<PreReadBuffer.limit).map { index -> ClipboardSnapshot in
+            let label = "buffered-\(index)"
+            h.raw.user(label)
+            let representations = [Representation(SupportedType.string, Data(label.utf8)),
+                                   Representation(SupportedType.html, Data("<b>\(label)</b>".utf8))]
+            return .init(payload: .init([.init(representations)]), count: h.raw.count)
+        }
+        await h.capture.installSealedPreReadsForTesting(buffered)
+        let started = OSAllocatedUnfairLock(initialState: false)
+        let release = DispatchSemaphore(value: 0)
+        defer { release.signal() }
+        h.capture.enqueuePreReaderOperationForTesting {
+            started.withLock { $0 = true }
+            _ = release.wait(timeout: .now() + .seconds(5))
+        }
+        try await until { started.withLock { $0 } }
+        var committed: [Int] = []
+        h.capture.storedSnapshotForTesting = { snapshot, _ in committed.append(snapshot.changeCount) }
+        let drain = Task { await h.capture.poll() }
+        try await until({ committed.count == buffered.count }, seconds: 1)
+        #expect(committed == buffered.map(\.changeCount))
+        release.signal()
+        await drain.value
+        await h.capture.stopAndDrain()
+        #expect(try await h.store.search(.init()).items.count == buffered.count)
+        #expect(h.raw.reads.isEmpty)
+    }
+
     /// 模拟消费者等写入空间时漏掉下一次通知。预读顺序、唤醒基线和暂停各自独立。
     @Test(arguments: ["fallback", "wake", "pause", "sleepQuit"])
     func bufferedEventsWhileWaitingForQueueSpace(_ transition: String) async throws {

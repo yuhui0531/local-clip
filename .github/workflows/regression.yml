@@ -30,6 +30,22 @@ jobs:
           LOCALCLIP_NAMED_TEST: '1'
         run: bash macos-app/scripts/test.sh --no-parallel --filter 'NamedPasteboardTests|ReviewAsyncPasteboardTests|ImagePreservationTests|ClipFileExportTests'
 
+      - name: Run Pasteboard Event Regressions
+        timeout-minutes: 20
+        env:
+          LOCALCLIP_EVENT_TESTS: '1'
+        # 私有命名板和替身按串行执行；不启用桌面交互。
+        run: bash macos-app/scripts/test.sh --no-parallel --filter PasteboardChangeEventTests
+
+      - name: Compile Release Configuration
+        timeout-minutes: 20
+        # 与发布构建使用同一套编译参数，不打包或签名。
+        run: |
+          root="$PWD/macos-app"
+          export CLANG_MODULE_CACHE_PATH="$root/.cache/clang"
+          export SWIFTPM_MODULECACHE_OVERRIDE="$root/.cache/swift"
+          swift build --disable-sandbox --cache-path "$root/.cache/packages" --package-path "$root" --scratch-path "$root/.build" -c release
+
       - name: Upload Test Evidence
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1 (node24); verified 2026-10-14

@@ -1,5 +1,5 @@
 // 自动启动采集只验证临时SQLite和假剪贴板，不启动应用或读取用户内容，by AI.Coding。
-import Foundation
+import AppKit
 import Testing
 import LocalClipCore
 @testable import LocalClipMac
@@ -54,6 +54,163 @@ private actor SuspendedStartupRepository: HistoryRepository {
 }
 
 @MainActor struct StartupCaptureTests {
+    /// 主线程可在开库等待期间继续处理任务，退出取消后后台开库结果不会交给服务组装。
+    @Test(arguments: [false, true])
+    func launchStoreOpeningIsOffMainAndDoesNotPublishAfterCancellation(_ canceled: Bool) async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let entered = DispatchSemaphore(value: 0), finish = DispatchSemaphore(value: 0)
+        let startup = Task {
+            try await AppDelegate.openStoreForLaunch(root, initialSettings: .init(), prefetch: true) { location, settings, prefetch in
+                guard !Thread.isMainThread, location == root, prefetch else { throw StoreError.ioFailure }
+                entered.signal()
+                guard finish.wait(timeout: .now() + .seconds(10)) == .success else { throw StoreError.ioFailure }
+                return try HistoryStore(location: location, initialSettings: settings)
+            }
+        }
+        // 零超时同步探针只检查信号，主线程仍异步让出执行机会。
+        func openerEntered() -> Bool { entered.wait(timeout: .now()) == .success }
+        let deadline = ContinuousClock.now + .seconds(5)
+        var running = openerEntered()
+        while !running, ContinuousClock.now < deadline {
+            await Task.yield()
+            running = openerEntered()
+        }
+        if canceled { startup.cancel() }
+        finish.signal()
+        #expect(running)
+        if canceled { await #expect(throws: CancellationError.self) { try await startup.value } }
+        else { #expect(try await startup.value.settings().retentionDays == SettingsSnapshot().retentionDays) }
+    }
+
+    /// 开库中的换包意图在服务就绪后消费一次；期间若回到旧版本，沿用普通重开。
+    @Test(arguments: [false, true])
+    func deferredVersionReopenRechecksDiskAfterStartup(_ stillChanged: Bool) throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try HistoryStore(location: root), history = model(store, RawBoard()), delegate = AppDelegate()
+        var ordinary = 0, replacement = 0
+        func route(_ changed: Bool) {
+            delegate.handleInstalledVersionReopen(changed: changed, openCurrent: { ordinary += 1 }, replace: { replacement += 1 })
+        }
+        route(true); route(true)
+        #expect(ordinary == 0 && replacement == 0)
+        let premature = delegate.consumeDeferredVersionReopen { route(stillChanged) }
+        #expect(!premature)
+        delegate.configureSurfacesForTesting(history)
+        let consumed = delegate.consumeDeferredVersionReopen { route(stillChanged) }
+        let duplicate = delegate.consumeDeferredVersionReopen { route(stillChanged) }
+        #expect(consumed && !duplicate)
+        #expect(ordinary == (stillChanged ? 0 : 1) && replacement == (stillChanged ? 1 : 0))
+    }
+
+    #if DEBUG
+    /// 换包先等待已入队的提交。新进程在创建回调前请求退出时，只回复一次且不再次请求退出。
+    @Test func manualRelaunchDrainsBeforeOpeningAndAnswersEarlyTermination() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try HistoryStore(location: root), raw = RawBoard(), history = model(store, raw)
+        let capture = history.capture, delegate = AppDelegate()
+        delegate.configureSurfacesForTesting(history)
+        var terminations = 0, replies: [Bool] = [], launched = false
+        delegate.requestTermination = { terminations += 1 }
+        try await capture.start()
+        defer { capture.stop() }
+        var blockedCommit: CheckedContinuation<Void, Never>?
+        capture.beforeCaptureCommit = { _ in await withCheckedContinuation { blockedCommit = $0 } }
+        defer { capture.beforeCaptureCommit = nil; blockedCommit?.resume() }
+        raw.user("等待落盘")
+        await capture.poll()
+        let deadline = ContinuousClock.now + .seconds(5)
+        while blockedCommit == nil, ContinuousClock.now < deadline { await Task.yield() }
+        let allowance = try #require(blockedCommit)
+        let relaunch = delegate.beginManualRelaunch(openReplacement: {
+            launched = true
+            #expect((try? await store.searchSummaries(.init("等待落盘")))?.items.count == 1)
+            #expect(delegate.decideTermination { replies.append($0) } == .terminateLater)
+            return true
+        }, onLaunchFailure: { Issue.record("意外报告换包失败") })
+        let handoff = try #require(relaunch)
+        await Task.yield()
+        #expect(!launched)
+        capture.beforeCaptureCommit = nil; blockedCommit = nil; allowance.resume()
+        await handoff.value
+        #expect(launched && replies == [true] && terminations == 0)
+        #expect(delegate.decideTermination { _ in Issue.record("应直接退出") } == .terminateNow)
+    }
+
+    /// 取消草稿保留旧监听；创建失败恢复旧监听且跳过过渡期剪贴板，之后的复制仍可采集。
+    @Test(arguments: [false, true])
+    func manualRelaunchCancellationOrOpenFailureKeepsOldCapture(_ cancelDraft: Bool) async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try HistoryStore(location: root), raw = RawBoard(), history = model(store, raw)
+        let capture = history.capture, delegate = AppDelegate()
+        delegate.configureSurfacesForTesting(history)
+        try await capture.start()
+        defer { capture.stop() }
+        var launched = 0, failures = 0, choices = 0, replies: [Bool] = []
+        delegate.requestTermination = { Issue.record("失败或取消不应退出旧进程") }
+        if cancelDraft {
+            history.surfaceEdits.register(UUID(), surface: .cards, draft: .init(title: "测试草稿", dirty: { true }, save: { false }, discard: {}))
+            delegate.surfaceChoiceForTesting = { _ in
+                choices += 1
+                #expect(delegate.decideTermination { replies.append($0) } == .terminateLater)
+                return .cancel
+            }
+        }
+        let relaunch = delegate.beginManualRelaunch(openReplacement: {
+            launched += 1
+            raw.user("启动间隙的剪贴板")
+            #expect(delegate.decideTermination { replies.append($0) } == .terminateLater)
+            return false
+        }, onLaunchFailure: { failures += 1 })
+        let handoff = try #require(relaunch)
+        await handoff.value
+        #expect(launched == (cancelDraft ? 0 : 1) && failures == launched && choices == (cancelDraft ? 1 : 0))
+        #expect(replies == [false])
+        await capture.poll()
+        #expect(raw.reads.isEmpty)
+        raw.user("失败后首条")
+        await capture.poll()
+        try await waitFor("失败后首条", in: store)
+        #expect(try await store.searchSummaries(.init("启动间隙的剪贴板")).items.isEmpty)
+    }
+    #endif
+
+    /// 候选曾提交启动恢复、随后确认失败时，旧会话仍保持手动暂停。
+    @Test func failedHandoffPreservesManualPauseInTheOriginalSession() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        var paused = SettingsSnapshot()
+        paused.captureEnabled = false
+        let original = try HistoryStore(location: root, initialSettings: paused)
+        let board = RawBoard()
+        let history = model(original, board)
+        try await history.start()
+        try #require(await history.capture.prepareForManualRelaunch())
+        defer { history.capture.stop() }
+        await original.pauseForManualHandoff()
+        let candidate = try HistoryStore(location: root, allowSchemaChanges: false)
+        let replacement = model(candidate, RawBoard())
+        replacement.capture.beforeMonitoring = { throw StoreError.ioFailure }
+        do {
+            try await replacement.start(resumeCapture: true)
+            Issue.record("候选应在确认前启动失败")
+        } catch StoreError.ioFailure {}
+        #expect(try await candidate.settings().captureEnabled)
+        await original.resumeAfterManualHandoff()
+        await history.refreshAfterManualHandoff()
+        history.capture.resumeAfterFailedRelaunch()
+        board.user("still-private")
+        await history.capture.poll()
+        #expect(board.reads.isEmpty && history.recordingPaused)
+        #expect(try await original.search(.init()).items.isEmpty)
+        let deadline = ContinuousClock.now + .seconds(5)
+        while try await original.settings().captureEnabled, ContinuousClock.now < deadline { await Task.yield() }
+        #expect(try await !original.settings().captureEnabled)
+    }
+
     /// 复用生产模型启动入口，系统边界全部替换成已有fake，by AI.Coding。
     private func model(_ store: HistoryStore, _ raw: RawBoard) -> HistoryViewModel {
         let board = MacPasteboardClient(access: raw), capture = CaptureCoordinator(board: board, store: store)

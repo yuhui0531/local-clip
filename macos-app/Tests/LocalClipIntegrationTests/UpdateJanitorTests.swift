@@ -12,8 +12,8 @@ struct UpdateJanitorTests {
         let locations: UpdateLocations
         let target: URL
         let sentinel: URL
-        init() throws {
-            root = FileManager.default.temporaryDirectory.appendingPathComponent("janitor-" + UUID().uuidString).resolvingSymlinksInPath()
+        init(parent: URL = FileManager.default.temporaryDirectory, writeLegacyHistoryMarker: Bool = true) throws {
+            root = parent.appendingPathComponent("janitor-" + UUID().uuidString).resolvingSymlinksInPath()
             locations = UpdateLocations(support: root.appendingPathComponent("Application Support"), updatesCache: root.appendingPathComponent("Caches/Updates"), lockDirectory: root, storeLockIdentity: "janitor-test")
             target = root.appendingPathComponent("Applications/LocalClip.app")
             sentinel = root.appendingPathComponent("outside/sentinel")
@@ -21,7 +21,7 @@ struct UpdateJanitorTests {
                 try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
             }
             try Data("keep".utf8).write(to: sentinel)
-            try Data("history".utf8).write(to: locations.data.appendingPathComponent("history"))
+            if writeLegacyHistoryMarker { try Data("history".utf8).write(to: locations.data.appendingPathComponent("history")) }
         }
         func cleanUp() {
             _ = try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: root.path)

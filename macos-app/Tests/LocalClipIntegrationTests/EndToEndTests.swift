@@ -38,7 +38,13 @@ import Testing
     func requestPastePermission() {}
     func isPasteFocusReady(_ target: TargetToken) -> Bool { focusReady && isFrontmost(target) }
     func restorePasteFocus(_ target: TargetToken) -> Bool { restoreCount += 1; onRestore?(); return isFrontmost(target) }
-    func sendPaste(_ target: TargetToken, ifClipboardUnchanged stillValid: () -> Bool) -> Bool { guard stillValid(), permitted, isFrontmost(target) else { return false }; events += 1; return true }
+    var beforeSend: (() -> Void)?
+    func sendPaste(_ target: TargetToken, ifClipboardUnchanged stillValid: () -> Bool) -> Bool {
+        beforeSend?()
+        guard stillValid(), permitted, isFrontmost(target) else { return false }
+        events += 1
+        return true
+    }
 }
 @MainActor struct EndToEndTests {
     /// 默认仅复制纯文本时，双击仍恢复原表示。模拟 Finder 身份失效，不访问真实 Finder。

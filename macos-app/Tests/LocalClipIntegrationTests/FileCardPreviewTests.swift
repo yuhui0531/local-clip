@@ -40,6 +40,10 @@ struct FileCardPreviewTests {
         let image = try #require(CGImageSourceCreateImageAtIndex(source, 0, nil))
         #expect(image.width == 800 && image.height == 400)
         #expect(try Data(contentsOf: url) == original)
+        guard case .image(let saved) = await FileCardPreview.render(savedData: original, originalURL: url, document: { _ in
+            Issue.record("图片副本应在内存中预览"); return .unavailable
+        }) else { Issue.record("图片副本没有生成缩略图"); return }
+        #expect(saved == data)
     }
 
     /// 文本和代码仍读有界开头，不能因新增文档缩略图丢失语法预览所需正文。
@@ -70,6 +74,10 @@ struct FileCardPreviewTests {
         let pixels = try #require(image.dataProvider?.data) as Data
         #expect(pixels.contains(0)) // 绘制内容不应变成纯白占位页。
         #expect(try Data(contentsOf: url) == data as Data)
+        guard case .image(let saved) = await FileCardPreview.render(savedData: data as Data, originalURL: url, document: { _ in
+            Issue.record("PDF 副本应在内存中预览"); return .unavailable
+        }) else { Issue.record("PDF 副本没有显示首页"); return }
+        #expect(saved == thumbnail)
     }
 
     /// 系统Quick Look处理富文本文档，仅生成缩略图，不展示系统预览窗口。
@@ -81,6 +89,135 @@ struct FileCardPreviewTests {
         guard case .image(let thumbnail) = await FileCardPreview.render(fileAt: url) else { Issue.record("RTF必须通过系统生成内容缩略图"); return }
         #expect(CGImageSourceCreateWithData(thumbnail as CFData, nil) != nil)
         #expect(try Data(contentsOf: url) == original)
+    }
+
+    /// URL 文档租约独占且只在生成缩略图期间存在；成功、失败及取消都回收目录。
+    @Test(arguments: ["image", "unavailable", "cancel"])
+    func documentPreviewOwnsAndRemovesItsTemporaryURL(_ outcome: String) async throws {
+        let root = try directory(); defer { try? FileManager.default.removeItem(at: root) }
+        let data = Data([0, 13, 128, 0])
+        let source = URL(fileURLWithPath: "/fixture/report.rtf")
+        let urls = PreviewURLs()
+        let task = Task {
+            await FileCardPreview.render(savedData: data, originalURL: source, previewRoot: root.appendingPathComponent("leases"), document: { url in
+                #expect(url.lastPathComponent == source.lastPathComponent)
+                #expect((try? Data(contentsOf: url)) == data)
+                await urls.store(url)
+                if outcome == "cancel" {
+                    do { try await Task.sleep(for: .seconds(10)) } catch { }
+                }
+                return outcome == "image" ? .image(Data([1])) : .unavailable
+            })
+        }
+        let deadline = ContinuousClock.now + .seconds(4)
+        while await urls.url == nil && ContinuousClock.now < deadline { await Task.yield() }
+        if outcome == "cancel" { task.cancel() }
+        let preview = await task.value
+        let stored = await urls.url
+        let url = try #require(stored)
+        #expect(!FileManager.default.fileExists(atPath: url.deletingLastPathComponent().path))
+        if case .image = preview { #expect(outcome == "image") }
+        else { #expect(outcome != "image") }
+    }
+
+    @Test func leaseAliasesCannotReleaseReusedDescriptors() throws {
+        let root = try directory(); defer { try? FileManager.default.removeItem(at: root) }
+        let location = root.appendingPathComponent("leases")
+        let first = try #require(PreviewDocumentLease.create(Data([1]), name: "preview.rtf", at: location))
+        let alias = first
+        first.release()
+        let second = try #require(PreviewDocumentLease.create(Data([2]), name: "preview.rtf", at: location))
+        defer { second.release() }
+        alias.release()
+        #expect(try Data(contentsOf: second.url) == Data([2]))
+        #expect(!FileManager.default.fileExists(atPath: first.url.deletingLastPathComponent().path))
+
+        func leaveScope() throws -> URL {
+            let lease = try #require(PreviewDocumentLease.create(Data([3]), name: "preview.rtf", at: location))
+            return lease.url.deletingLastPathComponent()
+        }
+        let closed = try leaveScope()
+        #expect(!FileManager.default.fileExists(atPath: closed.path))
+    }
+
+    #if DEBUG
+    /// 模拟崩溃后的重启，只回收确认归属、没有活跃锁也没有意外文件的租约。
+    @Test func interruptedDocumentRecoveryRequiresOwnershipAndUnlockedLease() throws {
+        let root = try directory(); defer { try? FileManager.default.removeItem(at: root) }
+        let location = root.appendingPathComponent("leases"), fm = FileManager.default
+        let active = try #require(PreviewDocumentLease.create(Data([1]), name: "same.rtf", at: location))
+        defer { active.release() }
+        let abandoned = try #require(PreviewDocumentLease.create(Data([2]), name: "same.rtf", at: location))
+        abandoned.abandonForTesting()
+        let rootLink = root.appendingPathComponent("linked-leases")
+        try fm.createSymbolicLink(at: rootLink, withDestinationURL: location)
+        PreviewDocumentLease.recoverInterrupted(at: rootLink)
+        #expect(fm.fileExists(atPath: abandoned.url.path))
+
+        let unknown = location.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try fm.createDirectory(at: unknown, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        let unowned = unknown.appendingPathComponent("keep.rtf")
+        try Data([3]).write(to: unowned)
+        let directoryLink = location.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try fm.createSymbolicLink(at: directoryLink, withDestinationURL: unknown)
+
+        let replaced = try #require(PreviewDocumentLease.create(Data([4]), name: "link.rtf", at: location))
+        try fm.removeItem(at: replaced.url)
+        try fm.createSymbolicLink(at: replaced.url, withDestinationURL: unowned)
+        replaced.abandonForTesting()
+        let mixed = try #require(PreviewDocumentLease.create(Data([5]), name: "mixed.rtf", at: location))
+        let extra = mixed.url.deletingLastPathComponent().appendingPathComponent("keep.txt")
+        try Data([6]).write(to: extra)
+        mixed.abandonForTesting()
+
+        PreviewDocumentLease.recoverInterrupted(at: location)
+        PreviewDocumentLease.recoverInterrupted(at: location)
+        #expect(!fm.fileExists(atPath: abandoned.url.deletingLastPathComponent().path))
+        #expect(try Data(contentsOf: active.url) == Data([1]))
+        #expect(try Data(contentsOf: unowned) == Data([3]))
+        #expect(try fm.destinationOfSymbolicLink(atPath: directoryLink.path) == unknown.path)
+        #expect(try fm.destinationOfSymbolicLink(atPath: replaced.url.path) == unowned.path)
+        #expect(try Data(contentsOf: mixed.url) == Data([5]))
+        #expect(try Data(contentsOf: extra) == Data([6]))
+    }
+    #endif
+
+    /// 卡片和管理行共用的失效原件回退不写长期输出目录；主动拖出仍可从副本恢复字节。
+    @MainActor @Test func passiveSavedCopyPreviewNeverCreatesDragFiles() async throws {
+        let root = try directory(); defer { try? FileManager.default.removeItem(at: root) }
+        let location = root.appendingPathComponent("Store"), store = try HistoryStore(location: location)
+        let board = MacPasteboardClient(access: RawBoard()), capture = CaptureCoordinator(board: board, store: store)
+        let model = HistoryViewModel(store: store, capture: capture,
+            paste: PasteCoordinator(board: board, applications: FakeApplications(), store: store, capture: capture),
+            derived: DerivedContentService(store: store))
+        var ids: [ClipID] = []
+        for index in 0..<10 {
+            let source = root.appendingPathComponent("sample-\(index).txt")
+            let expected = "saved preview \(index)\n"
+            var bytes = Data(expected.utf8)
+            bytes.append(Data(repeating: 0x61, count: 5 * 1024 * 1024 - bytes.count))
+            try bytes.write(to: source)
+            let payload = ClipboardPayload([.init([.init(SupportedType.fileURL, Data(source.absoluteString.utf8))])])
+            guard case .inserted(let id) = try await store.ingest(.init(payload: payload), at: SystemClock().now()) else {
+                Issue.record("未写入文件夹具"); return
+            }
+            ids.append(id)
+            let detail = try await model.previewDetail(id: id)
+            #expect(detail.savedFileCopyIndexes == [0])
+            try FileManager.default.removeItem(at: source)
+            for _ in 0..<2 {
+                guard case .text(let text) = await model.fallbackFileCardPreview(detail) else {
+                    Issue.record("已保存文本副本未产生预览"); return
+                }
+                #expect(text.hasPrefix(expected) && text.utf8.count == 4096)
+            }
+        }
+        #expect(try await store.dragFilesBytes() == 0)
+        let reference = try await store.exportAccess(id: try #require(ids.first))
+        let bytes = try reference.itemData(index: 0, type: SupportedType.fileURL)
+        let restored = try #require(PasteboardItemValue([.init(SupportedType.fileURL, bytes)]).fileURL)
+        #expect(try Data(contentsOf: restored).count == 5 * 1024 * 1024)
+        #expect(try await store.dragFilesBytes() >= 5 * 1024 * 1024)
     }
 
     /// 缺失文件和目录明确回退，不生成伪缩略图，也不创建原件。
@@ -144,4 +281,10 @@ struct FileCardPreviewTests {
         guard case .image(let data) = result else { Issue.record("completed preview lost"); return }
         #expect(data == Data([2]))
     }
+}
+
+/// 传递假 Quick Look 读取的临时地址，by AI.Coding。
+private actor PreviewURLs {
+    private(set) var url: URL?
+    func store(_ url: URL) { self.url = url }
 }

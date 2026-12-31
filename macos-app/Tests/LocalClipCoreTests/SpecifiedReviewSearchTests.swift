@@ -1,5 +1,6 @@
 // 指定报告的搜索规模、候选投影和可取消修复验证，全部使用合成库，by AI.Coding。
 import Foundation
+import Synchronization
 import Testing
 @testable import LocalClipCore
 
@@ -401,6 +402,65 @@ struct SpecifiedReviewSearchTests {
         #expect(try db.scalarInt("SELECT COUNT(*) FROM clips") == 1000)
         try db.close()
     }
+
+    #if DEBUG
+    @Test func continuouslyInvalidatedRepairStopsAndCanBeRetried() async throws {
+        let (root, store, ids) = try fixtureStore(count: 24, indexed: false)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let database = root.appendingPathComponent("History/history.sqlite")
+        await store.setBeforeSearchRepairValidation {
+            let writer = try SQLiteConnection(database)
+            defer { try? writer.close() }
+            try writer.run("UPDATE store_meta SET storeRevision=storeRevision+1")
+        }
+        await #expect(throws: SearchSnapshotChanged.self) { try await store.search(.init("tail")) }
+        #expect(await store.searchRepairInvalidations == 3)
+        await store.setBeforeSearchRepairValidation(nil)
+        let result = try await store.search(.init("tail"))
+        #expect(result.items.map(\.id) == Array(ids.reversed()))
+        #expect(await store.searchRepairInvalidations == 3)
+    }
+
+    @Test(arguments: [false, true]) func repairRetriesReuseOnlyVerifiedDerivations(_ damagesPayload: Bool) async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let count = Mutex<[String: Int]>([:])
+        let store = try HistoryStore(location: root, extractor: { representation in
+            count.withLock { $0[representation.type, default: 0] += 1 }
+            return BasicTextDecoder.extract(representation)
+        })
+        let at = SystemClock().now()
+        let text = String(repeating: "abcde", count: 2000) + " request-needle visible"
+        let plain = Data(text.utf8)
+        let html = Data(("<p title='attribute needle'>" + text + "</p>").utf8)
+        let plainID = insertedID(try await store.ingest(fixture(text), at: at))
+        let htmlID = insertedID(try await store.ingest(.init(payload: .init([.init([.init(SupportedType.html, html)])])), at: at + 1))
+        try #require(!plainID.isEmpty && !htmlID.isEmpty)
+        let database = root.appendingPathComponent("History/history.sqlite")
+        let writer = try SQLiteConnection(database)
+        try writer.exec("DELETE FROM text_content")
+        try writer.close()
+        count.withLock { $0.removeAll() }
+
+        let first = Mutex(true), digest = ContentFingerprint.hash(plain)
+        await store.setBeforeSearchRepairValidation {
+            guard first.withLock({ value in defer { value = false }; return value }) else { return }
+            let other = try SQLiteConnection(database)
+            defer { try? other.close() }
+            try other.exec("UPDATE store_meta SET storeRevision=storeRevision+1")
+            if damagesPayload { try other.run("UPDATE blobs SET payload=zeroblob(byteCount) WHERE digest=?", [.text(digest)]) }
+        }
+        if damagesPayload {
+            await #expect(throws: StoreError.corruptPayload) { try await store.search(.init("request-needle")) }
+        } else {
+            let page = try await store.search(.init("request-needle"))
+            #expect(page.items.map(\.id) == [htmlID, plainID])
+            #expect(page.items.allSatisfy { $0.context.contains("request-needle") && !$0.context.contains("attribute") })
+        }
+        #expect(await store.searchRepairInvalidations == 1)
+        #expect(count.withLock { $0 } == [SupportedType.string: 1, SupportedType.html: 1])
+    }
+    #endif
 
     /// 第 20 行已经从 SQLite 返回时取消。不能靠在 SQL 执行前检查一次取消蒙混过关。
     @Test func cancellationInterruptsRunningSearchOnly() async throws {

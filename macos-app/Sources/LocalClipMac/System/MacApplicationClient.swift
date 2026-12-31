@@ -19,6 +19,7 @@ extension PasteSessionProviding {
     private var focusTarget: TargetToken?
     private var rememberedFocus: AXUIElement?
     private var queueWindow: WeChatQueueWindow?
+    private var queueInput: [UInt32]?
     private(set) var terminalFocusFailure: String?
     private let logger = Logger(subsystem: "local.localclip.dev", category: "Paste")
     public private(set) var pasteFailureReason: String?
@@ -44,8 +45,10 @@ extension PasteSessionProviding {
             // 微信队列不可在首次超时后启用辅助模式再认领新控件。仅明确无控件时才降级。
             session.focusTarget = target
             if let input = WeChatQueueWindow.inputSnapshot(for: target) {
+                session.queueInput = input
                 let focus = session.readFocusedElement(in: target)
-                switch WeChatQueueWindow.focusPolicy(focus.status, validElement: focus.element != nil,
+                let role = focus.element.flatMap { session.attribute(kAXRoleAttribute, of: $0) as? String }
+                switch WeChatQueueWindow.focusPolicy(focus.status, role: role,
                                                      initial: input, current: WeChatQueueWindow.inputSnapshot(for: target)) {
                 case .element: session.rememberedFocus = focus.element
                 case .window:
@@ -223,30 +226,29 @@ extension PasteSessionProviding {
         defer { if timingEnabled { StageTiming.record("ax_focus_check", since: began, count: 1) } }
         guard focusTarget == target else { return reject("未记住目标应用") }
         if let terminalFocusFailure { return reject(terminalFocusFailure) }
+        guard checkQueueInput(target) else { return false }
         if let queueWindow {
             // 一旦观察到切窗、用户输入或新控件，本次操作永久失效，即使随后切回也不补发。
-            guard permitted, isFrontmost(target), queueWindow.matches(target) else {
-                let reason = "微信窗口或输入位置已变化"
-                terminalFocusFailure = reason
-                return reject(reason)
-            }
+            guard permitted, isFrontmost(target), queueWindow.matches(target) else { return rejectQueueFocusChange() }
             return true
         }
         guard let rememberedFocus else { return reject("未记住目标焦点") }
         guard let focused = focusedElement(in: target), CFEqual(rememberedFocus, focused) else { return reject("原目标焦点尚未恢复或已经改变") }
         guard let role = attribute(kAXRoleAttribute, of: focused) as? String, !role.isEmpty else { return reject("无法确认目标控件") }
+        if queueInput != nil, !WeChatQueueWindow.hasControlIdentity(role) { return rejectQueueFocusChange() }
         let subrole = attribute(kAXSubroleAttribute, of: focused) as? String ?? ""
         guard !IsSecureEventInputEnabled(), !Self.isSecureInputMetadata(role: role, subrole: subrole) else { return reject("当前处于安全输入状态") }
         let enabled = attribute(kAXEnabledAttribute, of: focused) as? Bool
         // 原生粘贴不要求文本角色/AXIsEditable/AXValue setter；这些条件会误拒自绘编辑器及非文本目标。
         // 仍保留原控件身份和明确禁用状态检查，未知可选属性不当作禁用。
         guard enabled != false else { return reject("目标焦点控件已禁用") }
+        guard checkQueueInput(target) else { return false }
         pasteFailureReason = nil
         return true
     }
     /// 只恢复打开面板前保存的同一控件焦点，不设置正文，不按应用名称分支。
     public func restorePasteFocus(_ target: TargetToken) -> Bool {
-        guard permitted, isFrontmost(target), focusTarget == target, let rememberedFocus else { return false }
+        guard permitted, isFrontmost(target), focusTarget == target, let rememberedFocus, checkQueueInput(target) else { return false }
         // 已经切到另一个输入框时不抢回原焦点。
         if focusedElement(in: target) != nil { return isPasteFocusReady(target) }
         guard !IsSecureEventInputEnabled() else { return false }
@@ -254,7 +256,20 @@ extension PasteSessionProviding {
         guard AXUIElementGetPid(rememberedFocus, &pid) == .success, pid == target.pid else { return false }
         var settable: DarwinBoolean = false
         guard AXUIElementIsAttributeSettable(rememberedFocus, kAXFocusedAttribute as CFString, &settable) == .success, settable.boolValue else { return false }
+        guard checkQueueInput(target) else { return false }
         return AXUIElementSetAttributeValue(rememberedFocus, kAXFocusedAttribute as CFString, kCFBooleanTrue) == .success
+    }
+    /// 微信队列从接受快捷键到发送命令保留同一份输入快照，包含返回真实控件的情况。
+    private func checkQueueInput(_ target: TargetToken) -> Bool {
+        guard let queueInput else { return true }
+        guard queueInput == WeChatQueueWindow.inputSnapshot(for: target) else { return rejectQueueFocusChange() }
+        return true
+    }
+    /// 一旦看到无法安全使用的焦点，本次不再重新认领目标。
+    private func rejectQueueFocusChange() -> Bool {
+        let reason = "微信窗口或输入位置已变化"
+        terminalFocusFailure = reason
+        return reject(reason)
     }
     /// 日志仅含固定原因与状态，无输入框内容、剪贴板正文、文件路径或URL。
     @discardableResult private func reject(_ reason: String) -> Bool {
@@ -296,16 +311,20 @@ extension PasteSessionProviding {
     /// AX检查可能耗时，必须在检查结束之后紧邻事件再次核对剪贴板收据。
     public func sendPaste(_ target: TargetToken, ifClipboardUnchanged stillValid: () -> Bool) -> Bool {
         guard permitted, isFrontmost(target), isPasteFocusReady(target),
-              permitted, isFrontmost(target), let source = CGEventSource(stateID: .privateState),
-              let down = CGEvent(keyboardEventSource: source, virtualKey: 9, keyDown: true),
-              let up = CGEvent(keyboardEventSource: source, virtualKey: 9, keyDown: false) else { return false }
-        down.flags = .maskCommand; up.flags = .maskCommand
-        guard stillValid(), permitted, isFrontmost(target), !IsSecureEventInputEnabled(),
-              queueWindow?.inputUnchanged != false else { return false }
+              permitted, isFrontmost(target), let events = Self.makePasteKeyEvents() else { return false }
+        guard stillValid(), permitted, isFrontmost(target), !IsSecureEventInputEnabled(), checkQueueInput(target) else { return false }
         // 向已核对的应用进程投递一次按键，避免全局HID路由仍指向刚关闭的面板。
-        down.postToPid(target.pid); up.postToPid(target.pid)
+        events.down.postToPid(target.pid); events.up.postToPid(target.pid)
         logger.notice("stage=command_sent pid=\(target.pid)")
         return true
+    }
+    static func makePasteKeyEvents() -> (down: CGEvent, up: CGEvent)? {
+        guard let source = CGEventSource(stateID: .privateState),
+              let down = CGEvent(keyboardEventSource: source, virtualKey: 9, keyDown: true),
+              let up = CGEvent(keyboardEventSource: source, virtualKey: 9, keyDown: false) else { return nil }
+        down.flags = .maskCommand
+        up.flags = .maskCommand
+        return (down, up)
     }
     /// 仅打开权限页面；授权由用户操作。
     public static func openAccessibilitySettings() {

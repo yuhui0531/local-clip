@@ -90,10 +90,8 @@ public struct SettingsView: View {
                         // 登录启动显示系统真实状态，开关只在用户点击时请求注册。
                         Toggle("登录时启动", isOn: Binding(get: { loginEnabled }, set: { loginChange($0) }))
                         // 沿用原偏好控制后台检查和下载，关闭时立即取消未完成的后台下载，by AI.Coding。
-                        Toggle("自动检查并下载更新", isOn: Binding(get: { model.settings.autoCheckUpdates }, set: { value in
-                            model.updateSettings { $0.autoCheckUpdates = value }
-                            updates.automaticUpdatesChanged(enabled: value)
-                        }))
+                        Toggle("自动检查并下载更新", isOn: Binding(get: { model.automaticUpdatesEnabled }, set: model.setAutomaticUpdatesEnabled))
+                        if let message = model.automaticUpdateMessage { Text(message).settingsFootnote() }
                         LabeledContent("当前版本 \(UpdateChecker.currentVersion)") {
                             switch updates.phase {
                             case .downloading:

@@ -30,6 +30,8 @@ import LocalClipUpdateKit
     private var staged: DownloadedUpdate?
     private var backgroundDownload = false
     private var automaticEnabled = true
+    private var automaticGeneration = UUID()
+    private var automaticTask: Task<Void, Never>?
     /// nil 时不读写更新会话（测试默认），生产与隔离验收显式提供。
     private let locations: UpdateLocations?
     private var resultKey: String?
@@ -73,11 +75,12 @@ import LocalClipUpdateKit
 
     /// 自动检查每天最多一次；关闭开关后不联网。
     public func checkIfDue(enabled: Bool) {
-        automaticEnabled = enabled
-        guard enabled, !checking, staged == nil, phase != .installing, isDue else { return }
-        Task {
+        updateAutomaticConsent(enabled)
+        guard enabled, automaticTask == nil, !checking, staged == nil, phase != .installing, isDue else { return }
+        automaticTask = Task {
+            defer { automaticTask = nil }
             // 同一轮多个入口排队时，第二个任务不能重复发起已经完成的检查。
-            guard automaticEnabled, isDue else { return }
+            guard !Task.isCancelled, automaticEnabled, isDue else { return }
             await check(manual: false)
         }
     }
@@ -88,9 +91,10 @@ import LocalClipUpdateKit
         // 等待期间也占用 checking，阻止上一轮维护完成后又启动下一轮维护。
         checking = true
         defer { checking = false; onChange?() }
+        let generation = automaticGeneration
         // 等待维护结束再开始版本请求；保留手动请求，避免新下载被误当作中断下载回收。
         if let maintenanceTask { await maintenanceTask.value }
-        guard !Task.isCancelled, manual || automaticEnabled else { return }
+        guard !Task.isCancelled, manual || (automaticEnabled && generation == automaticGeneration) else { return }
         let previous = staged, previousRelease = available
         // 检查和下载新版本时不移除已验签包。网络、验签或取消失败均可直接安装原包。
         defer {
@@ -107,6 +111,7 @@ import LocalClipUpdateKit
         do {
             let (data, response) = try await fetch(request)
             try Task.checkCancellation()
+            guard manual || (automaticEnabled && generation == automaticGeneration) else { return }
             // 只信任GitHub自身的发布页链接，响应中的其他地址一律不打开。
             guard (response as? HTTPURLResponse)?.statusCode == 200,
                   let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -132,6 +137,10 @@ import LocalClipUpdateKit
                 }
                 phase = .downloading; backgroundDownload = !manual; onChange?()
                 found?(release)
+                guard !Task.isCancelled, manual || (automaticEnabled && generation == automaticGeneration) else {
+                    phase = .idle; backgroundDownload = false
+                    return
+                }
                 let task = Task { try await prepareUpdate(assets, release.version) }
                 downloadTask = task
                 do {
@@ -160,9 +169,18 @@ import LocalClipUpdateKit
 
     /// 关闭自动检查时取消后台下载；已经下载的包仍需点击才安装。
     public func automaticUpdatesChanged(enabled: Bool) {
+        checkIfDue(enabled: enabled)
+    }
+
+    /// 旧自动请求的响应不得在关闭或重新启用后发起下载。
+    private func updateAutomaticConsent(_ enabled: Bool) {
+        guard enabled != automaticEnabled else { return }
         automaticEnabled = enabled
-        if !enabled && backgroundDownload { downloadTask?.cancel() }
-        if enabled { checkIfDue(enabled: true) }
+        automaticGeneration = UUID()
+        if !enabled {
+            automaticTask?.cancel()
+            if backgroundDownload { downloadTask?.cancel() }
+        }
     }
 
     /// 唯一安装入口；下载完成、普通退出或重复点击均不能绕过此状态门控。

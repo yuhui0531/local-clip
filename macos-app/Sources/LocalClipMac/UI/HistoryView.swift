@@ -7,6 +7,7 @@ import LocalClipCore
 public struct HistoryView: View {
     @ObservedObject var model: HistoryViewModel
     @State private var categoryContentWidth: CGFloat = 0
+    @State private var categoryLabelsWidth: CGFloat?
     @State private var categoryFadeLeading = false
     @State private var categoryFadeTrailing = false
     @State private var categoryPlusFrame: CGRect = .zero
@@ -80,9 +81,10 @@ public struct HistoryView: View {
                 HStack(spacing: 2) { filter("剪贴板", nil); favoritesTab }.fixedSize()
                 Divider().frame(height: 14).padding(.horizontal, 8)
                 categoryNavigation(compact: layout.compactKinds)
+                    .frame(maxWidth: max(0, layout.navigationWidth))
             }
             HistoryToolbarStatus(model: model, footer: model.listState.footerState, input: model.queryState, status: model.listState.queryStatus, compact: layout.compactStatus)
-                .fixedSize(horizontal: layout.compactStatus, vertical: false)
+                .frame(width: layout.statusWidth, alignment: .trailing)
             HStack(spacing: 2) {
                 themeButton
                 HistoryMoreMenu(model: model, footer: model.listState.footerState, status: model.listState.queryStatus, selectionText: model.listState.footerState.selectionText)
@@ -132,16 +134,21 @@ public struct HistoryView: View {
     private func categoryNavigation(compact: Bool) -> some View {
         GeometryReader { geometry in
             let overflow = categoryContentWidth > geometry.size.width + 1
+            // 展开类型前先确认分类标签仍能完整容纳，类型也始终可从菜单直达。
+            let compactTypes = compact || (categoryLabelsWidth ?? .infinity) + 340 > geometry.size.width
             ScrollViewReader { proxy in
                 HStack(spacing: 2) {
                     ScrollView(.horizontal) {
                         HStack(spacing: 2) {
                             // 紧凑布局把类型收进一个菜单，窄屏剩余宽度优先留给自定义分类，by AI.Coding。
-                            if compact { kindMenu } else { ForEach(ClipKind.allCases, id: \.self) { kindTab($0) } }
-                            if !model.categories.isEmpty { Divider().frame(height: 14).padding(.horizontal, 8) }
-                            ForEach(model.categories) { categoryTab($0).id($0.id) }
-                            ToolbarIconButton(symbol: "plus", help: "新建分类") { model.editCategory() }
-                                .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(Self.categoryNavigationSpace)) } action: { categoryPlusFrame = $0 }
+                            if compactTypes { kindMenu } else { ForEach(ClipKind.allCases, id: \.self) { kindTab($0) } }
+                            HStack(spacing: 2) {
+                                if !model.categories.isEmpty { Divider().frame(height: 14).padding(.horizontal, 8) }
+                                ForEach(model.categories) { categoryTab($0).id($0.id) }
+                                ToolbarIconButton(symbol: "plus", help: "新建分类") { model.editCategory() }
+                                    .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(Self.categoryNavigationSpace)) } action: { categoryPlusFrame = $0 }
+                            }.fixedSize(horizontal: true, vertical: false)
+                                .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { categoryLabelsWidth = $0 }
                         // 标签从收藏右侧依次排列，剩余空间不能把分类推到第二行，by AI.Coding。
                         }.fixedSize(horizontal: true, vertical: false)
                             .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { categoryContentWidth = $0 }
@@ -260,28 +267,29 @@ public struct HistoryView: View {
 
 /// 根据固定按钮、搜索和当前选择分配宽度；先收起状态和批量操作，再收起类型，by AI.Coding。
 @MainActor struct HistoryToolbarLayout {
-    let spacing, scopeWidth, searchWidth, navigationWidth: CGFloat
+    let spacing, scopeWidth, searchWidth, navigationWidth, statusWidth: CGFloat
     let compactStatus, compactKinds: Bool
-    static let multipleWidth: CGFloat = 300, singleWidth: CGFloat = 260
 
-    /// 预留完整的类型菜单及分类溢出按钮，不依赖单一的屏幕宽度断点。
+    /// 搜索框、状态区和导航共享同一预算；状态恢复完整布局之前已经获得所需宽度。
     init(width: CGFloat, expanded: Bool, multi: Bool, filtered: Bool, compact: Bool) {
-        spacing = compact || width < 1340 ? 12 : 18
+        spacing = compact ? 12 : 12 + min(6, max(0, (width - 1280) / 12))
         scopeWidth = 76
         // 两侧边距、右侧四个按钮、剪贴板与收藏、筛选和组间距。
         let fixed = 2 * HistoryView.cardInset + 118 + 168 + (filtered ? 95 : 36) + 3 * spacing
         let available = width - fixed - scopeWidth
-        let fullStatus = multi ? Self.multipleWidth : Self.singleWidth
+        let minimumStatus: CGFloat = multi ? 108 : 70
         let fullSearch: CGFloat = expanded ? 320 : 200
-        let fullKinds: CGFloat = 390, menu: CGFloat = 120
-        compactStatus = compact || available - fullStatus - fullSearch < fullKinds
-        let remaining = available - (compactStatus ? (multi ? 120 : 32) : fullStatus)
-        // 在完整搜索与紧凑搜索之间连续伸缩，避免视口多出一个点时导航突然缩短。
-        let narrowSearch: CGFloat = expanded ? 240 : 160
-        let desired = compact ? narrowSearch : min(fullSearch, max(narrowSearch, remaining - 220))
-        searchWidth = max(100, min(desired, remaining - menu))
-        navigationWidth = remaining - searchWidth
-        compactKinds = compact || navigationWidth < fullKinds
+        let minimumNavigation: CGFloat = 120
+        let narrowSearch: CGFloat = expanded ? 224 : 160
+        let desired = compact ? narrowSearch : min(fullSearch, max(narrowSearch, available - minimumStatus - 390))
+        searchWidth = max(100, min(desired, available - minimumStatus - minimumNavigation))
+        let remaining = available - searchWidth - minimumStatus
+        // 增加窗口宽度时，状态区只分走新增空间的一部分，分类视口连续变宽。
+        let statusGrowth = max(0, remaining - (multi ? 232 : 390)) * (multi ? 0.85 : 0.5)
+        statusWidth = compact ? minimumStatus : min(multi ? 300 : 164, minimumStatus + statusGrowth)
+        navigationWidth = available - searchWidth - statusWidth
+        compactStatus = compact || statusWidth < (multi ? 276 : 136)
+        compactKinds = compact || navigationWidth < (filtered ? 490 : 470)
     }
 }
 
@@ -497,11 +505,11 @@ private struct HistoryEmptyState: View {
             Text(loading ? "正在读取历史…" : searched || filtered ? "没有匹配的记录" : model.favorites ? "收藏常用内容，随时取用" : !model.activeCategories.isEmpty ? "这个分类还没有记录" : "下一次复制，就从这里开始")
                 .font(.system(size: 16, weight: .semibold))
             if !loading {
-                Text(searched || filtered ? "试试其他关键词，或清除筛选条件。" : model.favorites ? "选中记录后点按星标，或右键选择“收藏”。" : !model.activeCategories.isEmpty ? "将记录拖到分类标签，即可加入这个分类。" : "复制文字、链接、图片或文件后，会自动显示在这里。")
+                Text(searched ? "试试其他关键词，或清除搜索。" : filtered ? "可以清除面板筛选后再查看。" : model.favorites ? "选中记录后点按星标，或右键选择“收藏”。" : !model.activeCategories.isEmpty ? "将记录拖到分类标签，即可加入这个分类。" : "复制文字、链接、图片或文件后，会自动显示在这里。")
                     .font(.system(size: 12)).foregroundStyle(.secondary).multilineTextAlignment(.center)
                 HStack(spacing: 12) {
                     if searched { Button("清除搜索") { input.literal = ""; model.searchChanged() } }
-                    if filtered { Button("清除筛选") { model.clearHistoryFilters() } }
+                    if (searched || filtered) && model.hasPanelHistoryFilters { Button("清除面板筛选") { model.clearHistoryFilters() } }
                     if !searched && !filtered && (model.favorites || !model.activeCategories.isEmpty) {
                         Button("查看剪贴板") { model.selectKind(nil) }
                     }
@@ -534,7 +542,7 @@ private struct HistoryToolbarStatus: View {
                     .disabled(status.switching).transition(.opacity)
             }
             else { HistoryStatusSlot(model: model, entry: entry, compact: compact).transition(.opacity) }
-        }.frame(width: compact ? nil : multi ? HistoryToolbarLayout.multipleWidth : HistoryToolbarLayout.singleWidth, alignment: .trailing)
+        }.frame(maxWidth: .infinity, alignment: .trailing)
             .animation(reduceMotion ? nil : .easeInOut(duration: 0.12), value: multi)
             // 优先级1–4的状态变化朗读给VoiceOver；焦点提示不打断朗读，by AI.Coding。
             .onChange(of: entry) { _, entry in
@@ -562,9 +570,14 @@ private struct HistoryStatusSlot: View {
                         if entry.level == .hint, model.historyFocus == .results, model.settings.defaultAction == .directPaste, let icon = targetIcon {
                             Image(nsImage: icon).resizable().frame(width: 14, height: 14).accessibilityHidden(true)
                         }
-                        if !compact { Text(entry.text).lineLimit(1).truncationMode(.tail).foregroundStyle(entry.level == .hint ? Color.secondary : Color.primary) }
+                        if !compact || entry.level == .hint {
+                            Text(compact && entry.level == .hint ? model.shortReturnHint ?? entry.text : entry.text)
+                                .lineLimit(1).truncationMode(.tail).foregroundStyle(entry.level == .hint ? Color.secondary : Color.primary)
+                        }
                     }
-                }.font(.system(size: LCStyle.FontSize.meta, weight: .medium)).frame(maxWidth: compact ? 28 : .infinity, minHeight: 28, alignment: compact ? .center : .trailing).contentShape(Rectangle())
+                }.font(.system(size: LCStyle.FontSize.meta, weight: .medium))
+                    .frame(maxWidth: compact && entry?.level != .hint ? 28 : .infinity, minHeight: 28, alignment: compact ? .center : .trailing)
+                    .contentShape(Rectangle())
             }.buttonStyle(.plain).foregroundStyle(entry.map { Self.tint($0.level) } ?? Color.secondary).disabled(!detailAvailable)
                 .help(model.ignoreDescription.isEmpty ? entry?.text ?? "" : model.ignoreDescription)
                 .accessibilityLabel(entry?.text ?? HistoryView.statusLabel(model.status))
@@ -616,11 +629,13 @@ private struct HistoryMultiSelectBar: View {
     var body: some View {
         let blocked = model.items.contains { value.selectedIDs.contains($0.id) && ($0.kind == .image || $0.kind == .mixed) }
         let favorite = value.favoriteState == .all
+        let action = model.settings.defaultAction
+        let title = action.historyJoinTitle
         if compact {
             HStack(spacing: 2) {
                 if failure { errorButton }
                 Menu {
-                    joinMenu(blocked)
+                    Menu(title) { joinItems(action) }.disabled(blocked)
                     Button("加入粘贴队列") { model.startPasteQueue(model.pickedSelection) }
                     Menu("加入分类") { SelectedCategoryItems(model: model, value: value, divided: true) }.disabled(categoryDisabled)
                     Button(value.favoriteState.favoriteTitle) { model.change(.favorites(model.orderedSelection, !favorite)) }.disabled(!model.canDisplayContents)
@@ -634,9 +649,9 @@ private struct HistoryMultiSelectBar: View {
             HStack(spacing: 2) {
                 if failure { errorButton }
                 Text("已选 \(value.selectedCount) 项").font(.system(size: 12, weight: .medium)).lineLimit(1).padding(.trailing, 4)
-                Menu { joinItems } label: { barIcon("text.append") }
+                Menu { joinItems(action) } label: { barIcon("text.append") }
                     .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize()
-                    .disabled(blocked).help(blocked ? "合并粘贴：所选内容包含无文本项目" : "合并粘贴").accessibilityLabel("合并粘贴")
+                    .disabled(blocked).help(blocked ? "\(title)：所选内容包含无文本项目" : title).accessibilityLabel(title)
                 ToolbarIconButton(symbol: "list.number", help: "加入粘贴队列：每按一次 \(model.pasteQueueShortcutLabel) 依次\(model.pasteQueueActionLabel)", label: "加入粘贴队列") { model.startPasteQueue(model.pickedSelection) }
                 Menu { SelectedCategoryItems(model: model, value: value, divided: true) } label: { barIcon("folder") }
                     .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize().disabled(categoryDisabled).help("加入分类").accessibilityLabel("加入分类")
@@ -653,13 +668,10 @@ private struct HistoryMultiSelectBar: View {
         ToolbarIconButton(symbol: "exclamationmark.triangle.fill", tint: .orange, help: "查看错误") { model.showingStatusDetail.toggle() }
             .popover(isPresented: $model.showingStatusDetail, arrowEdge: .top) { HistoryStatusDetail(model: model, entry: model.statusEntry(queryEmpty: true)) }
     }
-    @ViewBuilder private func joinMenu(_ blocked: Bool) -> some View {
-        Menu("合并粘贴") { joinItems }.disabled(blocked)
-    }
     /// 图标菜单直接列出合并方式：一次点击加一次选择，by AI.Coding。
-    private var joinItems: some View {
+    private func joinItems(_ action: PasteAction) -> some View {
         ForEach(JoinStyle.allCases, id: \.self) { style in
-            Button(style.title) { style == .newline ? model.perform() : model.perform(.plainText, join: style) }
+            Button(style.title) { model.perform(style == .newline ? nil : .plainText, action: action, join: style) }
         }
     }
     private func barIcon(_ symbol: String) -> some View {
@@ -737,7 +749,7 @@ private struct HistoryMoreMenu: View {
             Button("设置… · ⌘,") { model.openSettings?() }
             Button("清空普通历史…", role: .destructive) { model.change(.clearOrdinary) }
             Divider(); Button("退出 LocalClip") { model.quitApplication?() }.keyboardShortcut("q", modifiers: .command)
-        } label: { HistoryActionSymbol(symbol: "ellipsis").foregroundStyle(.secondary).frame(width: 28, height: 28).contentShape(Circle()) }
+        } label: { HistoryToolbarMoreIcon() }
             // borderlessButton 由 AppKit 按自身尺寸绘制图标，改用 SwiftUI 渲染标签以与相邻按钮同尺寸，by AI.Coding。
             .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize().help("更多").accessibilityLabel("更多")
             .background { PanelConfirmationPresenter.Marker() }
@@ -1215,22 +1227,23 @@ struct ClipCard: View, Equatable {
     /// 菜单独立展开，避免单个SwiftUI泛型表达式超出编译器推断范围，by AI.Coding。
     private var menuCard: some View {
         interactiveCard.contextMenu {
+                let action = model.settings.defaultAction
                 // 四组：使用／整理／查看／删除；快捷键由系统在右侧显示，按键仍由键盘监听处理，不另外绑定执行，by AI.Coding。
                 Button("直接粘贴") { if !model.selectedIDs.contains(item.id) { model.select(item.id) }; model.perform(action: .directPaste) }.disabled(hidden)
                 Button("原格式复制") { if !model.selectedIDs.contains(item.id) { model.select(item.id) }; model.perform(.original, action: .copy) }
                 // 与原格式复制共用选择规则和输出管线；无文本项由整组校验拒绝，绝不静默跳过。
                 Button("纯文本复制") { if !model.selectedIDs.contains(item.id) { model.select(item.id) }; model.perform(.plainText, action: .copy) }.disabled(hidden)
-                Button("转换后粘贴…") { if !model.selectedIDs.contains(item.id) { model.select(item.id) }; model.showTransformMenu() }
+                Button(action.historyTransformTitle + "…") { if !model.selectedIDs.contains(item.id) { model.select(item.id) }; model.showTransformMenu() }
                     .keyboardShortcut("t", modifiers: .command)
                     .disabled(item.kind == .image || item.kind == .file)
                 // 多选时才出现；换行沿用原有合并（含原格式），其余只输出纯文本；含图片时整组置灰，by AI.Coding。
                 if selectionCount > 1 && selected {
                     let blocked = selectionHasNonText
-                    Menu("合并粘贴") {
+                    Menu(action.historyJoinTitle) {
                         ForEach(JoinStyle.allCases, id: \.self) { style in
-                            Button(style.title) { style == .newline ? model.perform() : model.perform(.plainText, join: style) }
+                            Button(style.title) { model.perform(style == .newline ? nil : .plainText, action: action, join: style) }
                         }
-                    }.disabled(blocked).help(blocked ? "所选内容包含无文本项目" : "按所选方式合并后粘贴")
+                    }.disabled(blocked).help(blocked ? "所选内容包含无文本项目" : "按所选方式合并后\(action.historyOutputVerb)")
                     Button("加入粘贴队列") { model.startPasteQueue(model.pickedSelection) }
                         .help("每按一次 \(model.pasteQueueShortcutLabel) 依次\(model.pasteQueueActionLabel)")
                 }
@@ -1256,7 +1269,7 @@ struct ClipCard: View, Equatable {
                 // 显式详情入口同步完成选择，再开启目标详情。
                 Button("详情") { model.showDetail(id: item.id) }.keyboardShortcut("i", modifiers: .command)
                 Button("钉在屏幕上") { model.pinClip(item.id) }.disabled(hidden)
-                Button("在历史管理中显示") { model.openHistoryManager?(model.selectedIDs.contains(item.id) ? model.orderedSelection : [item.id]) }
+                Button("在历史管理中显示") { model.revealInHistoryManager?(item.id, model.selectedIDs.contains(item.id) ? model.orderedSelection : [item.id]) }
                 Menu("定位") {
                     Button("在历史中定位") { model.select(item.id); model.jumpToHistory() }.keyboardShortcut("g", modifiers: .command)
                     if !categories.isEmpty {
@@ -1326,12 +1339,6 @@ struct ClipCard: View, Equatable {
                         fileText = nil; thumbnailState = .loading
                     }
                     fileVersion = version; checkedFileGeneration = previewGeneration
-                    // 原件无法预览时使用首项的副本或随文件 URL 保存的图片，by AI.Coding。
-                    let savedCopy: () async -> URL? = { [model, id = item.id] in
-                        guard detail?.savedFileCopyIndexes.contains(0) == true,
-                              let copy = try? await model.store.exportAccess(id: id) else { return nil }
-                        return await Task.detached(priority: .utility) { try? copy.savedFileURL(index: 0) }.value
-                    }
                     let applyPreview: (FileCardPreview) -> Void = { result in
                         switch result {
                         case .text(let text):
@@ -1344,7 +1351,7 @@ struct ClipCard: View, Equatable {
                         }
                     }
                     guard let version, let url = version.references.first else {
-                        let fallback = await FileCardPreview.fallback(item: detail?.payload.items.first, savedCopy: await savedCopy())
+                        let fallback = await model.fallbackFileCardPreview(detail)
                         guard !Task.isCancelled, model.contains(item.id) else { return }
                         applyPreview(fallback); return
                     }
@@ -1359,7 +1366,7 @@ struct ClipCard: View, Equatable {
                     guard !Task.isCancelled else { return }
                     switch (current, result) {
                     case (false, _), (_, .unavailable):
-                        let fallback = await FileCardPreview.fallback(item: detail?.payload.items.first, savedCopy: await savedCopy())
+                        let fallback = await model.fallbackFileCardPreview(detail)
                         guard !Task.isCancelled, model.contains(item.id) else { return }
                         applyPreview(fallback)
                     default:
@@ -1560,7 +1567,9 @@ struct ClipInspector: View {
                     }
                     if detail.summary.kind != .image && (!hasOCR || detail.payload.plainText != nil) {
                         Button { model.showTransformMenu(ids: [detail.summary.id]) } label: { Label("转换", systemImage: "wand.and.stars") }
-                            .buttonStyle(ToolbarTabStyle(selected: true)).disabled(detail.payload.plainText == nil).help("转换后粘贴 · ⌘T")
+                            .buttonStyle(ToolbarTabStyle(selected: true)).disabled(detail.payload.plainText == nil)
+                            .help(model.settings.defaultAction.historyTransformTitle + " · ⌘T")
+                            .accessibilityLabel(model.settings.defaultAction.historyTransformTitle)
                     }
                     // 默认输出格式为主按钮，放在最右侧，与面板 Return 的默认结果一致，by AI.Coding。
                     if model.settings.defaultFormat == .plainText { copyButton("原格式复制", .original, enabled: true); copyButton("纯文本复制", .plainText, enabled: detail.payload.plainText != nil) }
@@ -1679,6 +1688,13 @@ struct ClipRecordInfo: View {
     static func line(_ detail: ClipDetail) -> String {
         "\(HistoryView.sourceName(detail.summary.source)) · 复制 \(detail.summary.copyCount) 次 · 最近 \(time(detail.summary.lastCopiedAt)) · \(HistoryViewModel.bytes(detail.payload.byteCount))"
     }
+    struct SourceLine: View {
+        let detail: ClipDetail
+        var body: some View {
+            Text(ClipRecordInfo.line(detail)).font(.caption).foregroundStyle(Color(nsColor: .labelColor)).lineLimit(2)
+                .help("\(HistoryView.sourceDescription(detail.summary.source))\n\(detail.payload.items.count) 项 · 格式：\(ClipRecordInfo.formats(detail))")
+        }
+    }
     private func row(_ label: String, _ value: String) -> some View {
         GridRow {
             Text(label).foregroundStyle(.secondary).gridColumnAlignment(.trailing)
@@ -1697,7 +1713,9 @@ struct ClipRecordInfo: View {
             let notes = (detail.summary.kind == .file ? [fileNote, finderNote] : [])
                 + (detail.payload.items.contains(where: { !Set($0.declaredTypes).subtracting(SupportedType.all).isEmpty }) ? ["仅保留支持格式，附加私有格式未保存"] : [])
             if !notes.isEmpty {
-                Label(notes.joined(separator: "\n"), systemImage: "info.circle").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                // 恢复说明影响实际交付，用系统正文色保持小字可读性，视觉层级由字号区分。
+                Label(notes.joined(separator: "\n"), systemImage: "info.circle").font(.caption)
+                    .foregroundStyle(Color(nsColor: .labelColor)).fixedSize(horizontal: false, vertical: true)
             }
         }
     }
@@ -1799,6 +1817,11 @@ private struct HistoryActionSymbol: View {
             .font(.system(size: size, weight: .medium)).imageScale(.medium)
             .symbolRenderingMode(.monochrome)
             .frame(width: size, height: size)
+    }
+}
+struct HistoryToolbarMoreIcon: View {
+    var body: some View {
+        HistoryActionSymbol(symbol: "ellipsis").foregroundStyle(.secondary).frame(width: 28, height: 28).contentShape(Circle())
     }
 }
 struct ToolbarIconButton: View {

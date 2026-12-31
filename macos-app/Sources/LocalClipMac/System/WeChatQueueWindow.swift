@@ -7,10 +7,15 @@ import LocalClipCore
 struct WeChatQueueWindow {
     /// 首次查询的结果决定可用的目标身份，不允许通信失败后补认另一个输入框，by AI.Coding。
     enum FocusPolicy { case element, window, stop }
-    static func focusPolicy(_ status: AXError, validElement: Bool, initial: [UInt32], current: [UInt32]?) -> FocusPolicy {
+    static func focusPolicy(_ status: AXError, role: String?, initial: [UInt32], current: [UInt32]?) -> FocusPolicy {
         guard initial == current else { return .stop }
-        if status == .success { return validElement ? .element : .stop }
+        if status == .success { return hasControlIdentity(role) ? .element : .stop }
         return isUnavailable(status) ? .window : .stop
+    }
+    /// AX 成功返回窗口或应用时只能证明粗粒度身份，保留本项供用户手动粘贴。
+    static func hasControlIdentity(_ role: String?) -> Bool {
+        guard let role, !role.isEmpty else { return false }
+        return role != kAXWindowRole && role != kAXApplicationRole
     }
     enum Identity: Equatable {
         case accessibility(AXUIElement)
@@ -35,8 +40,6 @@ struct WeChatQueueWindow {
         guard allowsWindowCheck(for: target, secureInput: IsSecureEventInputEnabled()) else { return nil }
         return inputCounts()
     }
-    var inputUnchanged: Bool { input == Self.inputCounts() }
-
     /// 捕获与复查使用相同的窗口来源，不能在有歧义时改用进程身份。
     static func capture(target: TargetToken, input: [UInt32]) -> Self? {
         guard let window = currentWindow(target), inputSnapshot(for: target) == input else { return nil }

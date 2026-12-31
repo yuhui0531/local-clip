@@ -2,10 +2,12 @@ import CSQLite
 import Foundation
 
 extension HistoryStore {
-    /// 旧库仅在后台补建派生数据。游标按已检查的记录推进，即使某段正文无法生成索引也不重复扫描。
+    /// 已知损坏行优先限批修复，其他缺行仍按原游标补建。
     func rebuildLongTextIndex(limit: Int) throws -> Int {
         longTextRepairPending = false
-        guard !longTextRebuildFinished, sqlite3_libversion_number() >= 3_043_000 else { return 0 }
+        let repairing = !damagedLongTextIndexIDs.isEmpty
+        guard !longTextWaitingForSpace, repairing || !longTextRebuildFinished,
+              sqlite3_libversion_number() >= 3_043_000 else { return 0 }
         try Task.checkCancellation()
         let size = min(8, max(1, limit))
         let eligible = """
@@ -15,22 +17,33 @@ extension HistoryStore {
             """
         let missing = " AND NOT EXISTS(SELECT 1 FROM long_text_index i WHERE i.clipID=t.clipID)"
         do {
-            // 先读元数据，空批次不取写锁，也不触发建表。复用 (clipID,itemIndex) 的顺序。
-            let ids = try strategy.read { db in
-                let absent = try LongTextIndex.exists(db) ? missing : ""
-                return try db.rows("""
-                    SELECT t.clipID FROM text_content t WHERE t.clipID>? AND \(eligible)\(absent)
-                    ORDER BY t.clipID LIMIT ?
-                    """, [.text(longTextRebuildAfter ?? ""), .integer(Int64(size + 1))]).map { $0.text("clipID") }
+            let ids: [ClipID]
+            if repairing {
+                // 只查已发现的损坏行，不额外扫描健康索引。
+                ids = Array(damagedLongTextIndexIDs.sorted().prefix(size))
+            } else {
+                // 先读元数据，空批次不取写锁，也不触发建表。复用 (clipID,itemIndex) 的顺序。
+                ids = try strategy.read { db in
+                    let absent = try LongTextIndex.exists(db) ? missing : ""
+                    return try db.rows("""
+                        SELECT t.clipID FROM text_content t WHERE t.clipID>? AND \(eligible)\(absent)
+                        ORDER BY t.clipID LIMIT ?
+                        """, [.text(longTextRebuildAfter ?? ""), .integer(Int64(size + 1))]).map { $0.text("clipID") }
+                }
             }
             guard !ids.isEmpty else { longTextRebuildFinished = true; return 0 }
             var checked = 0
             try commitLongTextIndex { db in
                 // 跨连接写入或替换数据库后，只使用本次写事务内重新核对的正文。
-                let absent = try LongTextIndex.exists(db) ? missing : ""
+                let hasTable = try LongTextIndex.exists(db)
+                let absent = hasTable && !repairing ? missing : ""
                 var bytes: Int64 = 0
                 for id in ids.prefix(size) {
                     try Task.checkCancellation()
+                    if repairing, hasTable, try LongTextIndex.hasValidSketch(db, id: id) {
+                        checked += 1
+                        continue
+                    }
                     let key: [SQLValue] = [.text(id)]
                     let length = try db.scalarInt("""
                         SELECT octet_length(t.normalizedText) FROM text_content t
@@ -47,8 +60,12 @@ extension HistoryStore {
                 }
                 try Task.checkCancellation()
             }
-            if checked > 0 { longTextRebuildAfter = ids[checked - 1] }
-            longTextRebuildFinished = checked == ids.count
+            if repairing {
+                damagedLongTextIndexIDs.subtract(ids.prefix(checked))
+            } else {
+                if checked > 0 { longTextRebuildAfter = ids[checked - 1] }
+                longTextRebuildFinished = checked == ids.count
+            }
             return checked
         } catch is CancellationError {
             throw CancellationError()
@@ -56,7 +73,9 @@ extension HistoryStore {
             throw StoreError.postCommitUnavailable
         } catch {
             // 配额、磁盘或可选表异常时停止本轮补建，仍可通过原始索引完整检索。
-            if error as? StoreError == .quotaExceeded { longTextWaitingForSpace = true }
+            if let failure = error as? StoreError, failure == .quotaExceeded || failure == .diskFull {
+                longTextWaitingForSpace = true
+            }
             longTextRebuildFinished = true
             return 0
         }

@@ -3,6 +3,7 @@ import Foundation
 
 final class SearchRepairSession {
     let db: SQLiteConnection
+    var verifiedStamp: HistoryStore.DatabaseStamp?
     private(set) var repaired = 0
     private var cursor: (id: ClipID, index: Int64)?
     private static let textTypes = "'public.utf8-plain-text','public.url','public.rtf','public.html','public.file-url'"
@@ -20,8 +21,45 @@ final class SearchRepairSession {
         try db.mapRows(sql, values) { row in try transform(self, row) }
     }
 
-    /// 每次最多8个缺失项目；只读取可提取文字的表示，不读取同项的图片BLOB。
-    func repairBatch(extract: (PasteboardItemValue) -> String?) throws -> Int {
+    struct VerifiedTextItem {
+        let value: PasteboardItemValue
+        let versions: [String]
+        var byteCount: Int { value.representations.reduce(0) { $0 + $1.data.count } }
+    }
+
+    struct DerivedText {
+        let plain: String
+        let normalized: String
+    }
+
+    /// 同一请求重试时才复用派生结果。每次仍先从当前库核验该项的原始字节。
+    final class TextCache {
+        private struct Key: Hashable { let id: ClipID; let index: Int64 }
+        private struct Entry { let versions: [String]; let text: DerivedText; let bytes: Int }
+        private var entries: [Key: Entry] = [:]
+        private var retainedBytes = 0
+
+        func derive(_ id: ClipID, _ index: Int64, _ item: VerifiedTextItem,
+                    extract: (PasteboardItemValue) -> String?) -> DerivedText {
+            let key = Key(id: id, index: index)
+            if let entry = entries[key], entry.versions == item.versions { return entry.text }
+            if let replaced = entries.removeValue(forKey: key) { retainedBytes -= replaced.bytes }
+            let plain = extract(item.value) ?? ""
+            let text = DerivedText(plain: plain, normalized: SearchNormalizer.normalize(plain))
+            let bytes = plain.utf8.count + text.normalized.utf8.count
+            guard item.byteCount >= 8192, bytes <= 512 * 1024 else { return text }
+            if entries.count >= 64 || retainedBytes + bytes > 4 * 1024 * 1024 {
+                entries.removeAll(keepingCapacity: true)
+                retainedBytes = 0
+            }
+            entries[key] = Entry(versions: item.versions, text: text, bytes: bytes)
+            retainedBytes += bytes
+            return text
+        }
+    }
+
+    /// 每批至少前进一项。小项可合批，大表示在下次继续，避免多次解码连占 actor。
+    func repairBatch(derive: (ClipID, Int64, VerifiedTextItem) -> DerivedText) throws -> Int {
         try Task.checkCancellation()
         let after = cursor == nil ? "" : " AND (r.clipID,r.itemIndex)>(?,?)"
         let values: [SQLValue] = cursor.map { [.text($0.id), .integer($0.index)] } ?? []
@@ -35,18 +73,23 @@ final class SearchRepairSession {
         if missing.isEmpty, cursor != nil {
             // 每轮仅重查一次前段，包含让出actor期间恢复到游标之前的旧记录，by AI.Coding。
             cursor = nil
-            return try repairBatch(extract: extract)
+            return try repairBatch(derive: derive)
         }
+        let deadline = ContinuousClock.now + .milliseconds(8)
+        var processed = 0, bytes = 0
         for row in missing {
             try Task.checkCancellation()
             let id = row.text("clipID"), index = row.int("itemIndex")
-            let item = try Self.textItem(db, id: id, index: index)
-            let text = extract(item) ?? ""
-            try db.run("INSERT INTO search_repair SELECT id,?,?,?,contentHash FROM clips WHERE id=?", [.integer(index), .text(text), .text(SearchNormalizer.normalize(text)), .text(id)])
+            let item = try Self.verifiedTextItem(db, id: id, index: index)
+            let text = derive(id, index, item)
+            try db.run("INSERT INTO search_repair SELECT id,?,?,?,contentHash FROM clips WHERE id=?", [.integer(index), .text(text.plain), .text(text.normalized), .text(id)])
             cursor = (id, index)
+            processed += 1
+            bytes += item.byteCount
+            if bytes >= 256 * 1024 || ContinuousClock.now >= deadline { break }
         }
-        repaired += missing.count
-        return missing.count
+        repaired += processed
+        return processed
     }
 
     /// 只有原始 HTML 能证明旧索引是否把属性当成了正文。只遍历表示的覆盖索引，不扫描普通长文。
@@ -115,11 +158,24 @@ final class SearchRepairSession {
 
     /// 保留原始类型以识别图片的空白备用表示；只加载文字字节并校验长度、内容哈希。
     static func textItem(_ db: SQLiteConnection, id: ClipID, index: Int64) throws -> PasteboardItemValue {
-        let rows = try db.rows("""
+        try decodeTextItem(textRows(db, id: id, index: index))
+    }
+
+    static func verifiedTextItem(_ db: SQLiteConnection, id: ClipID, index: Int64) throws -> VerifiedTextItem {
+        let rows = try textRows(db, id: id, index: index)
+        let value = try decodeTextItem(rows)
+        return VerifiedTextItem(value: value, versions: rows.flatMap { [$0.text("type"), $0.text("blobDigest")] })
+    }
+
+    private static func textRows(_ db: SQLiteConnection, id: ClipID, index: Int64) throws -> [[String: SQLValue]] {
+        try db.rows("""
             SELECT type,payload,byteCount,blobDigest FROM representations
             LEFT JOIN blobs ON digest=blobDigest AND type IN(\(textTypes))
-            WHERE clipID=? AND itemIndex=?
+            WHERE clipID=? AND itemIndex=? ORDER BY type
             """, [.text(id), .integer(index)])
+    }
+
+    private static func decodeTextItem(_ rows: [[String: SQLValue]]) throws -> PasteboardItemValue {
         let representations = try rows.compactMap { row -> Representation? in
             try Task.checkCancellation()
             if ImageTextJob.imageTypes.contains(row.text("type")) { return nil }

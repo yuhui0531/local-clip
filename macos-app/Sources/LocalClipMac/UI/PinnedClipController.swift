@@ -31,8 +31,8 @@ import LocalClipCore
 
     private let store: any HistoryRepository
     private let clock: any ClipClock
-    private let onCopy: (ClipID) async -> PasteResult
-    private let onPaste: (ClipID) async -> PasteResult
+    private let onCopy: (ClipID) async -> PasteOutcome
+    private let onPaste: (ClipID) async -> PasteOutcome
     private let onFeedback: (String, Bool) -> Void
     private let sleep: @Sendable (Duration) async throws -> Void
 
@@ -53,8 +53,8 @@ import LocalClipCore
     init(store: any HistoryRepository,
          clock: any ClipClock = SystemClock(),
          initialSettings: SettingsSnapshot = SettingsSnapshot(),
-         onCopy: @escaping (ClipID) async -> PasteResult,
-         onPaste: @escaping (ClipID) async -> PasteResult,
+         onCopy: @escaping (ClipID) async -> PasteOutcome,
+         onPaste: @escaping (ClipID) async -> PasteOutcome,
          onFeedback: @escaping (String, Bool) -> Void = { _, _ in },
          sleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }) {
         self.store = store
@@ -354,14 +354,15 @@ import LocalClipCore
         Task { [weak self] in
             guard let self else { return }
             defer {
-                if let current = self.entries[id] {
-                    current.actionBusy = false
-                    current.window.setBusy(false)
+                if self.entries[id] === entry {
+                    entry.actionBusy = false
+                    entry.window.setBusy(false)
                 }
             }
-            guard let current = self.entries[id], current.loadTask == nil, current.summary?.outputFingerprint == displayed else { return }
-            let result = action == .copy ? await self.onCopy(id) : await self.onPaste(id)
-            if result == .failed("内容已删除或到期，请重新选择") {
+            guard self.entries[id] === entry, entry.loadTask == nil, entry.summary?.outputFingerprint == displayed else { return }
+            let outcome = action == .copy ? await self.onCopy(id) : await self.onPaste(id)
+            // 只关闭本次输出对应的失效卡片；异步期间可能已取消并重新钉住。
+            if self.entries[id] === entry, case .failed(.missingContent) = outcome {
                 self.unpin(id)
             }
         }

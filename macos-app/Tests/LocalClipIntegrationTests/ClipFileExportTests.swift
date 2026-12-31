@@ -23,6 +23,42 @@ import UniformTypeIdentifiers
         return value.rtf(from: NSRange(location: 0, length: value.length), documentAttributes: [:])!
     }
 
+    /// 原件可读时仍输出原路径。回退后只有同一个原件的双表示随副本更新，by AI.Coding。
+    @Test(arguments: ["same-file", "independent-page", "independent-file"])
+    func restoredFileRewritesOnlyEquivalentURLRepresentation(_ mode: String) async throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? fm.removeItem(at: root) }
+        let store = try store(root)
+        let source = root.appendingPathComponent("source 图.png")
+        let bytes = Data([1, 2, 3])
+        try bytes.write(to: source)
+        var fileAlias = try #require(URLComponents(url: source, resolvingAgainstBaseURL: false))
+        fileAlias.host = "localhost"
+        let alias = try #require(fileAlias.url)
+        let independent = mode == "independent-page" ? "https://example.com/page" : root.appendingPathComponent("other.png").absoluteString
+        let link = Data((mode == "same-file" ? alias.absoluteString : independent).utf8)
+        let original = Data(source.absoluteString.utf8)
+        let id = try await ingest(store, [.init(SupportedType.fileURL, original), .init(SupportedType.url, link)])
+        let access = try await store.exportAccess(id: id)
+        let available = try await store.loadPayload(id: id, at: SystemClock().now())
+        #expect(available.fileURLs == [source])
+        #expect(available.items.first?.representations.first { $0.type == SupportedType.url }?.data == link)
+        #expect(try access.itemData(index: 0, type: SupportedType.url) == link)
+
+        try fm.removeItem(at: source)
+        let restored = try await store.loadPayload(id: id, at: SystemClock().now())
+        let restoredURL = try #require(restored.fileURLs?.first)
+        #expect(restoredURL != source)
+        #expect(try Data(contentsOf: restoredURL) == bytes)
+        let restoredData = Data(restoredURL.absoluteString.utf8)
+        let expectedLink = mode == "same-file" ? restoredData : link
+        #expect(restored.items.count == 1)
+        #expect(restored.items.first?.representations.first { $0.type == SupportedType.url }?.data == expectedLink)
+        #expect(try access.itemData(index: 0, type: SupportedType.fileURL) == restoredData)
+        #expect(try access.itemData(index: 0, type: SupportedType.url) == expectedLink)
+    }
+
     /// 无需系统拖动会话或剪贴板，直接验证 HTML 文件承诺和写出字节。
     @Test(arguments: [0, ContentInspector.markupLimit + 1])
     func imageOnlyHTMLPromisePreservesOriginalBytes(_ padding: Int) async throws {

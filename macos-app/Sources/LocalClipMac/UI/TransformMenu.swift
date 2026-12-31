@@ -3,6 +3,13 @@ import AppKit
 import SwiftUI
 import LocalClipCore
 
+/// 菜单文案和明确分派的动作共用同一个输出动词，by AI.Coding。
+extension PasteAction {
+    var historyOutputVerb: String { self == .copy ? "复制" : "粘贴" }
+    var historyJoinTitle: String { "合并" + historyOutputVerb }
+    var historyTransformTitle: String { "转换后" + historyOutputVerb }
+}
+
 @MainActor final class TransformMenuController: NSObject, ObservableObject, NSWindowDelegate {
     let transforms = TextTransform.allCases
     let available: Set<TextTransform>
@@ -18,6 +25,9 @@ import LocalClipCore
     private let handler: (TextTransform, Bool) -> Void
     var onDismiss: (() -> Void)?
     var onParentClick: ((NSEvent) -> Bool)?
+
+    /// Option 临时改为复制时，标题也提示本次实际动作。
+    var outputTitle: String { (allowsCopyOnly && !optionHeld ? PasteAction.directPaste : .copy).historyTransformTitle }
 
     /// 可用性沿用内容判定；构造不创建窗口，便于无桌面副作用地验证选择与分派，by AI.Coding。
     init(available: Set<TextTransform>, reason: String?, allowsCopyOnly: Bool,
@@ -161,7 +171,7 @@ import LocalClipCore
     var body: some View {
         VStack(spacing: 0) {
             HStack {
-                Text("转换后粘贴").font(.system(size: 14, weight: .semibold))
+                Text(menu.outputTitle).font(.system(size: 14, weight: .semibold))
                 Spacer()
                 if menu.allowsCopyOnly {
                     Text("⌥ 仅复制").font(.system(size: 12))

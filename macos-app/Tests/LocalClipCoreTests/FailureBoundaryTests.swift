@@ -67,6 +67,36 @@ struct FailureBoundaryTests {
         _ = try await store.recover()
         try await expectPreview(9)
     }
+
+    @Test func capacityPreviewCanStopAtAProvenSubsetOrReclaimTheRest() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try HistoryStore(location: root)
+        let at = SystemClock().now()
+        var ids: [ClipID] = []
+        for value in [UInt8(1), 2] {
+            let payload = ClipboardPayload([.init([.init(SupportedType.png, Data(repeating: value, count: 384 * 1024))])])
+            ids.append(insertedID(try await store.ingest(.init(payload: payload), at: at)))
+        }
+        try #require(ids.allSatisfy { !$0.isEmpty })
+        let exports = root.appendingPathComponent("Exports")
+        try FileManager.default.createDirectory(at: exports, withIntermediateDirectories: true)
+        let filler = exports.appendingPathComponent("filler")
+        try Data().write(to: filler)
+        let handle = try FileHandle(forWritingTo: filler)
+        defer { try? handle.close() }
+        let quota = try await store.settings().quotaBytes
+        let room = quota - (try await store.usage().measuredTotal)
+
+        try handle.truncate(atOffset: UInt64(room + 128 * 1024))
+        #expect(try await store.canCapture())
+        #expect(await store.captureCapacityShortCircuitCount == 1)
+        try handle.truncate(atOffset: UInt64(room + 512 * 1024))
+        #expect(try await store.canCapture())
+        #expect(await store.captureCapacityPreviewCount == 2)
+        #expect(await store.captureCapacityShortCircuitCount == 1)
+        #expect(Set(try await store.search(.init()).items.map(\.id)) == Set(ids))
+    }
     #endif
 
     /// 全库恰好到容量但普通载荷可淘汰时，探测不得全局暂停或改变原库。

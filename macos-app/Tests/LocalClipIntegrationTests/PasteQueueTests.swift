@@ -9,9 +9,10 @@ import Testing
 @MainActor struct PasteQueueTests {
     private final class Recorder { var feedback: [(String, Bool)] = []; var registered = 0; var unregistered = 0 }
     private struct Harness { let root: URL, store: HistoryStore, raw: RawBoard, apps: FakeApplications, model: HistoryViewModel, recorder: Recorder, ids: [ClipID] }
-    private func harness(registerOK: Bool = true) async throws -> Harness {
+    private func harness(registerOK: Bool = true, access: (any PasteboardAccess)? = nil) async throws -> Harness {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        let store = try HistoryStore(location: root), raw = RawBoard(), board = MacPasteboardClient(access: raw), apps = FakeApplications()
+        let store = try HistoryStore(location: root), raw = RawBoard(), apps = FakeApplications()
+        let board = MacPasteboardClient(access: access ?? raw)
         let capture = CaptureCoordinator(board: board, store: store)
         let model = HistoryViewModel(store: store, capture: capture, paste: PasteCoordinator(board: board, applications: apps, store: store, capture: capture), derived: DerivedContentService(store: store))
         let recorder = Recorder(), now = SystemClock().now()
@@ -34,6 +35,9 @@ import Testing
         #expect(predicate(), "line \(line): position=\(h.model.pasteQueuePosition) active=\(h.model.pasteQueueActive) events=\(h.apps.events) feedback=\(h.recorder.feedback.map(\.0)) message=\(h.model.message)")
     }
     private func clipboard(_ raw: RawBoard) -> String? { raw.items.first?[SupportedType.string].map { String(decoding: $0, as: UTF8.self) } }
+    private var clipboardRaceIterations: Int {
+        ProcessInfo.processInfo.environment["LOCALCLIP_CLIPBOARD_RACE_MATRIX"] == "1" ? 100 : 1
+    }
 
     /// 只模拟微信窗口和输入计数，不查询真实桌面或发送按键。
     @Test func weChatRequiresSameWindowAndUninterruptedInput() {
@@ -63,14 +67,19 @@ import Testing
     /// 微信以首次焦点查询为准，超时、非本进程控件或查询期间发生输入都不得改投新焦点，by AI.Coding。
     @Test func weChatFocusCaptureFailsClosed() {
         let initial: [UInt32] = [1, 2, 3, 4, 5]
-        let changed: [UInt32] = [1, 3, 3, 4, 5]
-        #expect(WeChatQueueWindow.focusPolicy(.success, validElement: true, initial: initial, current: initial) == .element)
-        #expect(WeChatQueueWindow.focusPolicy(.noValue, validElement: false, initial: initial, current: initial) == .window)
-        #expect(WeChatQueueWindow.focusPolicy(.success, validElement: false, initial: initial, current: initial) == .stop)
-        #expect(WeChatQueueWindow.focusPolicy(.cannotComplete, validElement: false, initial: initial, current: initial) == .stop)
-        #expect(WeChatQueueWindow.focusPolicy(.noValue, validElement: false, initial: initial, current: changed) == .stop)
-        #expect(WeChatQueueWindow.focusPolicy(.success, validElement: true, initial: initial, current: changed) == .stop)
-        #expect(WeChatQueueWindow.focusPolicy(.success, validElement: true, initial: initial, current: nil) == .stop)
+        #expect(WeChatQueueWindow.focusPolicy(.success, role: "AXTextArea", initial: initial, current: initial) == .element)
+        #expect(WeChatQueueWindow.focusPolicy(.noValue, role: nil, initial: initial, current: initial) == .window)
+        for role in [nil, "AXWindow", "AXApplication"] {
+            #expect(WeChatQueueWindow.focusPolicy(.success, role: role, initial: initial, current: initial) == .stop)
+        }
+        #expect(WeChatQueueWindow.focusPolicy(.cannotComplete, role: nil, initial: initial, current: initial) == .stop)
+        #expect(WeChatQueueWindow.focusPolicy(.success, role: "AXTextArea", initial: initial, current: nil) == .stop)
+        for index in initial.indices {
+            var changed = initial
+            changed[index] += 1
+            #expect(WeChatQueueWindow.focusPolicy(.noValue, role: nil, initial: initial, current: changed) == .stop)
+            #expect(WeChatQueueWindow.focusPolicy(.success, role: "AXTextArea", initial: initial, current: changed) == .stop)
+        }
     }
 
     /// 未暴露 AX 窗口时，多个窗口、弹层遮挡或其他应用在前均不能投递。
@@ -112,6 +121,119 @@ import Testing
         #expect(clipboard(h.raw) == "newer" && session.events == 0 && h.apps.events == 0)
         #expect(h.model.pasteQueuePosition == (stage == "skipping" ? 1 : 0))
         #expect(h.recorder.feedback.last?.0.contains("剪贴板已变化") == true)
+        #expect(h.model.pasteQueueRetryAfterChange)
+        #expect(h.model.pasteQueueStatus?.contains("重试当前项") == true)
+    }
+
+    #if DEBUG
+    /// 长处理提示与普通换板重试共享同一队列项，连按不排入额外输出。
+    @Test func slowQueueRaceOffersRetryForTheSameItem() async throws {
+        let h = try await harness()
+        defer { h.model.stopPasteQueue(); try? FileManager.default.removeItem(at: h.root) }
+        h.model.showsQueuePanel = true
+        var release: CheckedContinuation<Void, Never>?
+        h.model.paste.outputPreparedForTesting = { await withCheckedContinuation { release = $0 } }
+        h.model.startPasteQueue(h.ids)
+        h.model.pasteQueueNext(target: h.apps.remembered)
+        try await until(h) { release != nil && h.model.pasteQueueProcessingItem == 1 }
+        h.model.pasteQueueNext(target: h.apps.remembered)
+        #expect(h.model.pasteQueueStatus == "正在处理第 1 项")
+        h.raw.user("external")
+        let first = release; release = nil; first?.resume()
+        try await until(h) { !h.model.pasteQueueBusy }
+        #expect(h.model.pasteQueueProcessingItem == nil && h.model.pasteQueueRetryAfterChange)
+        #expect(h.model.pasteQueueWarning?.contains("本项未完成") == true)
+        #expect(h.model.pasteQueuePosition == 0 && h.apps.events == 0 && clipboard(h.raw) == "external")
+        h.model.paste.outputPreparedForTesting = nil
+        h.model.pasteQueueNext(target: h.apps.remembered, retry: true)
+        h.model.pasteQueueNext(target: h.apps.remembered, retry: true)
+        try await until(h) { !h.model.pasteQueueBusy }
+        #expect(!h.model.pasteQueueRetryAfterChange)
+        #expect(h.model.pasteQueuePosition == 1 && h.apps.events == 1 && clipboard(h.raw) == "first")
+    }
+
+    /// 智能转换后误写防护保留换板重试，原文件恢复写入失败沿用普通错误，by AI.Coding。
+    @Test(arguments: [true, false])
+    func queueDistinguishesExternalCopyFromFileRestoreFailure(_ externalCopy: Bool) async throws {
+        let h = try await harness()
+        defer { h.model.stopPasteQueue(); h.model.capture.stop(); try? FileManager.default.removeItem(at: h.root) }
+        let file = h.root.appendingPathComponent("sample.swift"), code = "let answer = 42\n"
+        try Data(code.utf8).write(to: file)
+        let payload = ClipboardPayload([.init([.init(SupportedType.fileURL, Data(file.absoluteString.utf8))])])
+        guard case .inserted(let id) = try await h.store.ingest(.init(payload: payload), at: SystemClock().now()) else { throw StoreError.notFound }
+        try await h.model.start()
+        h.model.capture.stop()
+        h.model.updateSettings {
+            $0.smartCodeFilePaste = true
+            $0.smartPasteEditorBundleIDs = [h.apps.remembered.bundleID]
+        }
+        try await until(h) { h.model.contains(id) && h.model.settings.smartCodeFilePaste }
+        h.apps.targetKind = .text
+        var convertedAtSend = false
+        h.apps.beforeSend = { [weak apps = h.apps, raw = h.raw] in
+            convertedAtSend = raw.items.first?[SupportedType.string] == Data(code.utf8)
+            if externalCopy { raw.user("newer") }
+            else { raw.writeOK = false; apps?.permitted = false }
+        }
+        h.model.startPasteQueue([id, h.ids[0]])
+        h.model.pasteQueueNext(target: h.apps.remembered)
+        try await until(h) { !h.model.pasteQueueBusy }
+        #expect(convertedAtSend && h.model.pasteQueuePosition == 0 && h.apps.events == 0)
+        #expect(h.model.pasteQueueRetryAfterChange == externalCopy)
+        if externalCopy {
+            #expect(clipboard(h.raw) == "newer")
+            #expect(h.recorder.feedback.last?.0.contains("确认目标后重试当前项") == true)
+            h.apps.beforeSend = nil
+            h.model.pasteQueueNext(target: h.apps.remembered, retry: true)
+            try await until(h) { !h.model.pasteQueueBusy }
+            #expect(h.model.pasteQueuePosition == 1 && h.apps.events == 1 && clipboard(h.raw) == code)
+        } else {
+            #expect(h.recorder.feedback.last?.0 == "剪贴板已变化或复制失败，请重新选择（0/2）")
+        }
+    }
+
+    /// 竞争精确插在原生对象已构造完成、适配器即将清板的时刻，by AI.Coding。
+    @Test func newCopyDuringNativeObjectConstructionIsPreserved() async throws {
+        let native = NSPasteboard(name: .init("local.localclip.queue." + UUID().uuidString))
+        defer { native.releaseGlobally() }
+        let access = NativePasteboardAccess(native)
+        let h = try await harness(access: access)
+        defer { h.model.stopPasteQueue(); try? FileManager.default.removeItem(at: h.root) }
+        for attempt in 1...clipboardRaceIterations {
+            h.model.startPasteQueue(h.ids)
+            var countAfterCopy = native.changeCount
+            access.beforeClearingForTesting = {
+                native.clearContents()
+                #expect(native.setString("newer-\(attempt)", forType: .string))
+                countAfterCopy = native.changeCount
+            }
+            h.model.pasteQueueNext(target: h.apps.remembered)
+            try await until(h) { !h.model.pasteQueueBusy }
+            #expect(native.string(forType: .string) == "newer-\(attempt)" && native.changeCount == countAfterCopy)
+            #expect(h.apps.events == 0 && h.model.pasteQueuePosition == 0)
+            #expect(h.recorder.feedback.last?.0.contains("剪贴板已变化") == true)
+        }
+    }
+    #endif
+
+    /// 模拟发送前的标记请求返回旧代字节时剪贴板已经换代，by AI.Coding。
+    @Test func newCopyDuringReceiptReadPreventsSending() async throws {
+        let h = try await harness()
+        defer { h.model.stopPasteQueue(); try? FileManager.default.removeItem(at: h.root) }
+        for attempt in 1...clipboardRaceIterations {
+            h.model.startPasteQueue(h.ids)
+            h.apps.beforeSend = { [raw = h.raw] in
+                raw.afterRead = { [weak raw] type in
+                    guard type == NativePasteboardAccess.ownType, let raw else { return }
+                    raw.afterRead = nil
+                    raw.user("newer-\(attempt)")
+                }
+            }
+            h.model.pasteQueueNext(target: h.apps.remembered)
+            try await until(h) { !h.model.pasteQueueBusy }
+            #expect(clipboard(h.raw) == "newer-\(attempt)")
+            #expect(h.apps.events == 0 && h.model.pasteQueuePosition == 0)
+        }
     }
 
     /// 两项队列首项为图片，无法确定窗口时只复制，重新按键不覆盖，过期后不再指示手动粘贴。
@@ -124,6 +246,7 @@ import Testing
         try await until(h) { !h.model.historyBusy && h.model.contains(id) }
         h.model.showsQueuePanel = true
         h.model.startPasteQueue([id, h.ids[0]])
+        #expect(h.model.pasteQueueFileSourceHint == nil)
         let blocked = FakeApplications(), retry = FakeApplications()
         blocked.terminalFocusFailure = "无法确认输入位置，请在目标处按 ⌘V"
         var attempts = 0
@@ -209,8 +332,10 @@ import Testing
         try await until(h) { !h.model.historyBusy && h.model.contains(id) }
         let initial = try #require(h.model.items.first { $0.id == id })
         try #require(initial.fileCopyVersions?.count == urls.count)
+        #expect(h.model.pasteQueueFileSourceHint == nil)
         h.model.showsQueuePanel = true
         h.model.startPasteQueue([id, h.ids[0]])
+        try await until(h) { h.model.pasteQueueFileSourceHint == "有历史副本的文件使用已确认版本，其余使用当前原件。" }
         let next = Data((mode == "unchanged" ? "v1" : "v2").utf8)
         @MainActor func recopy() async throws {
             if mode == "lost" { try FileManager.default.removeItem(at: file) }
@@ -237,9 +362,77 @@ import Testing
             try await until(h) { !h.model.pasteQueueBusy }
         }
         #expect(h.model.pasteQueuePosition == 1 && h.apps.events == 1)
+        #expect(h.model.pasteQueueFileSourceHint == nil)
         let data = try #require(h.raw.items.last?[SupportedType.fileURL])
         let restored = try #require(URL(string: String(decoding: data, as: UTF8.self)))
         #expect(try Data(contentsOf: restored) == next)
+    }
+
+    /// 假接收端分别消费两种 URL。覆盖有无副本、是否重采、原件可读性的八种组合。
+    @Test(arguments: Array(0..<8), [true, false])
+    func queueDeliversTheConfirmedFileVersion(_ flags: Int, sameFile: Bool) async throws {
+        let h = try await harness()
+        let fm = FileManager.default
+        let folder = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer {
+            h.model.stopPasteQueue()
+            try? fm.removeItem(at: folder)
+            try? fm.removeItem(at: h.root)
+        }
+        let hasCopy = flags & 1 != 0, recopy = flags & 2 != 0, readable = flags & 4 != 0
+        let source = (hasCopy ? folder : h.root).appendingPathComponent("原件.txt")
+        let original = Data([1, 2, 3]), replacement = Data([4, 5, 6])
+        try original.write(to: source)
+        var alias = try #require(URLComponents(url: source, resolvingAgainstBaseURL: false))
+        alias.host = "localhost"
+        let url = try #require(alias.url)
+        let urlBytes = Data((sameFile ? url.absoluteString : "https://example.com/page").utf8)
+        let sourceBytes = Data(source.absoluteString.utf8)
+        let payload = ClipboardPayload([.init([.init(SupportedType.fileURL, sourceBytes), .init(SupportedType.url, urlBytes)])])
+        let at = SystemClock().now()
+        guard case .inserted(let id) = try await h.store.ingest(.init(payload: payload), at: at) else { throw StoreError.notFound }
+        let initial = try await h.store.metadata(id: id, at: at).summary
+        #expect((initial.fileCopyVersions?[0] == ContentFingerprint.hash(original)) == hasCopy)
+        h.model.refresh()
+        try await until(h) { !h.model.historyBusy && h.model.contains(id) }
+        h.model.showsQueuePanel = true
+        h.model.startPasteQueue([id, h.ids[0]])
+        try replacement.write(to: source, options: .atomic)
+        if recopy {
+            #expect(try await h.store.ingest(.init(payload: payload), at: at) == .deduplicated(id))
+        }
+        if readable {
+            let ordinary = try await h.store.loadPayload(id: id, at: at)
+            let access = try await h.store.exportAccess(id: id)
+            #expect(ordinary.fileURLs == [source])
+            #expect(try access.itemData(index: 0, type: SupportedType.fileURL) == sourceBytes)
+            #expect(try access.itemData(index: 0, type: SupportedType.url) == urlBytes)
+        } else {
+            try fm.removeItem(at: source)
+        }
+        h.model.pasteQueueNext(target: h.apps.remembered)
+        try await until(h) { !h.model.pasteQueueBusy }
+        if hasCopy && recopy {
+            #expect(h.model.pasteQueuePosition == 0 && h.apps.events == 0 && h.raw.items.isEmpty)
+            #expect(h.model.pasteQueueModified)
+            h.model.acceptModifiedQueueItem()
+            h.model.pasteQueueNext(target: h.apps.remembered)
+            try await until(h) { !h.model.pasteQueueBusy }
+        }
+        if !hasCopy && !readable {
+            #expect(h.model.pasteQueuePosition == 0 && h.apps.events == 0 && h.raw.items.isEmpty)
+            #expect(h.model.pasteQueueWarning?.contains("原文件不可读") == true)
+            return
+        }
+        #expect(h.model.pasteQueuePosition == 1 && h.apps.events == 1)
+        try #require(h.raw.items.count == 1)
+        let fileData = try #require(h.raw.items[0][SupportedType.fileURL])
+        let delivered = try #require(URL(string: String(decoding: fileData, as: UTF8.self)))
+        let expected = hasCopy && !recopy ? original : replacement
+        #expect((delivered != source) == hasCopy)
+        #expect(try Data(contentsOf: delivered) == expected)
+        #expect(h.raw.items[0][SupportedType.url] == (hasCopy && sameFile ? fileData : urlBytes))
     }
 
     @Test func editAfterCompositionCannotWriteOrAdvance() async throws {
@@ -256,6 +449,62 @@ import Testing
         #expect(h.apps.events == 0 && h.raw.items.isEmpty)
         h.model.skipModifiedQueueItem()
         #expect(h.model.pasteQueuePosition == 1 && h.apps.events == 0 && h.raw.items.isEmpty)
+    }
+
+    @Test(arguments: ["missing", "clipboardChanged"])
+    func failedFileDeliveryRemovesOnlyItsUnpublishedCopies(_ failure: String) async throws {
+        let h = try await harness()
+        let fm = FileManager.default
+        let sources = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try fm.createDirectory(at: sources, withIntermediateDirectories: false)
+        defer {
+            h.model.stopPasteQueue()
+            try? fm.removeItem(at: sources)
+            try? fm.removeItem(at: h.root)
+        }
+        let keep = sources.appendingPathComponent("previous.txt")
+        let pending = sources.appendingPathComponent("pending.txt")
+        let live = h.root.appendingPathComponent("current-reference.txt")
+        try Data("previous".utf8).write(to: keep)
+        try Data("pending".utf8).write(to: pending)
+        try Data("reference".utf8).write(to: live)
+        let payload = ClipboardPayload([keep, pending, live].map {
+            PasteboardItemValue([.init(SupportedType.fileURL, Data($0.absoluteString.utf8))])
+        })
+        let now = SystemClock().now()
+        guard case .inserted(let id) = try await h.store.ingest(.init(payload: payload), at: now) else {
+            throw StoreError.notFound
+        }
+        let access = try await h.store.exportAccess(id: id)
+        let committed = try #require(try access.savedFileURL(index: 0))
+        try #require(try await h.store.metadata(id: id, at: now).summary.fileCopyVersions?.count == 2)
+        h.model.refresh()
+        try await until(h) { !h.model.historyBusy && h.model.contains(id) }
+        h.model.showsQueuePanel = true
+        h.model.startPasteQueue([id, h.ids[0]])
+        if failure == "missing" {
+            try fm.removeItem(at: live)
+        } else {
+            h.model.paste.outputPreparedForTesting = { h.raw.user("outside") }
+        }
+        h.model.pasteQueueNext(target: h.apps.remembered)
+        try await until(h) { !h.model.pasteQueueBusy }
+        #expect(h.model.pasteQueuePosition == 0 && h.apps.events == 0)
+        if failure == "missing" {
+            #expect(h.model.pasteQueueWarning?.contains("原文件不可读") == true)
+        } else {
+            #expect(h.model.pasteQueueRetryAfterChange && clipboard(h.raw) == "outside")
+        }
+        let output = h.root.appendingPathComponent("DragFiles")
+        func remainingFiles() -> [String] {
+            guard let tree = fm.enumerator(at: output, includingPropertiesForKeys: [.isRegularFileKey]) else { return [] }
+            return tree.compactMap { entry in
+                guard let url = entry as? URL, (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else { return nil }
+                return url.lastPathComponent
+            }.sorted()
+        }
+        try await until(h) { remainingFiles() == [committed.lastPathComponent] }
+        #expect(try Data(contentsOf: committed) == Data("previous".utf8))
     }
 
     /// 按键到异步任务启动之间及输出期间，都不能被新会话替换目标。
@@ -472,6 +721,41 @@ import Testing
         try await until(h) { h.apps.events == 2 }
         #expect(clipboard(h.raw) == "second" && h.model.pasteQueuePosition == 2)
     }
+
+    /// 权限和普通回退即使有相同的外部提示，也按实际原因引导用户，by AI.Coding。
+    @Test(arguments: [true, false])
+    func queueUsesFallbackKindInsteadOfItsMessage(_ permissionDenied: Bool) async throws {
+        let h = try await harness()
+        defer { h.model.stopPasteQueue(); try? FileManager.default.removeItem(at: h.root) }
+        let legacyMessage = "请授予当前LocalClip辅助功能权限，之后在目标应用重新打开历史"
+        h.apps.permitted = !permissionDenied
+        if !permissionDenied { h.apps.terminalFocusFailure = legacyMessage }
+        h.model.startPasteQueue(h.ids)
+        h.model.pasteQueueNext(target: h.apps.remembered)
+        try await until(h) { h.model.pasteQueueAwaiting && !h.model.pasteQueueBusy }
+        let expected = permissionDenied ? "请授予当前LocalClip辅助功能权限后点“重试当前项”" : legacyMessage
+        #expect(h.recorder.feedback.last?.0 == "当前项已复制，\(expected)（0/3）")
+        #expect(h.model.pasteQueuePosition == 0 && h.apps.events == 0 && clipboard(h.raw) == "first")
+    }
+
+    #if DEBUG
+    /// 纯文本已生成后遇到的错误仍使用既有文案，但不会提示改用原格式，by AI.Coding。
+    @Test func laterPayloadFailureDoesNotOfferOriginalFormat() async throws {
+        let h = try await harness()
+        defer { h.model.stopPasteQueue(); h.model.capture.stop(); try? FileManager.default.removeItem(at: h.root) }
+        try await h.model.start()
+        h.model.capture.stop()
+        h.model.updateSettings { $0.defaultFormat = .plainText }
+        try await until(h) { h.model.settings.defaultFormat == .plainText }
+        h.model.paste.outputPreparedForTesting = { throw StoreError.corruptPayload }
+        h.model.startPasteQueue(h.ids)
+        h.model.pasteQueueNext(target: h.apps.remembered)
+        try await until(h) { !h.model.pasteQueueBusy }
+        #expect(h.recorder.feedback.last?.0 == "所选内容包含无文本项目，不能纯文本输出；请使用原格式（0/3）")
+        #expect(!h.model.pasteQueueNeedsOriginal && !h.model.pasteQueueAwaiting)
+        #expect(h.model.pasteQueuePosition == 0 && h.apps.events == 0 && h.raw.items.isEmpty)
+    }
+    #endif
 
     /// 等待期间即使未再次按快捷键，也不能继续引导用户粘贴新复制的内容，by AI.Coding。
     @Test func staleManualPasteWarningUpdatesWithoutKey() async throws {

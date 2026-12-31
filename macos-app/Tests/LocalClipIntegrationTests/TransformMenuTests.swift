@@ -74,6 +74,7 @@ import Testing
             var choices: [(TextTransform, Bool)] = []
             let menu = TransformMenuController(available: [.uppercase], reason: nil, allowsCopyOnly: allowsCopyOnly) { choices.append(($0, $1)) }
             menu.optionHeld = !option
+            #expect(menu.outputTitle == (allowsCopyOnly && option ? "转换后粘贴" : "转换后复制"))
             menu.choose(.uppercase, modifiers: option ? [.option] : [])
             menu.choose(.uppercase, modifiers: [])
             #expect(choices.count == 1)

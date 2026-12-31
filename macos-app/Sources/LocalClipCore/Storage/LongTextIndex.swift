@@ -4,6 +4,7 @@ import CryptoKit
 /// 可丢弃的长文索引。首尾按原字节精确匹配，中间的位图仅用于证明某段字节从未出现。
 /// 任何未覆盖的词、可能的碰撞或不完整的索引都回到原来的全文检索。
 enum LongTextIndex {
+    static let repairQueueLimit = 64
     private static let edge = 512
     private static let maxTerm = 128
     private static let singles = 2 * edge
@@ -33,6 +34,15 @@ enum LongTextIndex {
     private static func valid(_ data: Data, id: ClipID) -> Bool {
         data.count == payloadSize + SHA256.Digest.byteCount && data[flags] == version &&
             data.suffix(SHA256.Digest.byteCount).elementsEqual(digest(data, id: id))
+    }
+
+    /// 后台持写锁时重新核对待修项目，避免覆盖已由其他写入修复的索引。
+    static func hasValidSketch(_ db: SQLiteConnection, id: ClipID) throws -> Bool {
+        let size = payloadSize + SHA256.Digest.byteCount
+        guard let data = try db.rows("""
+            SELECT sketch FROM long_text_index WHERE clipID=? AND length(sketch)=?
+            """, [.text(id), .integer(Int64(size))]).first?.data("sketch") else { return false }
+        return valid(data, id: id)
     }
 
     /// 旧库、后台补建、仅有 HTML 或原文与纯文本不一致时仍走完整校正。
@@ -141,13 +151,13 @@ enum LongTextIndex {
         return result
     }
 
-    /// 与主查询处于同一读事务。先筛掉多项和可能参与图片文字拼接的记录。
+    /// 与主查询处于同一读事务。仅登记本次已读到的坏行，当前查找仍回退到全文。
     static func prepare(_ db: SQLiteConnection, needle: String, condition: String, filters: [SQLValue],
-                        includeImageText: Bool) throws {
-        guard !needle.isEmpty, needle.utf8.count <= maxTerm, try exists(db) else { return }
+                        includeImageText: Bool) throws -> [ClipID] {
+        guard !needle.isEmpty, needle.utf8.count <= maxTerm, try exists(db) else { return [] }
         db.indexedTailLookup = true
         let windows = db.longTextMatches
-        if let windows, !windows.isEmpty, try db.scalarInt("SELECT COUNT(*) FROM clips") == Int64(windows.count) { return }
+        if let windows, !windows.isEmpty, try db.scalarInt("SELECT COUNT(*) FROM clips") == Int64(windows.count) { return [] }
         let noOCR = includeImageText ? "AND NOT EXISTS(SELECT 1 FROM image_text o WHERE o.clipID=clips.id AND o.normalizedText<>'')" : ""
         let sql = """
             SELECT clips.rowid AS owner,clips.id,i.sketch
@@ -157,12 +167,16 @@ enum LongTextIndex {
             """
         let term = Array(needle.utf8), tests = probes(term)
         var ranks: [Int64: Int32] = [:]
+        var damaged: [ClipID] = []
         let _: [Void] = try db.mapRows(sql, filters) { row in
             try Task.checkCancellation()
             let key = row.int("owner")
             guard windows?.covers(key) != true else { return }
             let data = row.data("sketch"), id = row.text("id")
-            guard valid(data, id: id) else { return }
+            guard valid(data, id: id) else {
+                if damaged.count < repairQueueLimit { damaged.append(id) }
+                return
+            }
             data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
                 let base = raw.baseAddress!
                 let absent = tests.contains { raw[$0.0] & $0.1 == 0 }
@@ -182,6 +196,7 @@ enum LongTextIndex {
             }
         }
         db.scannedRanks = ranks
+        return damaged
     }
 
     /// 只为排序后真正展示的行点查尾段，换词命中内存缓存时同样可用。

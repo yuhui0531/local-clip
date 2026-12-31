@@ -48,8 +48,8 @@ enum Schema {
     }
     /// 旧库升级保留复制身份和原顺序；结构、版本与配置标记一并提交或回滚。
     static func migrateV5(_ db: SQLiteConnection) throws {
-        guard try db.scalarInt("SELECT schemaVersion FROM settings WHERE singletonID=1") == 5,
-              try db.scalarInt("SELECT schemaVersion FROM store_meta WHERE singletonID=1") == 5 else { throw StoreError.incompatibleSchema }
+        guard try db.scalarInt("SELECT schemaVersion FROM settings WHERE singletonID=1") == 5 else { throw StoreError.incompatibleSchema }
+        _ = try storeRevision(db, expectedVersion: 5)
         try db.exec("""
         ALTER TABLE clips ADD COLUMN manualPosition INTEGER NOT NULL DEFAULT 0;
         WITH ordered AS (SELECT id,ROW_NUMBER() OVER (ORDER BY lastCopiedAtMs DESC,id) AS position FROM clips)
@@ -137,5 +137,16 @@ enum Schema {
         }
         try settings.validate(allowSmallQuota: allowSmallQuota)
         return settings
+    }
+
+    /// 版本是确认令牌的安全边界。缺行或字段类型错误不能折算为初始版本。
+    static func storeRevision(_ db: SQLiteConnection, expectedVersion: Int64 = version) throws -> Int64 {
+        let rows = try db.rows("SELECT singletonID,schemaVersion,storeRevision,lastOperationID FROM store_meta LIMIT 2")
+        guard rows.count == 1, let row = rows.first,
+              case .integer(1) = row["singletonID"],
+              case .integer(let schemaVersion) = row["schemaVersion"], schemaVersion == expectedVersion,
+              case .integer(let revision) = row["storeRevision"], revision >= 0,
+              case .text = row["lastOperationID"] else { throw StoreError.corruptPayload }
+        return revision
     }
 }

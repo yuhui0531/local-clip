@@ -128,4 +128,32 @@ import LocalClipCore
             }
         }
     }
+
+    /// 原断点附近逐点变宽，分配给分类视口的空间不能下降。
+    @Test(arguments: [false, true], [false, true])
+    func navigationGrowsAcrossOldStatusBreaks(filtered: Bool, multi: Bool) {
+        for expanded in [false, true] {
+            let layouts = (1347...1393).map {
+                HistoryToolbarLayout(width: CGFloat($0), expanded: expanded, multi: multi, filtered: filtered, compact: false)
+            }
+            for (previous, next) in zip(layouts, layouts.dropFirst()) {
+                #expect(next.navigationWidth >= previous.navigationWidth - 0.001)
+            }
+        }
+    }
+
+    /// 前缀保留在搜索词中，清除面板条件只在确有面板筛选时可用。
+    @Test func prefixedSearchDoesNotOfferAnEmptyPanelReset() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let model = try await model(at: root)
+        model.query = "is:fav"
+        model.searchChanged(debounce: false)
+        try await wait { !model.historyBusy && !model.queryConditions.isEmpty }
+        #expect(!model.hasPanelHistoryFilters)
+        model.kind = .image
+        #expect(model.hasPanelHistoryFilters)
+        model.clearHistoryFilters()
+        #expect(!model.hasPanelHistoryFilters && model.query == "is:fav")
+    }
 }

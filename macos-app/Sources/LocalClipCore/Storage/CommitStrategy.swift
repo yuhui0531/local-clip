@@ -6,6 +6,7 @@ final class CommitStrategy {
     let databaseURL: URL
     let staging: URL
     let faults: any StorageFaultInjector
+    var pausedForHandoff = false
     private(set) var peakTemporaryBytes: Int64 = 0
     private(set) var lastCandidateClipCount: Int64 = 0
     private(set) var lastCandidateBytes: Int64 = 0
@@ -24,6 +25,7 @@ final class CommitStrategy {
     }
     /// 每次访问一个连接，actor 调用期间没有 await。
     func read<T>(_ body: (SQLiteConnection) throws -> T) throws -> T {
+        try requireActive()
         let db = try SQLiteConnection(databaseURL)
         try db.configure()
         let result = try body(db)
@@ -58,6 +60,7 @@ final class CommitStrategy {
     func measuredBytes() throws -> Int64 { try Self.bytes(databaseURL.deletingLastPathComponent()) + Self.bytes(staging) + Self.bytes(root.appendingPathComponent("Exports")) }
     /// 清理失败的 staging 留存并在 usage 计量。
     func recover() throws -> Int64 {
+        try requireActive()
         for file in try FileManager.default.contentsOfDirectory(at: staging, includingPropertiesForKeys: nil) {
             do { try FileManager.default.removeItem(at: file) } catch { /* 无法回收时仍纳入容量，不能报已释放。 */ }
         }
@@ -80,6 +83,7 @@ final class CommitStrategy {
     func commit(quota: Int64, allowOverQuota: Bool = false, estimatedGrowth: Int64 = 0, dryRun: Bool = false,
                 finalize: ((SQLiteConnection, Int64) throws -> Void)? = nil, afterCommit: (SQLiteConnection) -> Void = { _ in },
                 _ body: (SQLiteConnection) throws -> Void) throws {
+        try requireActive()
         let filesystem = try FileManager.default.attributesOfFileSystem(forPath: root.path)
         // 回滚日志只保存被改页的原像；按增量三倍预留，不再需要整库副本空间。
         guard let free = filesystem[.systemFreeSize] as? NSNumber,
@@ -122,6 +126,10 @@ final class CommitStrategy {
             try? db.exec("ROLLBACK")
             throw error
         }
+    }
+
+    func requireActive() throws {
+        guard !pausedForHandoff else { throw StoreError.ioFailure }
     }
     /// 事务内实际占用：FULL autovacuum在提交时截断空闲页，故按非空闲页计算。
     static func pageBytes(_ db: SQLiteConnection) throws -> Int64 {

@@ -1,4 +1,4 @@
-// 所有历史访问在 actor 内串行且事务内没有 await，by AI.Coding。
+// 存储写入由 actor 串行协调，事务内没有 await，by AI.Coding。
 import Foundation
 import Darwin
 
@@ -11,7 +11,7 @@ func retentionCutoff(settings: SettingsSnapshot, at: Instant) -> Int64? {
     settings.retentionDays == 0 ? nil : at - Int64(settings.retentionDays) * dayMS
 }
 
-public actor HistoryStore: HistoryRepository {
+public actor HistoryStore: HistoryRepository, ClipboardOutputRepository {
     /// 只保留最近一次非空检索。候选 ID 用于缩小范围，已排序首页独立于候选数量上限。
     private struct SearchCache {
         let literal: String
@@ -41,12 +41,12 @@ public actor HistoryStore: HistoryRepository {
     let clock: any ClipClock
     let extractor: @Sendable (Representation) -> String?
     var listeners: [UUID: AsyncStream<HistoryEvent>.Continuation] = [:]
-    var previews: [UUID: ChangePreview] = [:]
+    private var previews: [UUID: (preview: ChangePreview, selection: SearchValidity?)] = [:]
     var unavailable = false
     private let allowSmallQuota: Bool
     // 打开阶段已校验库；仅首次恢复复用，后续恢复仍重新检查，by AI.Coding。
     private var openingValidation: DatabaseStamp?
-    private struct DatabaseStamp: Equatable {
+    struct DatabaseStamp: Equatable {
         let device: dev_t
         let inode: ino_t
         let size: off_t
@@ -95,6 +95,7 @@ public actor HistoryStore: HistoryRepository {
     var longTextRebuildAfter: ClipID?
     var longTextRebuildFinished = false
     var longTextWaitingForSpace = false
+    var damagedLongTextIndexIDs: Set<ClipID> = []
     package var longTextRepairPending = false
     private var searchContextRevision: Int64?
     private var searchContexts: [SearchContextKey: String] = [:]
@@ -139,7 +140,7 @@ public actor HistoryStore: HistoryRepository {
     private(set) var textCapabilityBatchCount = 0
     #endif
     /// 高版本检查先于 pragma、恢复与任何写操作；仅应用启动首次开库且尚无 SQLite 连接时才可开启只读预读。
-    public init(location: URL, clock: any ClipClock = SystemClock(), faults: any StorageFaultInjector = NoStorageFault(), initialSettings: SettingsSnapshot = .init(), prefetchForAppLaunch: Bool = false, extractor: @escaping @Sendable (Representation) -> String? = BasicTextDecoder.extract) throws {
+    public init(location: URL, clock: any ClipClock = SystemClock(), faults: any StorageFaultInjector = NoStorageFault(), initialSettings: SettingsSnapshot = .init(), prefetchForAppLaunch: Bool = false, allowSchemaChanges: Bool = true, extractor: @escaping @Sendable (Representation) -> String? = BasicTextDecoder.extract) throws {
         self.clock = clock; self.extractor = extractor
         // 仅显式建立小配额的测试库可使用较低上限，不能由持久配置本身放宽校验。
         allowSmallQuota = (1..<(100 * MiB)).contains(initialSettings.quotaBytes)
@@ -155,6 +156,7 @@ public actor HistoryStore: HistoryRepository {
             guard version == 5 || version == Schema.version else { try db.close(); throw StoreError.incompatibleSchema }
             let validatedStamp = DatabaseStamp(strategy.databaseURL)
             try Self.validateDatabase(db)
+            _ = try Schema.storeRevision(db, expectedVersion: version)
             _ = try Schema.readSettings(db, expectedVersion: version, allowSmallQuota: allowSmallQuota)
             let hasImageText = try db.scalarInt("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='image_text'") == 1
             let hasFileCopies = try db.scalarInt("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='file_copies'") == 1
@@ -162,6 +164,10 @@ public actor HistoryStore: HistoryRepository {
             let hasRetentionIndex = try db.rows("PRAGMA index_list(clips)").contains { $0.text("name") == "retention_expiry" }
             let needsRetention = !columns.contains("lastCapturedAtMs") || !columns.contains("legacyRetentionAtMs") || !hasRetentionIndex
             try db.close()
+            // 手动接管失败后旧实例还要使用同一库。需要迁移时留给独立启动或具有回滚快照的内置安装。
+            guard allowSchemaChanges || (version == Schema.version && hasImageText && hasFileCopies && !needsRetention) else {
+                throw StoreError.incompatibleSchema
+            }
             // 可选列允许旧版按原列清单读写，迁移和副本表补建共享一次原子提交。
             if version == 5 || !hasFileCopies || needsRetention {
                 try strategy.commit(quota: .max, allowOverQuota: true) { db in
@@ -183,6 +189,7 @@ public actor HistoryStore: HistoryRepository {
                 openingValidation = validatedStamp
             }
         } else {
+            guard allowSchemaChanges else { throw StoreError.ioFailure }
             try initialSettings.validate(allowSmallQuota: allowSmallQuota)
             try strategy.initialize { try Schema.create($0, settings: initialSettings) }
             imageTextReady = true
@@ -190,7 +197,24 @@ public actor HistoryStore: HistoryRepository {
         self.strategy = strategy; databaseURL = strategy.databaseURL
     }
     /// 读取不可用状态不重放已提交写入。
-    private func requireAvailable() throws { if unavailable { throw StoreError.postCommitUnavailable } }
+    private func requireAvailable() throws {
+        try strategy.requireActive()
+        if unavailable { throw StoreError.postCommitUnavailable }
+    }
+
+    /// 在 actor 内等待既有同步读写结束，再阻止打开能够写原库的新连接。
+    package func pauseForManualHandoff() {
+        strategy.pausedForHandoff = true
+    }
+
+    /// 使用同一实例恢复本地状态；调用方必须已经重新拿到进程写者锁。
+    package func resumeAfterManualHandoff() {
+        openingValidation = nil
+        previews.removeAll()
+        invalidateUsageCaches()
+        invalidateSearchCache()
+        strategy.pausedForHandoff = false
+    }
     /// 返回当前持久配置。
     public func settings() throws -> SettingsSnapshot {
         try requireAvailable()
@@ -280,7 +304,7 @@ public actor HistoryStore: HistoryRepository {
         }
     }
     /// 版本随每次持久变更递增。
-    private func revision(_ db: SQLiteConnection) throws -> Int64 { try db.scalarInt("SELECT storeRevision FROM store_meta WHERE singletonID=1") }
+    private func revision(_ db: SQLiteConnection) throws -> Int64 { try Schema.storeRevision(db) }
     /// 与 captureTimeSQL 一致，包括尚未写入独立采集时间的旧记录。
     private func captureTime(_ row: [String: SQLValue]) -> Instant {
         if case .integer(let captured) = row["lastCapturedAtMs"] { return captured }
@@ -330,10 +354,16 @@ public actor HistoryStore: HistoryRepository {
         }
         if !allowOverQuota, try CommitStrategy.pageBytes(db) + pending > quota { throw StoreError.quotaExceeded }
     }
+    private struct CommittedMutation {
+        let revision: Int64
+        let removedCount: Int
+    }
+
     /// 单一候选变更入口；淘汰只发生于候选，对外发布仍是一个原子点。
+    @discardableResult
     private func mutate(operation: String = UUID().uuidString, quota: Int64, allowOverQuota: Bool = false, growth: Int64 = 0,
                         trim: Bool = false, protectedID: ClipID? = nil, preservesEmptyImageQueue: Bool = false,
-                        _ body: (SQLiteConnection) throws -> Void) throws {
+                        _ body: (SQLiteConnection) throws -> Void) throws -> CommittedMutation {
         try requireAvailable()
         let started = ContinuousClock.now
         let timing = (try? settings().timingEnabled) == true
@@ -367,6 +397,8 @@ public actor HistoryStore: HistoryRepository {
                         .map { (empty.since, empty.at, $0) }
                 }
             }) { db in
+                let previousRevision = try revision(db)
+                guard previousRevision < .max else { throw StoreError.corruptPayload }
                 if let previousTextStamp { textVersion = cachedDataVersion(db, stamp: previousTextStamp) }
                 if preservesEmptyImageQueue, let empty = emptyImageQueue {
                     queueVersion = cachedDataVersion(db, stamp: empty.stamp)
@@ -374,8 +406,13 @@ public actor HistoryStore: HistoryRepository {
                 try trackBlobRemovals(db)
                 try body(db)
                 try garbageCollect(db)
-                try db.run("UPDATE store_meta SET storeRevision=storeRevision+1,lastOperationID=? WHERE singletonID=1", [.text(operation)])
-                committedRevision = try self.revision(db)
+                let nextRevision = previousRevision + 1
+                let updated = try db.rows("""
+                    UPDATE store_meta SET storeRevision=?,lastOperationID=?
+                    WHERE singletonID=1 AND storeRevision=? RETURNING storeRevision
+                    """, [.integer(nextRevision), .text(operation), .integer(previousRevision)])
+                guard updated.count == 1, updated.first?.int("storeRevision") == nextRevision else { throw StoreError.corruptPayload }
+                committedRevision = nextRevision
             }
         } catch StoreError.postCommitUnavailable {
             // 数据已提交，即使重开失败也不能在内存继续保留删除前的摘要。
@@ -397,32 +434,157 @@ public actor HistoryStore: HistoryRepository {
         if noMissingTextContentRevision != nil { noMissingTextContentRevision = revision }
         // 删除后立即释放内存派生正文，不能等下一次访问才回收。
         if !removedIDs.isEmpty {
+            damagedLongTextIndexIDs.subtract(removedIDs)
             for id in thumbnailOrder where removedIDs.contains(id) { thumbnailBytes -= thumbnailCache.removeValue(forKey: id)?.count ?? 0 }
             thumbnailOrder.removeAll { removedIDs.contains($0) }
             for id in removedIDs { characterCounts[id] = nil }
         }
         publish(.changed(revision))
+        return CommittedMutation(revision: revision, removedCount: removedIDs.count)
     }
+    private struct PendingFileCaptures {
+        weak var group: FileCopyCaptureGroup?
+        var newest: (id: ClipID, session: String, order: Int64)?
+    }
+    private var pendingFileCaptures: [String: PendingFileCaptures] = [:]
+    private let fileReadRevision = FileCopyReadRevision()
+
+    #if DEBUG
+    private var beforeFileCopyRead: (@Sendable (URL) -> Void)?
+    private var beforeFileResolution: (@Sendable (URL) -> Void)?
+    private var beforeLargeIngestFingerprint: (@Sendable () -> Void)?
+    /// 模拟慢文件读取，确认独立准备期间仍能读取历史。
+    package func setBeforeFileCopyRead(_ hook: (@Sendable (URL) -> Void)?) { beforeFileCopyRead = hook }
+    package func setBeforeFileResolution(_ hook: (@Sendable (URL) -> Void)?) { beforeFileResolution = hook }
+    package func setBeforeLargeIngestFingerprint(_ hook: (@Sendable () -> Void)?) { beforeLargeIngestFingerprint = hook }
+    #endif
+
+    /// 直接调用者按默认规则执行一次缓存预读。
+    public func prepareFileCopies(_ snapshot: ClipboardSnapshot) async -> ClipboardSnapshot {
+        await prepareFileCopies(snapshot, isAllowed: { true })
+    }
+
+    /// 第一次提交前读取缓存文件。组只随仍存活的快照保留，历史库无需记录进程内序号。
+    public func prepareFileCopies(_ snapshot: ClipboardSnapshot, isAllowed: @escaping @Sendable () -> Bool) async -> ClipboardSnapshot {
+        let payload = snapshot.payload
+        guard snapshot.preparedFileCopies == nil, payload.hasFileReferences,
+              payload.items.count <= 32, payload.byteCount <= 50 * MiB,
+              !Task.isCancelled, isAllowed() else { return snapshot }
+        let root = strategy.root
+        #if DEBUG
+        let beforeRead = beforeFileCopyRead
+        #else
+        let beforeRead: (@Sendable (URL) -> Void)? = nil
+        #endif
+        // 路径读取与指纹计算不占存储 actor。仅准备结果，持久变更仍在串行事务中执行。
+        let preparation = Task.detached(priority: .utility) { () -> (hash: String, copies: [(Int, VerifiedExportPayload)])? in
+            guard !Task.isCancelled, isAllowed() else { return nil }
+            let hash = payload.fingerprint
+            return (hash, CachedFileCopy.capture(payload, storeRoot: root, isAllowed: isAllowed, beforeRead: beforeRead))
+        }
+        let result = await withTaskCancellationHandler {
+            await preparation.value
+        } onCancel: {
+            preparation.cancel()
+        }
+        guard !Task.isCancelled, isAllowed(), let result else { return snapshot }
+        var prepared = snapshot
+        prepared.preparedFileCopies = result.copies
+        prepared.preparedFileFingerprint = result.hash
+        pendingFileCaptures = pendingFileCaptures.filter { $0.value.group != nil }
+        let hash = result.hash
+        if let group = pendingFileCaptures[hash]?.group {
+            prepared.fileCopyCaptureGroup = group
+        } else {
+            let group = FileCopyCaptureGroup()
+            prepared.fileCopyCaptureGroup = group
+            pendingFileCaptures[hash] = PendingFileCaptures(group: group)
+        }
+        return prepared
+    }
+
     /// 入库前再复查持久化策略；敏感内容从未进入正文、预览或索引。
-    public func ingest(_ snapshot: ClipboardSnapshot, at: Instant) throws -> IngestResult {
+    public func ingest(_ snapshot: ClipboardSnapshot, at: Instant) async throws -> IngestResult {
+        try await ingest(snapshot, at: at, expiringAt: at)
+    }
+
+    /// 采集时间参与去重与排序，当前评估时间用于回收已过期的其他普通记录。
+    public func ingest(_ snapshot: ClipboardSnapshot, at: Instant, expiringAt: Instant) async throws -> IngestResult {
+        try Task.checkCancellation()
+        if let rejection = try captureRejection(snapshot, at: at, settings: settings()) { return .skipped(rejection) }
+        let payload = snapshot.payload
+        if let rejection = payloadRejection(payload) { return .skipped(rejection) }
+        let prepared: ClipboardSnapshot
+        if payload.hasFileReferences, snapshot.preparedFileCopies == nil {
+            let permission = fileReadRevision, revision = permission.current
+            prepared = await prepareFileCopies(snapshot, isAllowed: { permission.current == revision })
+        } else {
+            prepared = snapshot
+        }
+        let digests: IngestDigests
+        if payload.byteCount > MiB {
+            #if DEBUG
+            let beforeFingerprint = beforeLargeIngestFingerprint
+            #else
+            let beforeFingerprint: (@Sendable () -> Void)? = nil
+            #endif
+            let worker = Task.detached(priority: .utility) {
+                beforeFingerprint?()
+                return try IngestDigests(payload, preparedHash: prepared.preparedFileFingerprint)
+            }
+            digests = try await withTaskCancellationHandler { try await worker.value } onCancel: { worker.cancel() }
+        } else {
+            digests = try IngestDigests(payload, preparedHash: prepared.preparedFileFingerprint)
+        }
+        try Task.checkCancellation()
+        return try ingestSnapshot(prepared, at: at, expiringAt: expiringAt, digests: digests)
+    }
+
+    private struct IngestDigests: Sendable {
+        let fingerprint: String
+        let representations: [[String]]
+
+        init(_ payload: ClipboardPayload, preparedHash: String?) throws {
+            try Task.checkCancellation()
+            fingerprint = preparedHash ?? payload.fingerprint
+            representations = try payload.items.map { item in
+                try item.representations.map {
+                    try Task.checkCancellation()
+                    return ContentFingerprint.hash($0.data)
+                }
+            }
+        }
+    }
+
+    private func captureRejection(_ snapshot: ClipboardSnapshot, at: Instant, settings: SettingsSnapshot) throws -> SkipReason? {
+        if let rejection = settings.rejection(source: snapshot.source, types: snapshot.payload.items.map(\.declaredTypes), at: at) { return rejection }
+        guard snapshot.policyRevision == settings.revision else { throw StoreError.policyChanged }
+        return nil
+    }
+
+    private func payloadRejection(_ payload: ClipboardPayload) -> SkipReason? {
+        // 身份与容量按全部原始表示计算；超限整体拒绝，不能删减表示后入库。
+        guard !payload.items.isEmpty, payload.items.count <= 32, payload.byteCount <= 50 * MiB else { return .tooLarge }
+        for item in payload.items {
+            let types = item.representations.map(\.type)
+            guard !types.isEmpty, types.count == Set(types).count, types.allSatisfy({ SupportedType.all.contains($0) }) else { return .unsupported }
+            // 无效引用和文件/非文件混合快照整体拒绝，不能仅保存其中一部分。
+            if types.contains(SupportedType.fileURL), item.fileURL == nil { return .unsupported }
+            if let url = item.representations.first(where: { $0.type == SupportedType.url }),
+               let text = String(data: url.data, encoding: .utf8), URL(string: text)?.isFileURL == true,
+               item.fileURL == nil { return .unsupported }
+        }
+        if payload.hasFileReferences, payload.fileURLs == nil { return .unsupported }
+        return nil
+    }
+
+    /// 所有采集入口共用同一个无挂起的写入路径。
+    private func ingestSnapshot(_ snapshot: ClipboardSnapshot, at: Instant, expiringAt: Instant, digests: IngestDigests) throws -> IngestResult {
         let settings = try settings()
         operationSettings = settings
         defer { operationSettings = nil }
-        if let rejection = settings.rejection(source: snapshot.source, types: snapshot.payload.items.map(\.declaredTypes), at: at) { return .skipped(rejection) }
-        guard snapshot.policyRevision == settings.revision else { throw StoreError.policyChanged }
-        // 身份与容量按全部原始表示计算；超限整体拒绝，不能删减表示后入库。
+        if let rejection = try captureRejection(snapshot, at: at, settings: settings) { return .skipped(rejection) }
         let payload = snapshot.payload
-        guard !payload.items.isEmpty, payload.items.count <= 32, payload.byteCount <= 50 * MiB else { return .skipped(.tooLarge) }
-        for item in payload.items {
-            let types = item.representations.map(\.type)
-            guard !types.isEmpty, types.count == Set(types).count, types.allSatisfy({ SupportedType.all.contains($0) }) else { return .skipped(.unsupported) }
-            // 无效引用和文件/非文件混合快照整体拒绝，不能仅保存其中一部分。
-            if types.contains(SupportedType.fileURL), item.fileURL == nil { return .skipped(.unsupported) }
-            if let url = item.representations.first(where: { $0.type == SupportedType.url }),
-               let text = String(data: url.data, encoding: .utf8), URL(string: text)?.isFileURL == true,
-               item.fileURL == nil { return .skipped(.unsupported) }
-        }
-        if payload.hasFileReferences, payload.fileURLs == nil { return .skipped(.unsupported) }
         // 只含空白或零宽字符的纯文字不入历史；图片、文件和无法解码的文字不按空白判断，by AI.Coding。
         let textTypes: Set<String> = [SupportedType.string, SupportedType.url, SupportedType.rtf, SupportedType.html]
         // 后台预处理已核对过原始表示时不在串行存储队列重解 RTF/HTML。直接入库仍走相同提取规则。
@@ -431,11 +593,11 @@ public actor HistoryStore: HistoryRepository {
             item.representations.allSatisfy { textTypes.contains($0.type) }
                 && text.map(BasicTextDecoder.isBlank) == true
         }) { return .skipped(.blank) }
-        let hash = payload.fingerprint
+        let hash = digests.fingerprint
         let existing = try strategy.read { db -> [String: SQLValue]? in
             guard let row = try db.rows("SELECT *, (\(protectedSQL)) AS isProtected FROM clips WHERE contentHash=?", [.text(hash)]).first,
                   visible(row, at: at, settings: settings) else { return nil }
-            try verifyDuplicateRepresentations(db, id: row.text("id"), payload: payload)
+            try verifyDuplicateRepresentations(db, id: row.text("id"), payload: payload, digests: digests.representations)
             return row
         }
         let id = existing?.text("id") ?? UUID().uuidString
@@ -443,24 +605,26 @@ public actor HistoryStore: HistoryRepository {
         if let existing, try strategy.read({ try $0.scalarText("SELECT lastOperationID FROM store_meta") }) == snapshot.captureID {
             return .deduplicated(existing.text("id"))
         }
-        // 旧快照晚到时保留较新记录的副本；单次采集的原始表示和副本共用 50 MiB 上限。
-        var copies: [(Int, VerifiedExportPayload)] = []
-        var remaining = Int(50 * MiB - payload.byteCount)
-        let latestCapture = existing.map { at >= captureTime($0) } ?? true
-        if latestCapture {
-            for (index, item) in payload.items.enumerated() {
-                guard let url = item.fileURL,
-                      let data = CachedFileCopy.capture(url, limit: remaining, storeRoot: strategy.root) else { continue }
-                copies.append((index, VerifiedExportPayload(data)))
-                remaining -= data.count
+        // 先按时间比较，同一毫秒内按采集顺序，迟到的旧快照仅增加复制次数。
+        let latestCapture = existing.map { row in
+            let previousTime = captureTime(row)
+            if at != previousTime { return at > previousTime }
+            if let group = snapshot.fileCopyCaptureGroup, pendingFileCaptures[hash]?.group === group,
+               let newest = pendingFileCaptures[hash]?.newest, newest.id == id,
+               newest.session == snapshot.captureSession, let order = snapshot.captureOrder {
+                return order >= newest.order
             }
-        }
+            return true
+        } ?? true
+        let copies = latestCapture ? snapshot.preparedFileCopies ?? [] : []
         let copyBytes = copies.reduce(Int64(0)) { $0 + Int64($1.1.data.count) }
         let preservesEmptyImageQueue = emptyImageQueue != nil && !payload.items.contains { item in
             item.representations.contains { ImageTextJob.imageTypes.contains($0.type) }
         }
         try mutate(operation: snapshot.captureID, quota: settings.quotaBytes, growth: payload.byteCount + copyBytes + Int64(payload.items.count) * 8192 + 64 * 1024,
                    trim: true, protectedID: id, preservesEmptyImageQueue: preservesEmptyImageQueue) { db in
+            // 到期普通项先删除，随后回收无引用载荷，容量淘汰只考虑仍有效的历史。
+            try removeExpired(db, settings: settings, at: expiringAt, preserving: id)
             if let existing {
                 // 同一内容可能来自旧 HTML 解析器。重采直接复用已提取的文字，不重复解码。
                 if payload.items.contains(where: { $0.representations.contains { $0.type == SupportedType.html } }) {
@@ -494,8 +658,7 @@ public actor HistoryStore: HistoryRepository {
                 for (index, item) in payload.items.enumerated() {
                     let declared = String(decoding: try JSONEncoder().encode(item.declaredTypes), as: UTF8.self)
                     try db.run("INSERT INTO items VALUES(?,?,?)", [.text(id), .integer(Int64(index)), .text(declared)])
-                    for representation in item.representations {
-                        let digest = ContentFingerprint.hash(representation.data)
+                    for (representation, digest) in zip(item.representations, digests.representations[index]) {
                         let existingBlob = try db.rows("SELECT payload FROM blobs WHERE digest=?", [.text(digest)]).first
                         if let existingBlob { guard existingBlob.data("payload") == representation.data else { throw StoreError.corruptPayload } }
                         else { try db.run("INSERT INTO blobs VALUES(?,?,?)", [.text(digest), .integer(Int64(representation.data.count)), .blob(representation.data)]) }
@@ -531,6 +694,10 @@ public actor HistoryStore: HistoryRepository {
                     """, [.text(id), .integer(Int64(index)), .text(copy.digest), .integer(Int64(copy.data.count)), .blob(copy.data)])
             }
         }
+        if latestCapture, let group = snapshot.fileCopyCaptureGroup, pendingFileCaptures[hash]?.group === group,
+           let session = snapshot.captureSession, let order = snapshot.captureOrder {
+            pendingFileCaptures[hash]?.newest = (id, session, order)
+        }
         return existing == nil ? .inserted(id) : .deduplicated(id)
     }
     /// 应用内复用仅置前并计数。旧库首次置前时单独冻结原保留期限，不能据此推断外部采集时间。
@@ -560,7 +727,7 @@ public actor HistoryStore: HistoryRepository {
         BasicTextDecoder.preferredText(in: item, using: extractor)
     }
     /// 指纹命中后核对表示元数据；读取路径继续验证实际 BLOB 字节，by AI.Coding。
-    private func verifyDuplicateRepresentations(_ db: SQLiteConnection, id: ClipID, payload: ClipboardPayload) throws {
+    private func verifyDuplicateRepresentations(_ db: SQLiteConnection, id: ClipID, payload: ClipboardPayload, digests: [[String]]) throws {
         let rows = try db.rows("""
             SELECT i.itemIndex, r.type, r.blobDigest, b.byteCount
             FROM items i
@@ -573,15 +740,19 @@ public actor HistoryStore: HistoryRepository {
         for (index, item) in payload.items.enumerated() {
             guard let stored = byItem[Int64(index)], stored.count == item.representations.count else { throw StoreError.corruptPayload }
             let byType = Dictionary(uniqueKeysWithValues: stored.map { ($0.text("type"), $0) })
-            for representation in item.representations {
+            for (representation, digest) in zip(item.representations, digests[index]) {
                 guard let row = byType[representation.type], case .integer(let byteCount) = row["byteCount"],
                       byteCount == representation.data.count,
-                      row.text("blobDigest") == ContentFingerprint.hash(representation.data) else { throw StoreError.corruptPayload }
+                      row.text("blobDigest") == digest else { throw StoreError.corruptPayload }
             }
         }
     }
     /// 原始恢复仅按项目顺序加载；核对类型、字节数和摘要防止静默损坏。
     private func readPayload(_ db: SQLiteConnection, id: ClipID) throws -> ClipboardPayload {
+        try Self.readPayload(db, id: id, using: extractor)
+    }
+
+    static func readPayload(_ db: SQLiteConnection, id: ClipID, using extractor: (Representation) -> String?) throws -> ClipboardPayload {
         let items = try db.rows("SELECT * FROM items WHERE clipID=? ORDER BY itemIndex", [.text(id)])
         guard !items.isEmpty, items.count <= 32 else { throw StoreError.corruptPayload }
         var values: [PasteboardItemValue] = []
@@ -596,24 +767,15 @@ public actor HistoryStore: HistoryRepository {
                 reps.append(.init(row.text("type"), data))
             }
             let declared = try JSONDecoder().decode([String].self, from: Data(row.text("declaredTypes").utf8))
-            var item = PasteboardItemValue(reps, declaredTypes: declared)
-            let cached = try db.scalarText("SELECT plainText FROM text_content WHERE clipID=? AND itemIndex=?", [.text(id), .integer(Int64(index))])
-            item.plainText = BasicTextDecoder.indexedText(cached, containsHTML: reps.contains { $0.type == SupportedType.html })
-                ?? extractedText(item)
-            values.append(item)
+            values.append(PasteboardItemValue(reps, declaredTypes: declared))
         }
-        let payload = ClipboardPayload(values)
         let storedHash = try db.scalarText("SELECT contentHash FROM clips WHERE id=?", [.text(id)])
-        guard payload.fingerprint == storedHash else { throw StoreError.corruptPayload }
-        return payload
-    }
-    /// 先按原始引用校验指纹，随后仅为失效路径恢复可复制的文件 URL。
-    private func resolvedPayload(_ original: ClipboardPayload, db: SQLiteConnection, id: ClipID) throws -> ClipboardPayload {
-        return try ClipboardPayload(original.items.enumerated().map { index, item in
-            guard let url = item.fileURL, let restored = try CachedFileCopy.restoreIfNeeded(url, db: db, id: id, index: index, root: strategy.root) else { return item }
-            let reps = item.representations.map { $0.type == SupportedType.fileURL ? Representation($0.type, Data(restored.absoluteString.utf8)) : $0 }
-            return PasteboardItemValue(reps, declaredTypes: item.declaredTypes, plainText: item.plainText)
-        })
+        guard ClipboardPayload(values).fingerprint == storedHash else { throw StoreError.corruptPayload }
+        // 发送和编辑的文字来自通过完整性检查的原始表示，检索索引只用于查找。
+        for index in values.indices {
+            values[index].plainText = BasicTextDecoder.preferredText(in: values[index], using: extractor)
+        }
+        return ClipboardPayload(values)
     }
     /// 详情和输出在同一个读连接中复查可见性，by AI.Coding。
     private func visibleClip(_ db: SQLiteConnection, id: ClipID, at: Instant, settings: SettingsSnapshot) throws -> [String: SQLValue] {
@@ -754,17 +916,49 @@ public actor HistoryStore: HistoryRepository {
     #if DEBUG
     private(set) var outputPayloadLoads = 0
     #endif
-    public func loadPayload(id: ClipID, at: Instant) throws -> ClipboardPayload {
+    public func loadPayload(id: ClipID, at: Instant) async throws -> ClipboardPayload {
+        let output = try await prepareClipboardOutput(id: id, at: at, confirmedFingerprint: nil)
+        return output.publishForReturn()
+    }
+
+    package func prepareClipboardOutput(id: ClipID, at: Instant, confirmedFingerprint: String?) async throws -> PreparedClipboardOutput {
         #if DEBUG
         outputPayloadLoads += 1
         #endif
         try Task.checkCancellation()
-        let settings = try settings()
-        return try strategy.read { db in
-            _ = try visibleClip(db, id: id, at: at, settings: settings)
-            let original = try readPayload(db, id: id)
-            return try resolvedPayload(original, db: db, id: id)
+        let metadata = try metadata(id: id, at: at)
+        let summary = metadata.summary
+        if let confirmedFingerprint, confirmedFingerprint != summary.outputFingerprint { throw StoreError.stalePreview }
+        guard metadata.hasFileReferences else {
+            let settings = try settings()
+            return try strategy.read { db in
+                _ = try visibleClip(db, id: id, at: at, settings: settings)
+                return try PreparedClipboardOutput(readPayload(db, id: id))
+            }
         }
+        guard let contentHash = summary.contentFingerprint else { throw StoreError.corruptPayload }
+        let access = ClipExportAccess(database: databaseURL, id: id, revision: metadata.revision, types: [], contentHash: contentHash,
+                                      fileCopies: summary.fileCopyVersions ?? [:], clock: clock)
+        #if DEBUG
+        let beforeResolution = beforeFileResolution
+        #else
+        let beforeResolution: (@Sendable (URL) -> Void)? = nil
+        #endif
+        let extractor = self.extractor
+        let worker = Task.detached(priority: .utility) {
+            try access.fileOutput(at: at, useConfirmedCopy: confirmedFingerprint != nil,
+                                  using: extractor, beforeResolution: beforeResolution)
+        }
+        let output = try await withTaskCancellationHandler {
+            try await worker.value
+        } onCancel: {
+            access.cancel()
+            worker.cancel()
+        }
+        try Task.checkCancellation()
+        // 文件访问期间可以发生删除、到期、同路径重采或存储恢复。
+        guard try self.metadata(id: id, at: max(at, clock.now())).summary.outputFingerprint == summary.outputFingerprint else { throw StoreError.stalePreview }
+        return output
     }
     /// 可见文本卡片按需统计完整文字，不把180字符摘要当全文，不批量读取图片或文件载荷。
     /// N-01：图片记录每项按既有主表示顺序（PNG > TIFF > JPEG，与拖出/导出一致）取已保存字节数；
@@ -872,16 +1066,60 @@ public actor HistoryStore: HistoryRepository {
         let imageGeneration: Int64?
     }
     /// 完成异步修复后再取得读锁，配置、修订、文件戳和排名来自同一快照。调用方同步读完即关闭连接。
-    private func beginSearchSnapshot(_ request: SearchRequest, db: SQLiteConnection) throws -> SearchSnapshot {
+    private func beginSearchSnapshot(_ request: SearchRequest, repair: SearchRepairSession) throws -> SearchSnapshot {
         try requireAvailable()
         // prepareSearchRepair 已固定核对过的主库读快照。
+        let db = repair.db
         let revision = try revision(db)
         let settings = try Schema.readSettings(db, allowSmallQuota: allowSmallQuota)
         let literal = SearchNormalizer.normalize(request.literal)
-        let stamp = literal.isEmpty ? nil : DatabaseStamp(databaseURL)
+        let stamp = literal.isEmpty ? nil : repair.verifiedStamp
         let includeImages = !literal.isEmpty && imageTextReady && settings.imageTextSearchSince != nil
         return SearchSnapshot(revision: revision, settings: settings, literal: literal, stamp: stamp,
                               imageGeneration: includeImages ? observedImageGeneration(stamp) : nil)
+    }
+    /// 用保留期索引寻找下一次可能改变排序偏移的截止，不加载快照正文。
+    private func searchValidity(_ request: SearchRequest, snapshot: SearchSnapshot, db: SQLiteConnection, at: Instant) throws -> SearchValidity {
+        var deadline: Instant?
+        if !request.favoritesOnly, request.categoryIDs.isEmpty,
+           let cutoff = retentionCutoff(settings: snapshot.settings, at: at),
+           let row = try db.rows("""
+                SELECT \(captureTimeSQL) AS retainedAt FROM clips WHERE isFavorite=0 AND \(captureTimeSQL)>?
+                AND NOT EXISTS(SELECT 1 FROM clip_categories WHERE clipID=clips.id)
+                ORDER BY \(captureTimeSQL) LIMIT 1
+                """, [.integer(cutoff)]).first {
+            let (candidate, overflow) = row.int("retainedAt").addingReportingOverflow(Int64(snapshot.settings.retentionDays) * dayMS)
+            // 异常未来时间加上保留天数后没有可表示的到期时刻。
+            if !overflow { deadline = candidate }
+        }
+        return SearchValidity(signature: request.signature, revision: snapshot.revision, settingsRevision: snapshot.settings.revision,
+                              imageGeneration: snapshot.imageGeneration, at: at, expiresAt: deadline, retentionDays: snapshot.settings.retentionDays)
+    }
+    /// 分页、页发布及全选共享时间身份；只有会影响结果的图片识别代次参与校验。
+    private func validateSearchValidity(_ validity: SearchValidity, db: SQLiteConnection, at: Instant) throws {
+        guard try revision(db) == validity.revision,
+              try Schema.readSettings(db, allowSmallQuota: allowSmallQuota).revision == validity.settingsRevision else { throw StoreError.stalePreview }
+        guard validity.contains(at) else { throw StoreError.invalidCursor }
+        if let generation = validity.imageGeneration, generation != observedImageGeneration(DatabaseStamp(databaseURL)) {
+            throw StoreError.invalidCursor
+        }
+    }
+    package func validateSearchValidity(_ validity: SearchValidity) throws {
+        try Task.checkCancellation()
+        try requireAvailable()
+        try strategy.read { db in
+            try db.exec("BEGIN")
+            try validateSearchValidity(validity, db: db, at: clock.now())
+        }
+    }
+    /// 游标只能在同一版本、设置和保留时间段继续使用。
+    private func validateCursor(_ request: SearchRequest, snapshot: SearchSnapshot, at: Instant) throws {
+        guard let cursor = request.cursor else { return }
+        guard cursor.revision == snapshot.revision, cursor.signature == request.signature,
+              cursor.derivedGeneration == (snapshot.imageGeneration ?? 0),
+              cursor.validity.map({ $0.settingsRevision == snapshot.settings.revision && $0.contains(at) }) ?? true else {
+            throw StoreError.invalidCursor
+        }
     }
     /// 调用者已检查库身份、修订、筛选和时钟。普通首页和保留选区的刷新共用展示字段及有效期判断。
     private func cachedFirstPage(_ request: SearchRequest, in cached: SearchCache, withContext: Bool,
@@ -902,7 +1140,7 @@ public actor HistoryStore: HistoryRepository {
     private func cachedSearch(_ request: SearchRequest, includeMatchContext: Bool) async throws -> SearchPage {
         let repair = try await prepareSearchRepair(request)
         defer { try? repair.db.close() }
-        let snapshot = try beginSearchSnapshot(request, db: repair.db)
+        let snapshot = try beginSearchSnapshot(request, repair: repair)
         let literal = snapshot.literal, at = clock.now()
         // 其他连接写入或清除图片文字不会推进历史修订号。文件变动或无法核实身份时重新检索。
         let stamp = snapshot.stamp
@@ -917,7 +1155,7 @@ public actor HistoryStore: HistoryRepository {
             if !includeMatchContext, let ordered = cached.ordered, ordered.signature == request.signature, let ids = cached.ids,
                try !crossedRetentionBoundary(repair.db, settings: snapshot.settings, since: cached.at, at: at) {
                 // 版本、图片文字代次、筛选及保留期均不变时，管理器分页无须再读匹配长文。
-                return try summaryPage(request, db: repair.db, ids: ids, revision: cached.revision, generation: ordered.generation)
+                return try summaryPage(request, db: repair.db, ids: ids, snapshot: snapshot, at: at)
             }
             // NFC 后的 ASCII 折叠可能产生新的规范等价组合，但 SQLite 按 UTF-8 字节匹配。
             if let ids = cached.ids, literal.utf8.starts(with: cached.literal.utf8) {
@@ -956,11 +1194,10 @@ public actor HistoryStore: HistoryRepository {
         return result.page
     }
     /// 从已验证的有序集合中读取一页最新摘要。游标仍核对身份，文件输出仍携带当前副本版本。
-    private func summaryPage(_ request: SearchRequest, db: SQLiteConnection, ids: [ClipID], revision: Int64,
-                             generation: Int64) throws -> SearchPage {
+    private func summaryPage(_ request: SearchRequest, db: SQLiteConnection, ids: [ClipID], snapshot: SearchSnapshot,
+                             at: Instant) throws -> SearchPage {
         try Task.checkCancellation()
-        if let cursor = request.cursor, cursor.revision != revision || cursor.signature != request.signature ||
-            cursor.derivedGeneration != generation { throw StoreError.invalidCursor }
+        try validateCursor(request, snapshot: snapshot, at: at)
         let offset = request.cursor?.offset ?? request.offset
         guard offset >= 0 else { throw StoreError.invalidCursor }
         let slice = ids.dropFirst(min(ids.count, offset)).prefix(min(50, max(1, request.pageSize)))
@@ -976,9 +1213,12 @@ public actor HistoryStore: HistoryRepository {
         lastCandidateProjectionBytes = 0
         #endif
         let end = slice.endIndex
-        let next = end < ids.count ? SearchCursor(revision: revision, offset: end, signature: request.signature, derivedGeneration: generation) : nil
-        return SearchPage(queryID: request.queryID, revision: revision, items: rows, next: next,
-                          total: request.countTotal && request.cursor == nil ? ids.count : nil, derivedGeneration: generation)
+        let generation = snapshot.imageGeneration ?? 0
+        let validity = try searchValidity(request, snapshot: snapshot, db: db, at: at)
+        let next = end < ids.count ? SearchCursor(revision: snapshot.revision, offset: end, signature: request.signature,
+                                                 derivedGeneration: generation, validity: validity) : nil
+        return SearchPage(queryID: request.queryID, revision: snapshot.revision, items: rows, next: next,
+                          total: request.countTotal && request.cursor == nil ? ids.count : nil, derivedGeneration: generation, validity: validity)
     }
     /// 即使首页末项仍在，后续命中的过期也可能改变总数或下一页。用到期索引核对整个时间区间。
     private func crossedRetentionBoundary(_ db: SQLiteConnection, settings: SettingsSnapshot, since: Instant, at: Instant) throws -> Bool {
@@ -994,7 +1234,7 @@ public actor HistoryStore: HistoryRepository {
         let repair = try await prepareSearchRepair(request)
         defer { try? repair.db.close() }
         var matching: Set<ClipID> = []
-        let snapshot = try beginSearchSnapshot(request, db: repair.db)
+        let snapshot = try beginSearchSnapshot(request, repair: repair)
         let values = Array(ids)
         for start in stride(from: 0, to: values.count, by: 50) {
             var query = request; query.cursor = nil; query.pageSize = 50
@@ -1019,10 +1259,19 @@ public actor HistoryStore: HistoryRepository {
         return try searchExecution(request, onlyIDs: onlyIDs, includeMatchContext: true, useContextCache: false, repair: repair).page
     }
     /// 缺索引回退在有界批次之间让出actor；取消/删除/采集可运行，最终查询仍返回完整集合，by AI.Coding。
+    #if DEBUG
+    package private(set) var searchRepairInvalidations = 0
+    private var beforeSearchRepairValidation: (@Sendable () throws -> Void)?
+    package func setBeforeSearchRepairValidation(_ hook: (@Sendable () throws -> Void)?) {
+        beforeSearchRepairValidation = hook
+    }
+    #endif
+
     private func prepareSearchRepair(_ request: SearchRequest) async throws -> SearchRepairSession {
         try requireAvailable()
         let searching = !request.literal.isEmpty
-        while true {
+        let textCache = SearchRepairSession.TextCache()
+        retry: for _ in 0..<3 {
             try Task.checkCancellation()
             let opened = DatabaseStamp(databaseURL)
             let repair = try SearchRepairSession(database: databaseURL)
@@ -1033,42 +1282,72 @@ public actor HistoryStore: HistoryRepository {
                 let initial = try revision(db)
                 let stamp = DatabaseStamp(databaseURL)
                 if let opened, let stamp, opened.device != stamp.device || opened.inode != stamp.inode {
-                    try db.close()
+                    try discardSearchRepair(db)
                     continue
                 }
                 checkTextVerification(stamp)
-                guard searching, initial != noMissingTextContentRevision else { return repair }
+                guard searching, initial != noMissingTextContentRevision else {
+                    repair.verifiedStamp = stamp
+                    return repair
+                }
                 let version = try db.scalarInt("PRAGMA main.data_version")
                 try db.exec("ROLLBACK")
                 var after: ClipID?
                 while true {
                     let ids = try SearchRepairSession.htmlIDs(db, after: after, limit: 8)
+                    let deadline = ContinuousClock.now + .milliseconds(8)
+                    var checked = 0
                     for id in ids {
                         try Task.checkCancellation()
-                        if let correction = try htmlCorrection(db, id: id) { try repair.overlay(correction) }
+                        if let correction = try htmlCorrection(db, id: id, textCache: textCache) { try repair.overlay(correction) }
+                        checked += 1
+                        if ContinuousClock.now >= deadline { break }
                     }
-                    if ids.count < 8 { break }
-                    after = ids.last
+                    if checked == ids.count, ids.count < 8 { break }
+                    after = ids[checked - 1]
                     await Task.yield()
                     try Task.checkCancellation()
+                    if try db.scalarInt("PRAGMA main.data_version") != version {
+                        try discardSearchRepair(db)
+                        continue retry
+                    }
                 }
-                while try repair.repairBatch(extract: extractedText) > 0 {
+                while try repair.repairBatch(derive: { textCache.derive($0, $1, $2, extract: extractedText) }) > 0 {
                     await Task.yield()
                     try Task.checkCancellation()
+                    if try db.scalarInt("PRAGMA main.data_version") != version {
+                        try discardSearchRepair(db)
+                        continue retry
+                    }
                 }
                 // 批次间不持有读锁。若期间发生外部提交或原子换库，丢弃本轮临时表重新核对。
+                #if DEBUG
+                try beforeSearchRepairValidation?()
+                #endif
+                try Task.checkCancellation()
                 try db.exec("BEGIN")
                 let current = try revision(db)
                 guard current == initial, try db.scalarInt("PRAGMA main.data_version") == version,
                       stamp == nil || stamp?.matchesSearchData(DatabaseStamp(databaseURL)) == true else {
-                    checkTextVerification(nil)
-                    try db.close()
+                    try discardSearchRepair(db)
                     continue
                 }
                 try Task.checkCancellation()
+                repair.verifiedStamp = stamp
                 return repair
             } catch { try? db.close(); throw error }
         }
+        try Task.checkCancellation()
+        // 持续写入时由调用方重试；丢弃的增量表不能发布为完整结果。
+        throw SearchSnapshotChanged()
+    }
+
+    private func discardSearchRepair(_ db: SQLiteConnection) throws {
+        checkTextVerification(nil)
+        try db.close()
+        #if DEBUG
+        searchRepairInvalidations += 1
+        #endif
     }
     private func filterSignature(_ request: SearchRequest) -> String {
         var filters = request; filters.literal = ""
@@ -1085,7 +1364,8 @@ public actor HistoryStore: HistoryRepository {
                               filters: [SQLValue], repair: SearchRepairSession) throws -> RankedSearch {
         let db = repair.db, images = snapshot.imageGeneration != nil
         if repair.repaired == 0 {
-            try LongTextIndex.prepare(db, needle: snapshot.literal, condition: condition, filters: filters, includeImageText: images)
+            let damaged = try LongTextIndex.prepare(db, needle: snapshot.literal, condition: condition, filters: filters, includeImageText: images)
+            registerDamagedLongTextIndexes(damaged)
             #if DEBUG
             indexedLongTextCount += db.scannedRanks.count
             #endif
@@ -1100,7 +1380,7 @@ public actor HistoryStore: HistoryRepository {
         guard request.cursor == nil, request.offset == 0, minimum > 0 else { throw StoreError.invalidCursor }
         let repair = try await prepareSearchRepair(request)
         defer { try? repair.db.close() }
-        let db = repair.db, snapshot = try beginSearchSnapshot(request, db: db), at = clock.now()
+        let db = repair.db, snapshot = try beginSearchSnapshot(request, repair: repair), at = clock.now()
         let revision = snapshot.revision, needle = snapshot.literal
         var (condition, filters, order) = searchCondition(request, settings: snapshot.settings, at: at)
         let generation = snapshot.imageGeneration ?? 0
@@ -1162,8 +1442,11 @@ public actor HistoryStore: HistoryRepository {
         try repair.correctPreviews(&rows)
         try CachedFileCopy.attachVersions(db, to: &rows)
         try Task.checkCancellation()
-        let next = hasMore ? SearchCursor(revision: revision, offset: rows.count, signature: request.signature, derivedGeneration: generation) : nil
-        return SearchPage(queryID: request.queryID, revision: revision, items: rows, next: next, derivedGeneration: generation)
+        let validity = try searchValidity(request, snapshot: snapshot, db: db, at: at)
+        let next = hasMore ? SearchCursor(revision: revision, offset: rows.count, signature: request.signature,
+                                         derivedGeneration: generation, validity: validity) : nil
+        return SearchPage(queryID: request.queryID, revision: revision, items: rows, next: next,
+                          derivedGeneration: generation, validity: validity)
     }
 
     /// 图片文字刷新后只有选中项离开当前页才会定位。优先使用刚读过的完整有序集合，
@@ -1171,8 +1454,15 @@ public actor HistoryStore: HistoryRepository {
     package func summaryOffset(of id: ClipID, in request: SearchRequest) async throws -> Int? {
         let repair = try await prepareSearchRepair(request)
         defer { try? repair.db.close() }
-        let db = repair.db, snapshot = try beginSearchSnapshot(request, db: db), at = clock.now()
-        guard !snapshot.literal.isEmpty else { return nil }
+        let db = repair.db, snapshot = try beginSearchSnapshot(request, repair: repair), at = clock.now()
+        if snapshot.literal.isEmpty {
+            let (condition, filters, order) = searchCondition(request, settings: snapshot.settings, at: at)
+            let sql = """
+            SELECT position FROM (SELECT id,ROW_NUMBER() OVER (ORDER BY \(order)) - 1 AS position FROM clips WHERE \(condition))
+            WHERE id=?
+            """
+            return try db.rows(sql, browseOrderParameters(request) + filters + [.text(id)]).first.map { Int($0.int("position")) }
+        }
         if let cached = searchCache, let ordered = cached.ordered, let ids = cached.ids,
            ordered.signature == request.signature, at >= cached.at,
            cached.stamp.matchesSearchData(snapshot.stamp), cached.revision == snapshot.revision,
@@ -1194,8 +1484,9 @@ public actor HistoryStore: HistoryRepository {
     public func selectionSnapshot(_ request: SearchRequest) async throws -> SelectionSnapshot {
         let repair = try await prepareSearchRepair(request)
         defer { try? repair.db.close() }
-        let db = repair.db, snapshot = try beginSearchSnapshot(request, db: db)
-        let (condition, filters, order) = searchCondition(request, settings: snapshot.settings, at: clock.now())
+        let db = repair.db, snapshot = try beginSearchSnapshot(request, repair: repair)
+        let at = clock.now()
+        let (condition, filters, order) = searchCondition(request, settings: snapshot.settings, at: at)
         let needle = snapshot.literal
         let sql: String, parameters: [SQLValue]
         let projection = "clips.id,clips.kind,clips.isFavorite,clips.lastCopiedAtMs,clips.contentHash"
@@ -1210,20 +1501,13 @@ public actor HistoryStore: HistoryRepository {
         var rows = try db.mapRows(sql, parameters, transform: SelectionRow.init)
         try CachedFileCopy.attachVersions(db, to: &rows)
         try Task.checkCancellation()
-        return SelectionSnapshot(rows: rows, revision: snapshot.revision, imageGeneration: snapshot.imageGeneration)
+        let validity = try searchValidity(request, snapshot: snapshot, db: db, at: at)
+        return SelectionSnapshot(rows: rows, revision: snapshot.revision, validity: validity)
     }
 
     /// 仅验证会影响本次查询的派生代次，普通浏览不受 OCR 写入影响。
     public func validateSelection(_ snapshot: SelectionSnapshot) throws {
-        try Task.checkCancellation()
-        try requireAvailable()
-        try strategy.read { db in
-            try db.exec("BEGIN")
-            guard try revision(db) == snapshot.revision else { throw StoreError.stalePreview }
-            if let generation = snapshot.imageGeneration, generation != observedImageGeneration(DatabaseStamp(databaseURL)) {
-                throw StoreError.invalidCursor
-            }
-        }
+        try validateSearchValidity(snapshot.validity)
     }
 
     /// 仅按分类内位置浏览时追加排序参数，参数位于筛选条件之后。
@@ -1239,7 +1523,7 @@ public actor HistoryStore: HistoryRepository {
                                  matchingOnly: Bool = false, at instant: Instant? = nil) throws -> SearchExecution {
         let snapshot: SearchSnapshot
         if let prepared { snapshot = prepared }
-        else { snapshot = try beginSearchSnapshot(request, db: repair.db) }
+        else { snapshot = try beginSearchSnapshot(request, repair: repair) }
         let settings = snapshot.settings, at = instant ?? clock.now()
         let knownCompleteRevision = noMissingTextContentRevision
         // 最终SQL没有await；修复连接不跨等待持有主库读锁。
@@ -1247,8 +1531,7 @@ public actor HistoryStore: HistoryRepository {
             let db = repair.db
             let revision = snapshot.revision, needle = snapshot.literal
             let generation = snapshot.imageGeneration ?? 0
-            if let cursor = request.cursor, cursor.revision != revision || cursor.signature != request.signature ||
-                cursor.derivedGeneration != generation { throw StoreError.invalidCursor }
+            try validateCursor(request, snapshot: snapshot, at: at)
             if searchContextRevision != revision {
                 searchContextRevision = revision; searchContexts.removeAll(keepingCapacity: true)
             }
@@ -1344,6 +1627,9 @@ public actor HistoryStore: HistoryRepository {
         if !matchingOnly {
             try repair.correctPreviews(&result.page.items)
             try CachedFileCopy.attachVersions(repair.db, to: &result.page.items)
+            let validity = try searchValidity(request, snapshot: snapshot, db: repair.db, at: at)
+            result.page.validity = validity
+            result.page.next?.validity = validity
         }
         return result
     }
@@ -1482,6 +1768,7 @@ public actor HistoryStore: HistoryRepository {
                     unchanged = verifiedCommitStamp(db, previous: stamp, version: version)
                 }
             }) { db in
+                _ = try revision(db)
                 if let previousTextStamp { textVersion = cachedDataVersion(db, stamp: previousTextStamp) }
                 if let emptyJob, let stamp = imageTextStamp,
                    try db.scalarInt("SELECT COUNT(*) FROM image_text WHERE clipID=? AND itemIndex=? AND normalizedText<>''",
@@ -1525,7 +1812,8 @@ public actor HistoryStore: HistoryRepository {
 
     /// 旧解析器可能把属性中的任意片段写入索引或截断摘要。复核以内容身份为准，不根据普通 > 改写正文。
     private func htmlCorrection(_ db: SQLiteConnection, id: ClipID,
-                                captured: (ClipboardPayload, [String?])? = nil) throws -> SearchRepairSession.HTMLCorrection? {
+                                captured: (ClipboardPayload, [String?])? = nil,
+                                textCache: SearchRepairSession.TextCache? = nil) throws -> SearchRepairSession.HTMLCorrection? {
         guard let row = try db.rows("SELECT contentHash,previewText FROM clips WHERE id=?", [.text(id)]).first else { return nil }
         let hash = row.text("contentHash"), original = row.text("previewText")
         if captured == nil && verifiedHTML.contains(hash) { return nil }
@@ -1541,10 +1829,17 @@ public actor HistoryStore: HistoryRepository {
             let index = row.int("itemIndex"), html = row.int("hasHTML") != 0
             guard html || preview.count < 180 else { continue }
             let item: PasteboardItemValue, text: String
+            var verifiedNormalized: String?
             if let (payload, texts) = captured {
                 guard payload.items.indices.contains(Int(index)) else { throw StoreError.corruptPayload }
                 item = payload.items[Int(index)]
                 text = texts[Int(index)] ?? ""
+            } else if html, let textCache {
+                let verified = try SearchRepairSession.verifiedTextItem(db, id: id, index: index)
+                let derived = textCache.derive(id, index, verified, extract: extractedText)
+                item = verified.value
+                text = derived.plain
+                verifiedNormalized = derived.normalized
             } else {
                 item = try SearchRepairSession.textItem(db, id: id, index: index)
                 text = extractedText(item) ?? ""
@@ -1555,7 +1850,7 @@ public actor HistoryStore: HistoryRepository {
             }
             guard html else { continue }
             let compact = text.utf8.count > MiB && item.representations.contains { $0.type == SupportedType.string }
-            let plain = compact ? "" : text, normalized = SearchNormalizer.normalize(text)
+            let plain = compact ? "" : text, normalized = verifiedNormalized ?? SearchNormalizer.normalize(text)
             if try db.scalarInt("""
                 SELECT EXISTS(SELECT 1 FROM text_content WHERE clipID=? AND itemIndex=? AND plainText=? AND normalizedText=?)
                 """, [.text(id), .integer(index), .text(plain), .text(normalized)]) == 0 {
@@ -1577,6 +1872,18 @@ public actor HistoryStore: HistoryRepository {
         longTextRepairPending = true
     }
 
+    /// 同一坏行由后台按预算处理一次，重复查到同一坏行不会反复发通知。
+    private func registerDamagedLongTextIndexes(_ ids: [ClipID]) {
+        let needsWake = damagedLongTextIndexIDs.isEmpty || !longTextRepairPending
+        var added = false
+        for id in ids where damagedLongTextIndexIDs.count < LongTextIndex.repairQueueLimit {
+            if damagedLongTextIndexIDs.insert(id).inserted { added = true }
+        }
+        guard added, needsWake, !longTextWaitingForSpace, let first = ids.first else { return }
+        longTextRepairPending = true
+        publish(.derived(first))
+    }
+
     /// 补建只写派生表。配额不足回滚整批，不得为加速查询淘汰记录或改变历史版本。
     func commitLongTextIndex(_ body: (SQLiteConnection) throws -> Void) throws {
         let previous = textVerificationStamp
@@ -1589,6 +1896,7 @@ public actor HistoryStore: HistoryRepository {
                     imageTextStamp = verifiedCommitStamp(db, previous: stamp, version: version)
                 }
             }) { db in
+                _ = try revision(db)
                 if let stamp = imageTextStamp { version = cachedDataVersion(db, stamp: stamp) }
                 if let previous { textVersion = cachedDataVersion(db, stamp: previous) }
                 try body(db)
@@ -1603,6 +1911,9 @@ public actor HistoryStore: HistoryRepository {
     public func rebuildSearchIndex(limit: Int = 200) throws -> Int {
         try requireAvailable()
         checkTextVerification(DatabaseStamp(databaseURL))
+        if !damagedLongTextIndexIDs.isEmpty && !longTextWaitingForSpace {
+            return try rebuildLongTextIndex(limit: limit)
+        }
         if !htmlRebuildFinished {
             // 游标每次最多推进八条。核实过的普通 HTML 不触发写事务和历史刷新。
             let size = min(8, max(1, limit))
@@ -1673,6 +1984,11 @@ public actor HistoryStore: HistoryRepository {
     }
     /// 可见行和磁盘上的当前记录必须仍是同一版。后续提交再由预览令牌复核修订。
     public func preview(_ change: HistoryChange, matching fingerprints: [ClipID: String]) throws -> ChangePreview {
+        try preview(change, matching: fingerprints, validating: nil)
+    }
+    /// 预览和最终写事务都校验全选时的查询身份，确认期间发生 OCR 写入也会使令牌失效。
+    package func preview(_ change: HistoryChange, matching fingerprints: [ClipID: String], validating selection: SearchValidity?) throws -> ChangePreview {
+        if let selection { try validateSelectionForWrite(selection) }
         if !fingerprints.isEmpty {
             let ids = Array(fingerprints.keys)
             try strategy.read { db in
@@ -1690,16 +2006,31 @@ public actor HistoryStore: HistoryRepository {
         }
         let result = try makePreview(change, at: clock.now())
         if previews.count >= 64 { previews.removeAll() }
-        previews[result.token] = result
+        previews[result.token] = (result, selection)
         return result
     }
+    private func validateSelectionForWrite(_ selection: SearchValidity, db: SQLiteConnection? = nil) throws {
+        do {
+            if let db { try validateSearchValidity(selection, db: db, at: clock.now()) }
+            else { try validateSearchValidity(selection) }
+        } catch StoreError.invalidCursor { throw StoreError.stalePreview }
+    }
+    #if DEBUG
+    private var beforeClearPreviewRevision: (@Sendable () throws -> Void)?
+    /// 测试在清空计数与修订读取之间尝试另一连接提交。
+    func setBeforeClearPreviewRevision(_ hook: @escaping @Sendable () throws -> Void) { beforeClearPreviewRevision = hook }
+    #endif
+
     /// 同一评估时刻复用预览规则；执行前检查纯时间变化，不创建额外确认令牌。
     private func makePreview(_ change: HistoryChange, at: Instant) throws -> ChangePreview {
-        let settings = try settings()
+        try requireAvailable()
         var message = "删除后立即移除；30秒内、合计50MiB以内可在本会话撤销。超出预算不可撤销。"
         var confirmation = true; var count = 0
         var protectedCount = 0; var canUndo: Bool?; var undoUnavailableReason: String?
-        let revision = try strategy.read { db -> Int64 in
+        let (revision, settings) = try strategy.read { db -> (Int64, SettingsSnapshot) in
+            // 确认条数、设置与修订号必须描述同一份读快照。
+            try db.exec("BEGIN")
+            let settings = try Schema.readSettings(db, allowSmallQuota: allowSmallQuota)
             switch change {
             case .favorite(let id, let value):
                 guard let row = try db.rows("SELECT *, (\(protectedSQL)) AS isProtected FROM clips WHERE id=?", [.text(id)]).first,
@@ -1730,7 +2061,11 @@ public actor HistoryStore: HistoryRepository {
                     undoUnavailableReason = reason
                     message = "将删除\(count)条记录（含\(protectedCount)条受保护记录），\(reason)，整批不可撤销。"
                 } else { message = count == 0 ? "没有可删除的记录。" : "删除\(count)条记录；30秒内可在本会话撤销。" }
-            case .clearOrdinary: count = Int(try db.scalarInt("SELECT COUNT(*) FROM clips WHERE \(ordinarySQL)"))
+            case .clearOrdinary:
+                count = Int(try db.scalarInt("SELECT COUNT(*) FROM clips WHERE \(ordinarySQL)"))
+                #if DEBUG
+                try beforeClearPreviewRevision?()
+                #endif
             case .retention(let days):
                 guard (0...365).contains(days) else { throw StoreError.invalidSettings }
                 var proposed = settings; proposed.retentionDays = days
@@ -1743,7 +2078,7 @@ public actor HistoryStore: HistoryRepository {
                 count = Int(try db.scalarInt("SELECT COUNT(*) FROM clips WHERE \(ordinarySQL)"))
                 confirmation = bytes < settings.quotaBytes; message = "调整容量，必要时从最早复制的普通历史开始清理；收藏与分类保护保留。"
             }
-            return try self.revision(db)
+            return (try self.revision(db), settings)
         }
         // 用同一个候选配额算法做只读结果预演；不替换原库、不发布事件。
         var estimated: Int64 = 0
@@ -1768,11 +2103,12 @@ public actor HistoryStore: HistoryRepository {
     }
     /// 用户取消不会调用 apply；token 单次且重新校验版本。
     public func apply(_ token: UUID) throws -> ChangeResult {
-        guard let preview = previews.removeValue(forKey: token) else { throw StoreError.stalePreview }
+        guard let (preview, selection) = previews.removeValue(forKey: token) else { throw StoreError.stalePreview }
         var settings = try settings()
         let current = try strategy.read { try self.revision($0) }
         guard preview.storeRevision == current, preview.settingsRevision == settings.revision else { throw StoreError.stalePreview }
-        let before = try usage().measuredTotal; let oldCount = try strategy.read { try $0.scalarInt("SELECT COUNT(*) FROM clips") }; let at = clock.now()
+        let before = try? strategy.measuredBytes()
+        let at = clock.now()
         // 数据库版本不含时钟；删除集合只会随到期边界扩展，数量改变必须重新确认。
         switch preview.operation {
         case .delete, .clearOrdinary: break
@@ -1787,7 +2123,12 @@ public actor HistoryStore: HistoryRepository {
         var removedFingerprints = Set<String>()
         let trim: Bool = { if case .quota = preview.operation { true } else { false } }()
         // 下调容量的预演与提交都保留保护内容；超额时停止新增，by AI.Coding。
-        try mutate(quota: settings.quotaBytes, allowOverQuota: true, trim: trim) { db in
+        let commit = try mutate(quota: settings.quotaBytes, allowOverQuota: true, trim: trim) { db in
+            // 在写锁内重验确认，防止其他连接在预检后改动历史或设置。
+            guard try revision(db) == preview.storeRevision,
+                  try Schema.readSettings(db, allowSmallQuota: allowSmallQuota).revision == preview.settingsRevision
+            else { throw StoreError.stalePreview }
+            if let selection { try validateSelectionForWrite(selection, db: db) }
             switch preview.operation {
             case .favorite(let id, let value):
                 _ = try visibleClip(db, id: id, at: clock.now(), settings: settings)
@@ -1836,8 +2177,23 @@ public actor HistoryStore: HistoryRepository {
                 await self?.clearUndo(expires: expires)
             } }
         }
-        let newCount = try strategy.read { try $0.scalarInt("SELECT COUNT(*) FROM clips") }
-        return ChangeResult(removed: Int(oldCount - newCount), reclaimedBytes: max(0, before - (try usage().measuredTotal)), revision: try strategy.read { try self.revision($0) }, removedFingerprints: removedFingerprints)
+        return changeResult(commit, measuredBefore: before, removedFingerprints: removedFingerprints)
+    }
+
+    /// 统计失败时仍返回事务内记录的删除结果，让采集端及时废弃旧快照。
+    private func changeResult(_ commit: CommittedMutation, measuredBefore before: Int64?,
+                              removedFingerprints: Set<String> = []) -> ChangeResult {
+        var released: Int64?
+        if let before {
+            do {
+                try strategy.faults.checkPostCommitMeasurement()
+                released = max(0, before - (try strategy.measuredBytes()))
+            } catch {
+                invalidateUsageCaches()
+            }
+        }
+        return ChangeResult(removed: commit.removedCount, reclaimedBytes: released ?? 0, revision: commit.revision,
+                            removedFingerprints: removedFingerprints, reclaimMeasurementAvailable: released != nil)
     }
     /// 定时到期清理独立于保存失败，不会删除收藏。
     public func expire(at: Instant) throws -> ChangeResult {
@@ -1847,11 +2203,11 @@ public actor HistoryStore: HistoryRepository {
         }
         let count = try strategy.read { try $0.scalarInt("SELECT COUNT(*) FROM clips WHERE \(ordinarySQL) AND \(captureTimeSQL)<=?", [.integer(cutoff)]) }
         if count == 0 { return .init(removed: 0, reclaimedBytes: 0, revision: try strategy.read { try self.revision($0) }) }
-        let before = try usage().measuredTotal
-        try mutate(quota: settings.quotaBytes, allowOverQuota: true) { db in
+        let before = try? strategy.measuredBytes()
+        let commit = try mutate(quota: settings.quotaBytes, allowOverQuota: true) { db in
             try db.run("DELETE FROM clips WHERE \(ordinarySQL) AND \(captureTimeSQL)<=?", [.integer(cutoff)])
         }
-        return .init(removed: Int(count), reclaimedBytes: max(0, before - (try usage().measuredTotal)), revision: try strategy.read { try self.revision($0) })
+        return changeResult(commit, measuredBefore: before)
     }
     private struct UsageKey: Equatable {
         let revision: Int64
@@ -1864,6 +2220,7 @@ public actor HistoryStore: HistoryRepository {
     private var captureCapacityCache: (key: UsageKey, quota: Int64, allowed: Bool)?
     #if DEBUG
     private(set) var captureCapacityPreviewCount = 0
+    private(set) var captureCapacityShortCircuitCount = 0
     #endif
 
     /// 派生数据与恢复可能在修订号不变时改变占用，by AI.Coding。
@@ -1907,21 +2264,56 @@ public actor HistoryStore: HistoryRepository {
         #if DEBUG
         captureCapacityPreviewCount += 1
         #endif
-        try strategy.commit(quota: quota, allowOverQuota: true, dryRun: true) { db in
-            try trackBlobRemovals(db)
-            try db.exec("DELETE FROM clips WHERE \(ordinarySQL); DELETE FROM thumbnails")
-            if imageTextReady { try db.exec("DELETE FROM image_text") }
-            try LongTextIndex.reclaim(db)
-            try garbageCollect(db)
+        let partial = try previewCaptureCapacity(quota: quota, pending: key.pending + key.temporary, allowPartial: true)
+        var pending = try CommitStrategy.bytes(strategy.staging)
+        var temporary = try CommitStrategy.bytes(strategy.root.appendingPathComponent("Exports"))
+        if partial, strategy.lastCandidateBytes + pending + temporary >= quota {
+            // 外部导出可能在预演过程中增长。局部预演只用于证明有空间，不能据此拒绝采集。
+            _ = try previewCaptureCapacity(quota: quota, pending: pending + temporary, allowPartial: false)
+            pending = try CommitStrategy.bytes(strategy.staging)
+            temporary = try CommitStrategy.bytes(strategy.root.appendingPathComponent("Exports"))
         }
-        let pending = try CommitStrategy.bytes(strategy.staging)
-        let temporary = try CommitStrategy.bytes(strategy.root.appendingPathComponent("Exports"))
         let allowed = strategy.lastCandidateBytes + pending + temporary < quota
         // 预演期间目录可能被其他任务修改；结果只缓存到与实际判定相符的键，by AI.Coding。
         if pending == key.pending, temporary == key.temporary {
             captureCapacityCache = (key, quota, allowed)
         }
         return allowed
+    }
+
+    private func previewCaptureCapacity(quota: Int64, pending: Int64, allowPartial: Bool) throws -> Bool {
+        var partial = false
+        try strategy.commit(quota: quota, allowOverQuota: true, dryRun: true) { db in
+            try self.trackBlobRemovals(db)
+            if allowPartial {
+                let pageLimit = quota - pending
+                let used = try CommitStrategy.pageBytes(db)
+                if used < pageLimit { partial = true; return }
+                let id = try db.scalarText("""
+                    SELECT id FROM (
+                        SELECT clips.id, file_copies.byteCount FROM file_copies JOIN clips ON clips.id=file_copies.clipID
+                        WHERE file_copies.byteCount>? AND (\(ordinarySQL))
+                        UNION ALL
+                        SELECT clips.id, blobs.byteCount FROM blobs JOIN representations ON representations.blobDigest=blobs.digest
+                        JOIN clips ON clips.id=representations.clipID WHERE blobs.byteCount>? AND (\(ordinarySQL))
+                    ) ORDER BY byteCount DESC,id LIMIT 1
+                    """, [.integer(used - pageLimit), .integer(used - pageLimit)])
+                if !id.isEmpty {
+                    try db.run("DELETE FROM clips WHERE id=? AND (\(ordinarySQL))", [.text(id)])
+                    try self.garbageCollect(db)
+                    // 大载荷只用于选候选。共享 BLOB 实际释放多少仍按同一事务的页数判断。
+                    if try CommitStrategy.pageBytes(db) < pageLimit { partial = true; return }
+                }
+            }
+            try db.exec("DELETE FROM clips WHERE \(ordinarySQL); DELETE FROM thumbnails")
+            if self.imageTextReady { try db.exec("DELETE FROM image_text") }
+            try LongTextIndex.reclaim(db)
+            try self.garbageCollect(db)
+        }
+        #if DEBUG
+        if partial { captureCapacityShortCircuitCount += 1 }
+        #endif
+        return partial
     }
     /// 非破坏性设置也递增版本；容量与期限只能走确认接口。
     public func updateCaptureSettings(_ next: SettingsSnapshot) throws -> SettingsSnapshot {
@@ -1961,7 +2353,13 @@ public actor HistoryStore: HistoryRepository {
     /// 取消订阅立即释放 continuation。
     private func removeListener(_ id: UUID) { listeners.removeValue(forKey: id) }
     /// 仅持久化提交后发布。
-    private func publish(_ event: HistoryEvent) { for listener in listeners.values { listener.yield(event) } }
+    private func publish(_ event: HistoryEvent) {
+        switch event {
+        case .settings, .unavailable: fileReadRevision.advance()
+        case .changed, .derived: break
+        }
+        for listener in listeners.values { listener.yield(event) }
+    }
     /// 启动恢复完成之前协调层不会开始采集；只做快速检查，完整检查交给后台维护，by AI.Coding。
     public func recover() throws -> RecoveryReport {
         let validatedStamp = openingValidation
@@ -2028,7 +2426,10 @@ public actor HistoryStore: HistoryRepository {
     public func integrityCheck() throws -> Bool {
         try requireAvailable()
         do {
-            let result = try strategy.read { try $0.scalarText("PRAGMA integrity_check") }
+            let result = try strategy.read { db in
+                _ = try revision(db)
+                return try db.scalarText("PRAGMA integrity_check")
+            }
             guard !result.isEmpty else { throw StoreError.ioFailure }
             if result == "ok" { return true }
         } catch StoreError.corruptPayload {
@@ -2061,15 +2462,27 @@ public actor HistoryStore: HistoryRepository {
             // 已确认只有本次缩略图写入时，保留检索游标和全选快照的图片文字代次。
             let previousTextStamp = textVerificationStamp
             var thumbnailVersion: Int64?, textVersion: Int64?
-            try? strategy.commit(quota: quota, estimatedGrowth: Int64(data.count), afterCommit: { db in
-                self.advanceTextVerification(db, from: previousTextStamp, version: textVersion)
-                if let previous = imageTextStamp {
-                    imageTextStamp = verifiedCommitStamp(db, previous: previous, version: thumbnailVersion)
+            do {
+                try strategy.commit(quota: quota, estimatedGrowth: Int64(data.count), afterCommit: { db in
+                    self.advanceTextVerification(db, from: previousTextStamp, version: textVersion)
+                    if let previous = imageTextStamp {
+                        imageTextStamp = verifiedCommitStamp(db, previous: previous, version: thumbnailVersion)
+                    }
+                }) { db in
+                    _ = try revision(db)
+                    if let previousTextStamp { textVersion = cachedDataVersion(db, stamp: previousTextStamp) }
+                    if let stamp = imageTextStamp { thumbnailVersion = cachedDataVersion(db, stamp: stamp) }
+                    try db.run("INSERT OR IGNORE INTO thumbnails SELECT ?,?,?,? WHERE EXISTS(SELECT 1 FROM clips WHERE id=?)", [.text(id), .integer(expected), .blob(data), .integer(Int64(data.count)), .text(id)])
                 }
-            }) { db in
-                if let previousTextStamp { textVersion = cachedDataVersion(db, stamp: previousTextStamp) }
-                if let stamp = imageTextStamp { thumbnailVersion = cachedDataVersion(db, stamp: stamp) }
-                try db.run("INSERT OR IGNORE INTO thumbnails SELECT ?,?,?,? WHERE EXISTS(SELECT 1 FROM clips WHERE id=?)", [.text(id), .integer(expected), .blob(data), .integer(Int64(data.count)), .text(id)])
+            } catch StoreError.postCommitUnavailable {
+                // 业务记录未变，缩略图事务已经提交但存储需恢复，不能再以进程内命中代替持久结果。
+                releaseThumbnailMemoryCache()
+                invalidateSearchCache()
+                unavailable = true
+                publish(.unavailable(.postCommitUnavailable))
+                throw StoreError.postCommitUnavailable
+            } catch {
+                // 事务回滚时继续提供内存缩略图。
             }
         }
         return true
@@ -2101,9 +2514,13 @@ public actor HistoryStore: HistoryRepository {
         }
     }
     /// 分类保护在SQL与内存摘要中一致；永不过期仍遵循物理容量。
-    private func removeExpired(_ db: SQLiteConnection, settings: SettingsSnapshot, at: Instant) throws {
+    private func removeExpired(_ db: SQLiteConnection, settings: SettingsSnapshot, at: Instant, preserving id: ClipID? = nil) throws {
         guard let cutoff = retentionCutoff(settings: settings, at: at) else { return }
-        try db.run("DELETE FROM clips WHERE \(ordinarySQL) AND \(captureTimeSQL)<=?", [.integer(cutoff)])
+        if let id {
+            try db.run("DELETE FROM clips WHERE \(ordinarySQL) AND \(captureTimeSQL)<=? AND id<>?", [.integer(cutoff), .text(id)])
+        } else {
+            try db.run("DELETE FROM clips WHERE \(ordinarySQL) AND \(captureTimeSQL)<=?", [.integer(cutoff)])
+        }
     }
     /// 局部保护变更只清理该次目标；全库定时清理仍使用原入口。
     private func removeExpired(_ db: SQLiteConnection, settings: SettingsSnapshot, at: Instant, ids: [ClipID]) throws {
@@ -2128,9 +2545,17 @@ public actor HistoryStore: HistoryRepository {
         let cutoff = retentionCutoff(settings: settings, at: at)
         var values: [SQLValue] = [cutoff.map(SQLValue.integer) ?? .null, cutoff.map(SQLValue.integer) ?? .null]
         if request.favoritesOnly { clauses.append("isFavorite=1") }
-        // 全部为图片的文件引用仍是文件记录，同时出现在图片筛选中，by AI.Coding。
+        // 检查全部文件项的原始 URL，缺少派生文字时筛选集合保持一致。
         if request.kind == .image {
-            clauses.append("(kind='image' OR (kind='file' AND EXISTS(SELECT 1 FROM text_content WHERE clipID=clips.id) AND NOT EXISTS(SELECT 1 FROM text_content WHERE clipID=clips.id AND clip_image_path(plainText)=0)))")
+            clauses.append("""
+                (kind='image' OR (kind='file'
+                AND EXISTS(SELECT 1 FROM items WHERE clipID=clips.id)
+                AND NOT EXISTS(
+                    SELECT 1 FROM items i
+                    LEFT JOIN representations r ON r.clipID=i.clipID AND r.itemIndex=i.itemIndex AND r.type='\(SupportedType.fileURL)'
+                    LEFT JOIN blobs b ON b.digest=r.blobDigest
+                    WHERE i.clipID=clips.id AND clip_image_file_url(b.payload)=0)))
+                """)
         } else if let kind = request.kind { clauses.append("kind=?"); values.append(.text(kind.rawValue)) }
         if let source = request.sourceBundleID { clauses.append("COALESCE(sourceBundleID,'')=?"); values.append(.text(source)) }
         if let from = request.from { clauses.append("lastCopiedAtMs>=?"); values.append(.integer(from)) }
@@ -2385,17 +2810,22 @@ public actor HistoryStore: HistoryRepository {
         return try DragFileStorage.write(data, root: strategy.root, fileName: fileName)
     }
     /// 仅删除本次新建路径，沿用统一输出目录边界检查，by AI.Coding。
-    public func removeDragFiles(_ files: [URL]) throws { try DragFileStorage.remove(files, root: strategy.root) }
+    public func removeDragFiles(_ files: [URL]) throws {
+        try strategy.requireActive()
+        try DragFileStorage.remove(files, root: strategy.root)
+    }
     /// 历史输出文件的实际占用，供设置页手动清理入口展示，by AI.Coding。
     public func dragFilesBytes() throws -> Int64 { try CommitStrategy.bytes(strategy.root.appendingPathComponent("DragFiles"), countHardLinksOnce: true) }
     /// 用户确认后整体删除；只引用这些路径的文档会失去对应文件，历史中的副本仍可重新输出，by AI.Coding。
     public func clearDragFiles() throws {
+        try strategy.requireActive()
         let directory = strategy.root.appendingPathComponent("DragFiles")
         if FileManager.default.fileExists(atPath: directory.path) { try FileManager.default.removeItem(at: directory) }
     }
     /// 仅清理本应用导出目录中过期文件；不碰原件，不提前回收交给目标的租约。
     /// F-07：逐项隔离错误，一个文件不可删不阻断其他过期文件；失败项留到下一轮并继续计入容量，by AI.Coding。
     public func cleanExports() throws {
+        try strategy.requireActive()
         let directory = strategy.root.appendingPathComponent("Exports")
         guard FileManager.default.fileExists(atPath: directory.path) else { return }
         var firstError: (any Error)?

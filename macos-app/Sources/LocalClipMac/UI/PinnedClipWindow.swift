@@ -26,9 +26,13 @@ import LocalClipCore
     var titleText: String { titleLabel.stringValue }
     var hasDisplayedContent: Bool { contentMode != .empty && contentMode != .loading }
     var usesImageScrollView: Bool { imageView != nil && imageView?.superview === bodyContainer }
+    #if DEBUG
+    var imageForTesting: NSImage? { imageView?.image }
+    #endif
 
     private var tearingDown = false
     private var items: [QuickPreview.Item] = []
+    private var outputItemCount = 0
     private var baseSubtitle = ""
     private var fileTask: Task<Void, Never>?
     private var appearanceObservation: NSKeyValueObservation?
@@ -167,6 +171,7 @@ import LocalClipCore
         currentItemIndex = 0
         displayedText = nil
         displayedKind = detail.summary.kind
+        updateOutputButtons(itemCount: detail.payload.items.count)
         updateHeader(summary: detail.summary)
         updateNavigationButtons()
 
@@ -232,7 +237,29 @@ import LocalClipCore
         subtitleLabel.stringValue = ""
         iconView.image = nil
         title = ""
+        updateOutputButtons(itemCount: 0)
         updateNavigationButtons()
+    }
+
+    /// 按钮作用于整条记录；默认格式和目标应用仍决定如何交付。
+    private func updateOutputButtons(itemCount: Int) {
+        outputItemCount = itemCount
+        copyButton.title = Self.outputTitle(.copy, itemCount: itemCount)
+        copyButton.toolTip = "\(copyButton.title)到剪贴板"
+        pasteButton.title = Self.outputTitle(.directPaste, itemCount: itemCount)
+        pasteButton.toolTip = "\(pasteButton.title)到当前前台应用"
+        let scope = itemCount > 1 ? "，记录含 \(itemCount) 项" : ""
+        copyButton.setAccessibilityLabel(copyButton.title + scope)
+        pasteButton.setAccessibilityLabel(pasteButton.title + scope)
+        if !scope.isEmpty {
+            copyButton.toolTip = (copyButton.toolTip ?? "") + scope
+            pasteButton.toolTip = (pasteButton.toolTip ?? "") + scope
+        }
+    }
+
+    /// 单项目保留短标题；多项目明确作用于整条记录。
+    static func outputTitle(_ action: PasteAction, itemCount: Int) -> String {
+        action.historyOutputVerb + (itemCount > 1 ? "整条" : "")
     }
 
     func setBusy(_ busy: Bool) {
@@ -374,12 +401,13 @@ import LocalClipCore
         cancelInternalTasks()
         clearBodySubviews()
         updateNavigationButtons()
-        let prefix = items.count > 1 ? "\(currentItemIndex + 1)/\(items.count) · " : ""
+        let page = items.count > 1 ? "预览 \(currentItemIndex + 1)/\(items.count)" : nil
+        let recordScope = outputItemCount > 1 ? "整条记录含 \(outputItemCount) 项" : nil
 
         switch items[currentItemIndex] {
         case .image(let image, let bytes):
             let pixels = image.representations.first.map { "\($0.pixelsWide)×\($0.pixelsHigh) 像素" } ?? ""
-            subtitleLabel.stringValue = [prefix.isEmpty ? nil : String(prefix.dropLast(3)), pixels, HistoryViewModel.bytes(Int64(bytes)), baseSubtitle]
+            subtitleLabel.stringValue = [page, recordScope, pixels, HistoryViewModel.bytes(Int64(bytes)), baseSubtitle]
                 .compactMap { $0 }
                 .filter { !$0.isEmpty }
                 .joined(separator: " · ")
@@ -390,8 +418,8 @@ import LocalClipCore
             view.image = image
 
         case .file(let url, let hasSavedCopy, let imageFallback):
-            titleLabel.stringValue = prefix + url.lastPathComponent
-            subtitleLabel.stringValue = url.deletingLastPathComponent().path
+            titleLabel.stringValue = (page.map { "\($0) · " } ?? "") + url.lastPathComponent
+            subtitleLabel.stringValue = [recordScope, url.deletingLastPathComponent().path].compactMap { $0 }.joined(separator: " · ")
             contentMode = .loading
             setBodyView(makeMessageView("正在读取…"))
             let targetIndex = currentItemIndex

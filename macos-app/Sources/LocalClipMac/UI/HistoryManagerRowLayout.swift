@@ -11,13 +11,19 @@ enum HistoryManagerRowLayout {
 
 /// 放在名称单元格内部，只配置祖先表格，不遍历或影响侧栏和其他窗口，by AI.Coding。
 struct HistoryManagerFixedRowHeight: NSViewRepresentable {
+    var onTable: (@MainActor (NSTableView) -> Void)?
     /// 标记没有交互和固有尺寸，不参与名称列测量。
-    func makeNSView(context: Context) -> Marker { Marker() }
+    func makeNSView(context: Context) -> Marker {
+        let marker = Marker()
+        marker.onTable = onTable
+        return marker
+    }
 
     /// 翻页或单元格重用时重新核对配置；值相同不触发布局。
-    func updateNSView(_ view: Marker, context: Context) { view.apply() }
+    func updateNSView(_ view: Marker, context: Context) { view.onTable = onTable; view.apply() }
 
     @MainActor final class Marker: NSView {
+        var onTable: (@MainActor (NSTableView) -> Void)?
         /// 背景标记不截获选择、勾选或拖动。
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
@@ -33,6 +39,7 @@ struct HistoryManagerFixedRowHeight: NSViewRepresentable {
                 if let table = view as? NSTableView {
                     if table.usesAutomaticRowHeights { table.usesAutomaticRowHeights = false }
                     if table.rowHeight != HistoryManagerRowLayout.rowHeight { table.rowHeight = HistoryManagerRowLayout.rowHeight }
+                    onTable?(table)
                     return
                 }
                 ancestor = view.superview

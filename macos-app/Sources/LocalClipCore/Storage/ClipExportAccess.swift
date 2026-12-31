@@ -19,11 +19,67 @@ public final class ClipExportAccess: Sendable {
         self.fileCopies = fileCopies
         self.clock = clock; expires = clock.now() + 600_000
     }
+
+    /// 路径探测和副本校验不占用存储 actor，也不在探测原件期间持有数据库快照。
+    func fileOutput(at: Instant, useConfirmedCopy: Bool, using extractor: (Representation) -> String?,
+                    beforeResolution: ((URL) -> Void)?) throws -> PreparedClipboardOutput {
+        let original = try withFileSnapshot(at: at) { db in
+            try HistoryStore.readPayload(db, id: id, using: extractor)
+        }
+        let root = database.deletingLastPathComponent().deletingLastPathComponent()
+        let lease = FileOutputLease()
+        var assembled = false
+        defer { if !assembled { lease.discard() } }
+        let items = try original.items.enumerated().map { index, item in
+            try Task.checkCancellation()
+            guard let url = item.fileURL else { return item }
+            let digest = fileCopies?[Int64(index)]
+            if !useConfirmedCopy || digest == nil {
+                // 普通复制只在有副本可回退时查询原件。队列未保存副本时需要确认引用仍可用。
+                guard digest != nil || useConfirmedCopy else { return item }
+                beforeResolution?(url)
+                try Task.checkCancellation()
+                if FileManager.default.isReadableFile(atPath: url.path) { return item }
+                guard digest != nil else { throw QueueFileUnavailable() }
+            }
+            let savedRow = try withFileSnapshot(at: max(at, clock.now())) { db in
+                guard let row = try CachedFileCopy.row(db, id: id, index: index), row.text("digest") == digest else {
+                    throw StoreError.corruptPayload
+                }
+                return row
+            }
+            let saved = try CachedFileCopy.verified(savedRow)
+            try Task.checkCancellation()
+            let restored = try DragFileStorage.stage(saved, root: root, fileName: url.lastPathComponent, lease: lease)
+            return CachedFileCopy.replacingReference(in: item, original: url, with: restored)
+        }
+        try Task.checkCancellation()
+        try withFileSnapshot(at: max(at, clock.now())) { _ in }
+        assembled = true
+        return PreparedClipboardOutput(ClipboardPayload(items), files: lease)
+    }
+
+    private func withFileSnapshot<T>(at: Instant, read: (SQLiteConnection) throws -> T) throws -> T {
+        let db = try SQLiteConnection(database, readonly: true)
+        defer { try? db.close() }
+        try db.exec("PRAGMA mmap_size=201326592; BEGIN")
+        try validate(db, at: at)
+        return try read(db)
+    }
+
     /// 每个项目独立延迟读取，版本复查后才向目标返回真实格式。
     public func itemData(index: Int, type: String) throws -> Data {
         let payload = try itemPayload(index: index, type: type)
-        guard type == SupportedType.fileURL,
-              let url = PasteboardItemValue([.init(type, payload.data)]).fileURL else { return payload.data }
+        guard type == SupportedType.fileURL || (type == SupportedType.url && fileCopies?[Int64(index)] != nil),
+              let candidate = PasteboardItemValue([.init(SupportedType.fileURL, payload.data)]).fileURL else { return payload.data }
+        let url: URL
+        if type == SupportedType.url {
+            // 网页和同一剪贴板项目中的独立文件地址保持原始字节。
+            let original = try itemPayload(index: index, type: SupportedType.fileURL)
+            guard let originalURL = PasteboardItemValue([.init(SupportedType.fileURL, original.data)]).fileURL,
+                  CachedFileCopy.referencesSameFile(candidate, as: originalURL) else { return payload.data }
+            url = originalURL
+        } else { url = candidate }
         // 拖放与普通复制使用相同的失效路径回退。
         let db = try SQLiteConnection(database, readonly: true); defer { try? db.close() }
         try validate(db)
@@ -84,14 +140,14 @@ public final class ClipExportAccess: Sendable {
         }
     }
     /// 延迟输出复用历史的采集期限，不能因应用内使用置前延长租约。
-    private func validate(_ db: SQLiteConnection) throws {
+    private func validate(_ db: SQLiteConnection, at: Instant? = nil) throws {
         guard active.withLock({ $0 }), clock.now() < expires else { throw StoreError.notFound }
         // 拖放验证不可变内容身份；无关采集或设置提交不使当前记录失效。
         guard try db.scalarInt("PRAGMA user_version") == Schema.version else { throw StoreError.stalePreview }
         guard try db.scalarText("SELECT contentHash FROM clips WHERE id=?", [.text(id)]) == contentHash else { throw StoreError.notFound }
         if let fileCopies, try CachedFileCopy.versions(db, id: id) != fileCopies { throw StoreError.stalePreview }
         let settings = try Schema.readSettings(db)
-        let cutoff = retentionCutoff(settings: settings, at: clock.now())
+        let cutoff = retentionCutoff(settings: settings, at: at ?? clock.now())
         guard try db.scalarInt("SELECT COUNT(*) FROM clips WHERE id=? AND (? IS NULL OR (\(protectedSQL)) OR \(captureTimeSQL)>?)",
                                [.text(id), cutoff.map(SQLValue.integer) ?? .null, cutoff.map(SQLValue.integer) ?? .null]) == 1 else { throw StoreError.notFound }
     }

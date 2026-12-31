@@ -23,7 +23,9 @@ public final class UpdateTransaction {
     }
 
     /// 旧进程退出后创建一致快照；任何复制或磁盘空间错误均发生在替换应用之前。
-    public func prepare() throws {
+    public func prepare() throws { try prepare(beforeCopy: {}) }
+
+    func prepare(beforeCopy: () throws -> Void) throws {
         let fm = FileManager.default
         guard !prepared, !fm.fileExists(atPath: backupDirectory.path) else { throw UpdateFailure.invalid("备份目录已存在") }
         try fm.createDirectory(at: backupDirectory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
@@ -34,6 +36,7 @@ public final class UpdateTransaction {
                 paths.append(contentsOf: entries.compactMap { $0 as? URL })
             }
             guard try paths.allSatisfy({ try $0.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink == false }) else { throw UpdateFailure.invalid("历史目录包含符号链接，未执行更新") }
+            try beforeCopy()
             try fm.copyItem(at: dataDirectory, to: dataBackup)
             hadData = true
         }
@@ -48,7 +51,9 @@ public final class UpdateTransaction {
     }
 
     /// 仅在新进程停止后调用；分别记住已恢复部分，异常重试不能把旧数据再次换走。
-    public func rollback() throws {
+    public func rollback() throws { try rollback(beforeRestoringApp: {}) }
+
+    func rollback(beforeRestoringApp: () throws -> Void) throws {
         guard replaced else { return }
         var failure: (any Error)?
         if !dataRestored {
@@ -67,7 +72,10 @@ public final class UpdateTransaction {
         }
         // 数据恢复失败也尽力恢复应用；抛错仍阻止调用方重启不一致的旧程序。
         if !appRestored {
-            do { try Self.exchange(target, candidate); appRestored = true }
+            do {
+                try beforeRestoringApp()
+                try Self.exchange(target, candidate); appRestored = true
+            }
             catch { if failure == nil { failure = error } }
         }
         if let failure { throw failure }

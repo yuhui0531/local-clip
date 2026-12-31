@@ -245,7 +245,8 @@ struct QuickSwitcherView: View {
             }
 
             HStack(spacing: LCStyle.Spacing.xs) {
-                Text(footerHint(pickedCount: pickedCount, snapshot: snapshot.items, selected: snapshot.selectedID))
+                Text(Self.footerHint(pickedCount: pickedCount, snapshot: snapshot.items, selected: snapshot.selectedID,
+                                     confirmOnRelease: state.confirmOnModifierRelease, hidden: state.hideContents, previewID: state.previewID))
                     .font(.system(size: LCStyle.FontSize.caption))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
@@ -261,25 +262,33 @@ struct QuickSwitcherView: View {
         .padding(1)
     }
 
-    private func footerHint(pickedCount: Int, snapshot: [ClipSummary], selected: ClipID?) -> String {
+    /// 提示与切换器当前可执行的确认和预览操作一致。
+    static func footerHint(pickedCount: Int, snapshot: [ClipSummary], selected: ClipID?, confirmOnRelease: Bool,
+                           hidden: Bool, previewID: ClipID?) -> String {
         if pickedCount >= 2 {
-            return state.confirmOnModifierRelease
+            return confirmOnRelease
                 ? "松开修饰键合并粘贴 \(pickedCount) 项 · 点选调整 · Esc 取消"
                 : "↩ 合并粘贴 \(pickedCount) 项 · ⌘点选调整 · Esc 取消"
         }
         if pickedCount == 1 {
-            return state.confirmOnModifierRelease
+            return confirmOnRelease
                 ? "松开修饰键粘贴已选 1 项 · 点选追加 · Esc 取消"
                 : "↩ 粘贴已选 1 项 · ⌘点选追加 · Esc 取消"
         }
-        let action = state.confirmOnModifierRelease ? "松开粘贴" : "↩ 粘贴"
+        let action = confirmOnRelease ? "松开粘贴" : "↩ 粘贴"
         guard let index = snapshot.firstIndex(where: { $0.id == selected }) else { return "请选择一项 · Esc 取消" }
         let prefix = "\(action)第 \(index + 1) 项"
-        if let preview = state.previewID, preview != selected,
+        if hidden { return "\(prefix) · 1–9 直选 · Esc 取消" }
+        if let preview = previewID, preview != selected,
            let page = snapshot.firstIndex(where: { $0.id == preview }) {
             return "\(prefix) · 正在预览第 \(page + 1) 项 · Esc 取消"
         }
         return "\(prefix) · 1–9 直选 · 空格预览 · Esc 取消"
+    }
+
+    /// 用两个独立的值描述浏览位置与点选顺序，两者都不含正文。
+    static func rowAccessibilityValue(highlighted: Bool, pickOrder: Int?) -> String {
+        [highlighted ? "当前浏览" : nil, pickOrder.map { "输出第 \($0) 项" }].compactMap { $0 }.joined(separator: "，")
     }
 }
 
@@ -394,7 +403,7 @@ private struct QuickSwitcherRow: View {
                 }
 
                 // 与底部卡片 pickOrder 角标沿用同一套字号、内边距与圆角规范，by AI.Coding。
-                if let pickOrder, !hidden {
+                if let pickOrder {
                     Text(verbatim: "\(pickOrder)")
                         .font(.system(size: LCStyle.FontSize.caption, weight: .medium, design: .monospaced))
                         .foregroundStyle(Color.accentColor)
@@ -424,8 +433,8 @@ private struct QuickSwitcherRow: View {
             }
         }
         .accessibilityLabel(accessibilityText)
-        .accessibilityAddTraits(highlighted || pickOrder != nil ? [.isSelected] : [])
-        .accessibilityValue(hidden ? "" : pickOrder.map { "第 \($0) 个选中" } ?? "")
+        .accessibilityAddTraits(pickOrder != nil ? [.isSelected] : [])
+        .accessibilityValue(QuickSwitcherView.rowAccessibilityValue(highlighted: highlighted, pickOrder: pickOrder))
     }
 
     private var rowBackground: Color {

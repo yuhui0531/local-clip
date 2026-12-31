@@ -185,13 +185,15 @@ private struct ManagerBatchBar: View {
             PageCheckbox(model: model)
             Text("已选择 \(ids.count) 条").font(.system(size: LCStyle.FontSize.body, weight: .semibold))
             if model.selectingAll { ProgressView().controlSize(.small); Text("正在选择全部 \(model.total) 条…").foregroundStyle(.secondary) }
-            else if model.allMatching == nil, model.total > ids.count { Button("选择全部 \(model.total) 条", action: model.selectAllMatching).buttonStyle(.link) }
+            else if model.allMatching == nil, model.total > ids.count {
+                Button("选择全部 \(model.total) 条", action: model.selectAllMatching).buttonStyle(.link).disabled(model.membershipsFailed)
+            }
             Spacer()
             // 收集完成前目标集合未定，写入按钮禁用，只保留取消，by AI.Coding。
             Group {
-                Button("收藏") { model.setFavorite(ids, true, selectAll: all) }
-                Menu("分类…") { CategoryItems(model: model, history: history, ids: ids, selectAll: all) }.fixedSize()
-                Button("删除", role: .destructive) { model.delete(ids, selectAll: all) }
+                Button(model.favoriteActionTitle(ids)) { model.setFavorite(ids, !model.allFavorite(ids), selectAll: all) }
+                Menu("分类…") { CategoryItems(model: model, history: history, ids: ids, selectAll: all) }.fixedSize().disabled(model.membershipsFailed)
+                Button(model.selectionDeleteTitle(ids, selectAll: all), role: .destructive) { model.delete(ids, selectAll: all) }
             }.disabled(model.selectingAll)
             Button("取消", action: model.clearSelection)
         }.padding(.horizontal, 12).frame(height: 40).background(Color.accentColor.opacity(0.08))
@@ -206,7 +208,7 @@ private struct PageCheckbox: View {
             .disabled(model.rows.isEmpty || model.selectingAll)
     }
 }
-/// 勾选表示所选记录全部已在该分类，点按整体加入或移出。
+/// 菜单显示全部、部分或未加入，部分已加入时只补齐缺少的记录。
 private struct CategoryItems: View {
     @ObservedObject var model: HistoryManagerModel
     @ObservedObject var history: HistoryViewModel
@@ -214,8 +216,13 @@ private struct CategoryItems: View {
     var selectAll: UUID?
     var body: some View {
         ForEach(history.categories) { category in
-            let included = !ids.isEmpty && ids.allSatisfy { model.categoryIDs(of: $0).contains(category.id) }
-            Toggle(category.name, isOn: Binding(get: { included }, set: { model.setCategory(ids, category.id, $0, selectAll: selectAll) }))
+            let count = model.categoryMembershipCount(ids, categoryID: category.id)
+            let included = !ids.isEmpty && count == ids.count
+            Button { model.setCategory(ids, category.id, !included, selectAll: selectAll) } label: {
+                if included { Label(category.name, systemImage: "checkmark") }
+                else if count > 0 { Label("\(category.name) · 已加入 \(count)/\(ids.count) 条", systemImage: "minus") }
+                else { Text(category.name) }
+            }.disabled(model.membershipsFailed)
         }
         if history.categories.isEmpty { Text("尚无分类，可在侧栏新建").foregroundStyle(.secondary) }
     }
@@ -231,7 +238,8 @@ private struct ManagerTable: View {
             // 有内容时的刷新失败不能静默：保留旧内容并给出重试，by AI.Coding。
             if model.failed, !model.rows.isEmpty {
                 HStack {
-                    Label("刷新失败，显示的是上次结果", systemImage: "exclamationmark.triangle").foregroundStyle(.red)
+                    Label(model.membershipsFailed ? "分类读取失败，显示的是上次结果" : "刷新失败，显示的是上次结果",
+                          systemImage: "exclamationmark.triangle").foregroundStyle(.red)
                     Spacer()
                     Button("重试", action: model.retry)
                 }.padding(.horizontal, 12).padding(.vertical, 6).background(Color.red.opacity(0.08))
@@ -246,7 +254,10 @@ private struct ManagerTable: View {
                     .toggleStyle(.checkbox).labelsHidden().accessibilityLabel("选择\(HistoryView.displayTitle(row))")
             }.width(min: 22, ideal: 22, max: 22)
             // 名称是唯一伸缩列；类型图标并入名称，其余列窄而锁定。理想宽度之和不超过默认窗口（1180，检查器400）下的表格宽度，首次打开不溢出，by AI.Coding。
-            TableColumn("名称") { row in NameCell(row: row, showsContent: history.canDisplayContents, history: history) }
+            TableColumn("名称") { row in
+                NameCell(row: row, showsContent: history.canDisplayContents, history: history,
+                         onTable: model.revealAnchor == nil ? nil : model.scrollToRevealAnchor)
+            }
                 .width(min: 180, ideal: 180)
             TableColumn("分类") { row in CategoryCell(categories: history.categories.filter { (model.memberships[row.id] ?? []).contains($0.id) }) }
                 .width(min: 88, ideal: 88, max: 88)
@@ -269,7 +280,8 @@ private struct ManagerTable: View {
                 HStack(spacing: 6) {
                     Button { model.beginEdit(row.id) } label: { Image(systemName: "pencil") }.help("编辑 · ⌘E").accessibilityLabel("编辑")
                         .disabled(![ClipKind.text, .url].contains(row.kind))
-                    Button { model.delete([row.id]) } label: { Image(systemName: "trash") }.help("删除 · ⌫").accessibilityLabel("删除")
+                    Button { model.deleteRow(row.id) } label: { Image(systemName: "trash") }
+                        .help(HistoryManagerModel.deleteRowTitle).accessibilityLabel(HistoryManagerModel.deleteRowTitle)
                 }.buttonStyle(.borderless).opacity(visible ? 1 : 0)
                     .onHover { if $0 { hovered = row.id } else if hovered == row.id { hovered = nil } }
             }.width(min: 48, ideal: 48, max: 48)
@@ -284,7 +296,8 @@ private struct ManagerTable: View {
             // 右键已选记录时作用于完整目标（含跨页全选），不静默降级为本页，by AI.Coding。
             let clicked = model.rows.map(\.id).filter(ids.contains)
             let selected = !clicked.isEmpty && Set(clicked).isSubset(of: model.selection)
-            ManagerRowMenu(model: model, history: history, ids: selected ? model.targetIDs : clicked, selectAll: selected ? model.selectAllID : nil)
+            ManagerRowMenu(model: model, history: history, ids: selected ? model.targetIDs : clicked,
+                           selectAll: selected ? model.selectAllID : nil, usesSelection: selected)
         }
         .overlay {
             if model.rows.isEmpty {
@@ -292,7 +305,11 @@ private struct ManagerTable: View {
                 else if !model.queryProblems.isEmpty {
                     ContentUnavailableView("条件未生效", systemImage: "exclamationmark.magnifyingglass", description: Text(model.queryProblems.joined(separator: "\n")))
                 }
-                else if model.failed { ContentUnavailableView { Label("读取失败", systemImage: "exclamationmark.triangle") } actions: { Button("重试", action: model.retry) } }
+                else if model.failed {
+                    ContentUnavailableView {
+                        Label(model.membershipsFailed ? "分类读取失败" : "读取失败", systemImage: "exclamationmark.triangle")
+                    } actions: { Button("重试", action: model.retry) }
+                }
                 else if !model.literal.isEmpty || model.hasFilters || model.scope != .all { ContentUnavailableView.search }
                 else { ContentUnavailableView("暂无历史", systemImage: "tray") }
             }
@@ -314,6 +331,7 @@ private struct NameCell: View {
     let row: ClipSummary
     let showsContent: Bool
     let history: HistoryViewModel
+    let onTable: (@MainActor (NSTableView) -> Void)?
     @State private var loaded: (key: FileDetailStatus.Key, preview: RowPreview)?
     /// 单元格重用时立即隐藏上一条预览；同路径重采或副本更新都会改变版本。
     private var previewKey: FileDetailStatus.Key? {
@@ -338,7 +356,7 @@ private struct NameCell: View {
         // 悬停显示较长的摘要预览，不读正文；内容隐藏时不提示，by AI.Coding。
         .help(showsContent ? (row.preview.isEmpty ? HistoryView.displayTitle(row) : row.preview) : "")
         // 单元格固定尺寸还不足以稳定滚动条，原生表格也必须停止对离屏行估高，by AI.Coding。
-        .background(HistoryManagerFixedRowHeight().accessibilityHidden(true))
+        .background(HistoryManagerFixedRowHeight(onTable: onTable).accessibilityHidden(true))
         .task(id: previewKey) {
             guard let key = previewKey else { loaded = nil; return }
             loaded = nil
@@ -385,11 +403,7 @@ private struct RowPreview {
             guard !Task.isCancelled else { return nil }
             // 原件丢失或读取期间被替换时，沿用卡片的已保存副本与同项图片回退。
             if case .unavailable = result {
-                var saved: URL?
-                if detail.savedFileCopyIndexes.contains(0), let access = try? await history.store.exportAccess(id: row.id) {
-                    saved = await Task.detached(priority: .utility) { try? access.savedFileURL(index: 0) }.value
-                }
-                result = await FileCardPreview.fallback(item: detail.payload.items.first, savedCopy: saved)
+                result = await history.fallbackFileCardPreview(detail)
             }
             guard !Task.isCancelled else { return nil }
             switch result {
@@ -432,6 +446,7 @@ private struct ManagerRowMenu: View {
     @ObservedObject var history: HistoryViewModel
     let ids: [ClipID]
     let selectAll: UUID?
+    let usesSelection: Bool
     var body: some View {
         let rows = model.rows.filter { ids.contains($0.id) }
         let single = ids.count == 1 ? rows.first : nil
@@ -446,12 +461,18 @@ private struct ManagerRowMenu: View {
             Button("编辑…") { if let single { model.beginEdit(single.id) } }.keyboardShortcut("e")
                 .disabled(single.map { ![ClipKind.text, .url].contains($0.kind) } ?? true)
             let favorite = model.allFavorite(ids)
-            Button(favorite ? "取消收藏" : "收藏") { model.setFavorite(ids, !favorite, selectAll: selectAll) }.keyboardShortcut("d")
-            Menu("分类") { CategoryItems(model: model, history: history, ids: ids, selectAll: selectAll) }
+            Button(model.favoriteActionTitle(ids)) { model.setFavorite(ids, !favorite, selectAll: selectAll) }.keyboardShortcut("d")
+            Menu("分类") { CategoryItems(model: model, history: history, ids: ids, selectAll: selectAll) }.disabled(model.membershipsFailed)
             Divider()
             Button("在历史面板中定位") { if let single { model.locate?(single.id) } }.keyboardShortcut("g").disabled(single == nil)
             Divider()
-            Button("删除", role: .destructive) { model.delete(ids, selectAll: selectAll) }.keyboardShortcut(.delete, modifiers: [])
+            if usesSelection {
+                Button(model.selectionDeleteTitle(ids, selectAll: selectAll), role: .destructive) { model.delete(ids, selectAll: selectAll) }
+            } else if let single {
+                Button(HistoryManagerModel.deleteRowTitle, role: .destructive) { model.deleteRow(single.id) }
+            } else {
+                Button("删除这 \(ids.count) 条", role: .destructive) { model.delete(ids) }
+            }
         }
     }
 }
@@ -521,8 +542,7 @@ private struct ManagerDetail: View {
                     .buttonStyle(.borderless).help(row.isFavorite ? "取消收藏 · ⌘D" : "收藏 · ⌘D").accessibilityLabel(row.isFavorite ? "取消收藏" : "收藏").accessibilityAddTraits(row.isFavorite ? .isSelected : [])
             }
             // 记录信息常显，窄检查器折为两行，避免中间截断吞掉“次 · 最近”；格式与来源依据放悬停提示；说明文字直接显示，by AI.Coding。
-            Text(ClipRecordInfo.line(detail)).font(.caption).foregroundStyle(.secondary).lineLimit(2)
-                .help("\(HistoryView.sourceDescription(row.source))\n\(detail.payload.items.count) 项 · 格式：\(ClipRecordInfo.formats(detail))")
+            ClipRecordInfo.SourceLine(detail: detail)
             ClipRecordInfo.Notes(detail: detail)
             // 预览占满名称、来源行与底部分类、按钮之外的高度，长文在区内滚动，by AI.Coding。
             ClipDetailPreview(detail: detail, image: content.image, text: content.richPreview, highlight: content.highlight,
@@ -655,7 +675,7 @@ struct ManagerCategoryChips: View {
                 Menu("＋ 分类") { ForEach(others) { category in Button(category.name) { model.setCategory([row.id], category.id, true) } } }
                     .menuStyle(.borderlessButton).fixedSize().font(.caption)
             }
-        }
+        }.disabled(model.membershipsFailed)
     }
 }
 private struct ManagerToast: View {

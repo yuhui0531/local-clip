@@ -19,7 +19,7 @@ import LocalClipCore
         var id: Self { self }
     }
     struct Toast: Equatable { var id = UUID(); var text: String; var undo = false; var failed = false }
-    enum Read: Equatable { case search, memberships, sources, offset }
+    enum Read: Equatable { case search, memberships, sources, offset, retained, detail }
     static let pageSizes = [25, 50, 100]
 
     let history: HistoryViewModel
@@ -46,6 +46,7 @@ import LocalClipCore
     @Published var pageSize = 50 { didSet { if pageSize != oldValue { filtersChanged() } } }
     @Published private(set) var page = 0
     @Published private(set) var rows: [ClipSummary] = []
+    @Published private(set) var revealAnchor: ClipID?
     @Published private(set) var total = 0
     /// 翻页和全选沿用屏幕上的查询及相对日期基准，避免临界记录在同一轮浏览中出入集合。
     private struct PublishedSearch {
@@ -53,10 +54,12 @@ import LocalClipCore
         let now: Instant
         let revision: Int64
         let derivedGeneration: Int64
+        let validity: SearchValidity
         var retainedPage = false
     }
     private var publishedSearch: PublishedSearch?
     @Published private(set) var memberships: [ClipID: Set<String>] = [:]
+    @Published private(set) var membershipsFailed = false
     @Published private(set) var sources: [SourceAttribution] = []
     /// 换条件/翻页/重试：清空旧结果等待；同条件后台刷新：保留内容；失败与二者分开，by AI.Coding。
     @Published private(set) var loading = false
@@ -76,7 +79,7 @@ import LocalClipCore
             if case .page(let ids) = selected, ids == newValue, !selectingAll { return }
             if case .all = selected {
                 allSummary = .init(); allMemberships = [:]; allFavorites = []; allFingerprints = [:]
-                allMatchingRevision = nil; selectAllID = nil
+                allMatchingValidity = nil; selectAllID = nil
             }
             selected = .page(newValue)
             selectionChanged()
@@ -96,7 +99,7 @@ import LocalClipCore
     private var allMemberships: [ClipID: Set<String>] = [:]
     private var allFavorites: Set<ClipID> = []
     private var allFingerprints: [ClipID: String] = [:]
-    private var allMatchingRevision: Int64?
+    private var allMatchingValidity: SearchValidity?
     /// 本次“选择全部”的身份；界面入口随目标一起捕获，全选作废后旧回调凭它被拒绝，by AI.Coding。
     private(set) var selectAllID: UUID?
     @Published private(set) var selectingAll = false
@@ -125,10 +128,11 @@ import LocalClipCore
     private let namesDraftID = UUID()
     /// 由宿主在面板中定位记录。
     var locate: ((ClipID) -> Void)?
-    /// 等待首页时再选中的记录（来自“在历史管理中显示”）。
-    private var pendingReveal: Set<ClipID> = []
+    /// 右击记录决定定位页，原选区仅决定本页要勾选的记录。
+    private var pendingReveal: (anchor: ClipID, ids: Set<ClipID>)?
     private var loadTask: Task<Void, Never>?
     private var detailTask: Task<Void, Never>?
+    private var visibilityDeadline: Task<Void, Never>?
     private var toastTask: Task<Void, Never>?
     private var subscription: Task<Void, Never>?
     private var selectAllTask: Task<Void, Never>?
@@ -155,6 +159,7 @@ import LocalClipCore
     private let quickPreview: any ClipPreviewPresenting
     private var previewTask: Task<Void, Never>?
     private var previewID = UUID()
+    private var quickPreviewSummary: ClipSummary?
     private(set) var previewFollowsSelection = false
     private var previewSettings: AnyCancellable?
     /// 隐藏时释放详情与所有操作目标。仅保留当前单行的身份，取消隐藏后可继续浏览。
@@ -182,6 +187,7 @@ import LocalClipCore
     /// 取消在途请求并收回预览，不影响检查器选择。
     func closeQuickLook() {
         previewTask?.cancel(); previewTask = nil; previewID = UUID()
+        quickPreviewSummary = nil
         previewFollowsSelection = false; quickPreview.close()
     }
     /// 与卡片一致：按需读原件，呈现前复查选择、内容指纹及隐藏策略，过期请求绝不弹窗。
@@ -196,6 +202,7 @@ import LocalClipCore
                 let settings = try await store.settings()
                 guard !Task.isCancelled, generation == previewID else { return }
                 previewTask = nil
+                guard isUnexpired(latest.summary), isUnexpired(value.summary) else { closeQuickLook(); revalidateVisibleContent(); return }
                 guard history.canDisplayContents, !settings.hideContents, let selectedRow, selectedRow.id == id,
                       latest.summary.outputFingerprint == value.summary.outputFingerprint,
                       selectedRow.outputFingerprint == value.summary.outputFingerprint else { closeQuickLook(); return }
@@ -207,7 +214,9 @@ import LocalClipCore
                 }
                 guard !items.isEmpty else { closeQuickLook(); show("图片预览不可用：数据无法解码或超过40MP，原始数据已保留", failed: true); return }
                 // 等待数据库期间共享策略可能已经收紧，不能用旧快照覆盖刚生效的隐藏共享状态。
+                quickPreviewSummary = latest.summary
                 quickPreview.show(items, clipID: id, parent: previewParent?(), excludeFromSharing: history.settings.excludeFromSharing || settings.excludeFromSharing)
+                scheduleVisibilityDeadline()
             } catch {
                 guard !Task.isCancelled, generation == previewID else { return }
                 closeQuickLook(); show("预览不可用，记录已变化", failed: true)
@@ -248,7 +257,7 @@ import LocalClipCore
                    let query = self.publishedSearch?.request.signature, self.allMatching == nil, !self.selectingAll {
                     self.hiddenRow = (row.id, fingerprint, query)
                 }
-                self.closeQuickLook(); self.pendingReveal = []; self.clearSelection()
+                self.closeQuickLook(); self.pendingReveal = nil; self.clearSelection()
             } else if let previous = self.hiddenRow {
                 self.hiddenRow = nil
                 if self.selection.isEmpty, self.publishedSearch?.request.signature == previous.query,
@@ -256,6 +265,7 @@ import LocalClipCore
                     self.selection = [previous.id]
                 }
             }
+            self.revalidateVisibleContent(retentionDays: settings.retentionDays)
         }
         history.onCaptureSource = { [weak self] source in
             guard let self, !self.sources.contains(where: { $0.bundleID == source.bundleID }) else { return }
@@ -265,6 +275,9 @@ import LocalClipCore
         history.onImageTextIndexed = { [weak self] in
             guard let self, !self.literal.isEmpty,
                   !self.request(offset: 0, pageSize: 1).literal.isEmpty else { return }
+            if (self.publishedSearch?.derivedGeneration ?? 0) != 0 {
+                self.expireSelectAll("历史已变化，已取消全选，请重新选择")
+            }
             self.reload(background: true)
         }
         reload()
@@ -298,15 +311,18 @@ import LocalClipCore
         history.onImageTextIndexed = nil
         closeQuickLook(); previewSettings?.cancel(); previewSettings = nil
         subscription?.cancel(); subscription = nil; history.onCaptureSource = nil
-        loadTask?.cancel(); loadTask = nil; detailTask?.cancel(); detailTask = nil; toastTask?.cancel(); toastTask = nil; clearSelection(); pendingReveal = []
-        hiddenRow = nil; publishedSearch = nil; rows = []; detail = nil; memberships = [:]; editor = nil
+        loadTask?.cancel(); loadTask = nil; detailTask?.cancel(); detailTask = nil; toastTask?.cancel(); toastTask = nil; clearSelection(); pendingReveal = nil
+        visibilityDeadline?.cancel(); visibilityDeadline = nil
+        hiddenRow = nil; publishedSearch = nil; redrawRevealAnchor(nil); rows = []; detail = nil; memberships = [:]; editor = nil
     }
     /// 显示指定记录：清除筛选回到全部历史，跳到记录所在页后选中。
-    func reveal(_ ids: [ClipID]) {
+    func reveal(_ ids: [ClipID], anchor: ClipID? = nil) {
         literal = ""; time = .all; source = nil; scope = .all; sort = .recentDesc
         // 条件复位会清除旧的待显示记录，之后再登记本次目标；用户随后换条件或翻页即放弃定位。
-        pendingReveal = history.canDisplayContents ? Set(ids) : []
-        publishedSearch = nil; page = 0; clearSelection(); reload()
+        if history.canDisplayContents, let anchor = anchor ?? ids.first {
+            pendingReveal = (anchor, Set(ids).union([anchor]))
+        } else { pendingReveal = nil }
+        publishedSearch = nil; page = 0; redrawRevealAnchor(nil); clearSelection(); reload()
     }
     /// 必须先验证正页码再减一，避免粘贴 Int.min 导致算术溢出。
     static func pageIndex(_ input: String) -> Int? {
@@ -316,11 +332,11 @@ import LocalClipCore
     func go(toPage value: Int) {
         let target = min(max(0, value), pageCount - 1)
         guard target != page else { return }
-        page = target; pendingReveal = []; clearSelection(); reload()
+        page = target; pendingReveal = nil; redrawRevealAnchor(nil); clearSelection(); reload()
     }
     func clearFilters() { time = .all; source = nil }
     private func filtersChanged(debounce: Bool = false) {
-        publishedSearch = nil; page = 0; pendingReveal = []; clearSelection(); reload(debounce: debounce)
+        publishedSearch = nil; page = 0; pendingReveal = nil; redrawRevealAnchor(nil); clearSelection(); reload(debounce: debounce)
     }
 
     func request(offset: Int, pageSize: Int, at reference: Instant? = nil) -> SearchRequest {
@@ -365,17 +381,19 @@ import LocalClipCore
                 try Task.checkCancellation()
                 self.queryProblems = problems
                 guard problems.isEmpty else { self.publish([], total: 0, memberships: [:], search: nil); return }
-                // 待显示记录不在首页时先跳到它所在页，by AI.Coding。
-                if !self.pendingReveal.isEmpty {
-                    let probe = self.request(offset: 0, pageSize: 1, at: now), reveal = self.pendingReveal
-                    if let offset = try await self.read(.offset, probe, { try await self.store.firstOffset(of: reveal, in: probe) }) {
-                        try Task.checkCancellation()
-                        self.page = offset / size
-                    }
+                // 待显示记录只定位右击锚点，原批量选区的大小不增加定位查询。
+                let reveal = self.pendingReveal
+                var revealPage: Int?
+                if let reveal {
+                    let probe = self.request(offset: 0, pageSize: 1, at: now)
+                    let offset = try await self.read(.offset, probe) { try await self.store.firstOffset(of: [reveal.anchor], in: probe) }
+                    try Task.checkCancellation()
+                    revealPage = offset.map { $0 / size }
                 }
-                let requestedPage = anchorPage ?? self.page
+                let requestedPage = revealPage ?? anchorPage ?? self.page
                 var first = self.request(offset: requestedPage * size, pageSize: min(50, size), at: now); first.countTotal = true
                 let head = try await self.search(first)
+                guard let validity = head.validity else { throw StoreError.invalidCursor }
                 var items = head.items
                 // 第二段沿用首段游标；期间有写入（revision）或图片文字索引更新（派生代次）则有界重取整页，不发布混合结果，by AI.Coding。
                 if size > 50, let next = head.next {
@@ -386,23 +404,30 @@ import LocalClipCore
                         items += tail.items
                     } catch StoreError.invalidCursor {
                         guard !Task.isCancelled else { return }
-                        if attempt < 3 { self.reload(attempt: attempt + 1, background: background) }
+                        if attempt < 3 { self.reload(attempt: attempt + 1, background: background, anchorPage: anchorPage) }
                         else { self.loadFailed(); self.show("记录持续变化，请稍后重试", failed: true) }
                         return
                     }
                 }
                 let total = head.total ?? items.count
                 try Task.checkCancellation()
-                if items.isEmpty, self.page > 0, anchorPage == nil { self.page = max(0, (total - 1) / size); self.reload(background: background); return }
+                if items.isEmpty, requestedPage > 0, anchorPage == nil, reveal == nil {
+                    self.page = max(0, (total - 1) / size); self.reload(background: background); return
+                }
                 let ids = items.map(\.id)
-                let memberships = (try? await self.read(.memberships, nil, { try await self.store.categoryMemberships(ids) })) ?? [:]
-                try Task.checkCancellation()
-                let search = PublishedSearch(request: first, now: now, revision: head.revision, derivedGeneration: head.derivedGeneration)
-                if let anchorPage {
+                let memberships = try await self.readMemberships(ids)
+                try await self.validatePage(validity)
+                let search = PublishedSearch(request: first, now: now, revision: head.revision,
+                                             derivedGeneration: head.derivedGeneration, validity: validity)
+                if let reveal {
+                    // 锚点在定位和摘要查询之间移动时重新定位，不能误选一页无关记录。
+                    if revealPage != nil, !ids.contains(reveal.anchor) { throw StoreError.stalePreview }
+                    self.page = requestedPage
+                } else if let anchorPage {
                     // 定位期间改选或清空时，留在原页。用户主动翻页和换条件会直接取消本次任务。
                     guard let anchor, self.selectedRow?.id == anchor, ids.contains(anchor) else { throw StoreError.stalePreview }
                     self.page = anchorPage
-                } else if background, !first.literal.isEmpty, self.allMatching == nil, !self.selectingAll,
+                } else if background, self.allMatching == nil, !self.selectingAll,
                           !self.selection.isSubset(of: ids) {
                     if let selected = self.selectedRow?.id {
                         let position = try await self.read(.offset, first) { try await self.store.summaryOffset(of: selected, in: first) }
@@ -416,6 +441,8 @@ import LocalClipCore
                     } else if self.selection.count > 1, try await self.retainSelectionPage(search, total: total) {
                         return
                     }
+                    // 定位可能挂起；继续显示原查询页前再次验证首段身份。
+                    try await self.validatePage(validity)
                 }
                 self.publish(items, total: total, memberships: memberships, search: search)
             } catch is CancellationError {
@@ -423,12 +450,24 @@ import LocalClipCore
                 guard !Task.isCancelled else { return }
                 if attempt < 3 { self.reload(attempt: attempt + 1, background: background) }
                 else { self.loadFailed(); self.show("记录持续变化，请稍后重试", failed: true) }
-            } catch StoreError.invalidCursor where self.page > 0 {
+            } catch StoreError.invalidCursor where attempt < 3 {
+                guard !Task.isCancelled else { return }
+                self.reload(attempt: attempt + 1, background: background, anchorPage: anchorPage)
+            } catch StoreError.invalidCursor where self.page > 0 && self.pendingReveal == nil {
                 // 浏览路径越界会报错；先取总数再落到最后一页。
                 var probe = self.request(offset: 0, pageSize: 1, at: now); probe.countTotal = true
                 let total = (try? await self.search(probe).total) ?? 0
                 guard !Task.isCancelled else { return }
-                self.page = max(0, (total - 1) / size); self.reload(background: background)
+                let lastPage = max(0, (total - 1) / size)
+                if lastPage < self.page { self.page = lastPage; self.reload(background: background) }
+                else { self.loadFailed() }
+            } catch is MembershipReadFailure {
+                guard !Task.isCancelled else { return }
+                self.membershipsFailed = true
+                self.loadFailed()
+            } catch is SearchSnapshotChanged {
+                guard !Task.isCancelled else { return }
+                self.loadFailed(); self.show("记录持续变化，请稍后重试", failed: true)
             } catch {
                 // 已被新查询取代的任务不能把失败状态写到新状态上，by AI.Coding。
                 guard !Task.isCancelled else { return }
@@ -439,18 +478,14 @@ import LocalClipCore
     /// 新命中可能把多选分散到两页。保留这一页的记录身份，按最新版本重读，避免静默缩小批量目标。
     private func retainSelectionPage(_ search: PublishedSearch, total: Int) async throws -> Bool {
         let original = selection, pageIDs = Set(rows.map(\.id))
-        let retained = try await store.retainedPageSummaries(pageIDs, in: search.request)
+        let retained = try await read(.retained, search.request) { try await store.retainedPageSummaries(pageIDs, in: search.request) }
         try Task.checkCancellation()
         guard retained.revision == search.revision, retained.derivedGeneration == search.derivedGeneration,
               selection == original, allMatching == nil, !selectingAll else { throw StoreError.stalePreview }
         let ids = retained.items.map(\.id)
-        guard original.isSubset(of: ids) else {
-            clearSelection()
-            show("所选记录已移出搜索结果，请重新选择", failed: true)
-            return false
-        }
-        let links = try await read(.memberships, nil) { try await store.categoryMemberships(ids) }
-        try Task.checkCancellation()
+        guard original.isSubset(of: ids) else { return false }
+        let links = try await readMemberships(ids)
+        try await validatePage(search.validity)
         guard selection == original, allMatching == nil, !selectingAll else { throw StoreError.stalePreview }
         var displayed = search
         displayed.retainedPage = true
@@ -461,6 +496,19 @@ import LocalClipCore
     /// 读取失败后重试：无内容时进入加载，有同条件旧内容时保留并显示刷新中，by AI.Coding。
     func retry() { failed = false; reload(background: !rows.isEmpty) }
     private func loadFailed() { failed = true; loading = false; refreshing = false }
+    private struct MembershipReadFailure: Error {}
+    /// 归属读取失败保留整份旧结果；只有成功读取才允许把缺失的键解释为未分类。
+    private func readMemberships(_ ids: [ClipID]) async throws -> [ClipID: Set<String>] {
+        do { return try await read(.memberships, nil) { try await store.categoryMemberships(ids) } }
+        catch is CancellationError { throw CancellationError() }
+        catch { throw MembershipReadFailure() }
+    }
+    /// 分类归属读取后复核首段的版本和有效期，避免把过时结果发布到表格。
+    private func validatePage(_ validity: SearchValidity) async throws {
+        try await store.validateSearchValidity(validity)
+        try Task.checkCancellation()
+        guard validity.contains(clock.now()) else { throw StoreError.invalidCursor }
+    }
     private func read<T: Sendable>(_ kind: Read, _ request: SearchRequest?, _ body: () async throws -> T) async throws -> T {
         #if DEBUG
         try await readHook?(kind, request)
@@ -500,17 +548,97 @@ import LocalClipCore
         }
         publishedSearch = search
         names.reconcile(items)
-        rows = items; self.total = total; self.memberships = memberships; failed = false; loading = false; refreshing = false
+        rows = items; self.total = total; self.memberships = memberships
+        membershipsFailed = false; failed = false; loading = false; refreshing = false
+        scheduleVisibilityDeadline()
         let visible = Set(items.map(\.id))
-        if !pendingReveal.isEmpty {
-            let found = pendingReveal.intersection(visible)
-            pendingReveal = []
+        if let reveal = pendingReveal {
+            pendingReveal = nil
+            guard visible.contains(reveal.anchor) else { show("记录已删除或已过期", failed: true); return }
+            let found = reveal.ids.intersection(visible)
             selection = found
-            if found.isEmpty { show("记录已删除或已过期", failed: true) }
+            redrawRevealAnchor(reveal.anchor)
+            let omitted = reveal.ids.count - found.count
+            if omitted > 0 { show("已选本页 \(found.count) 条，另有 \(omitted) 条未在本页选择") }
             return
         }
-        if allMatching == nil, !selection.isSubset(of: visible) { selection.formIntersection(visible) }
+        if allMatching == nil, !selection.isSubset(of: visible) { cancelChangedPageSelection() }
         else if selection.count == 1, !detailIsCurrent { loadDetail() }
+    }
+    private func redrawRevealAnchor(_ id: ClipID?) {
+        if revealAnchor != id { revealAnchor = id }
+    }
+    /// 表格收到本页行后才滚动；新翻页、查询或选择会取消旧定位。
+    func scrollToRevealAnchor(in table: NSTableView) {
+        guard let anchor = revealAnchor else { return }
+        Task { [weak self, weak table] in
+            guard let self, let table, revealAnchor == anchor, table.numberOfRows == rows.count,
+                  let index = rows.firstIndex(where: { $0.id == anchor }) else { return }
+            redrawRevealAnchor(nil)
+            table.scrollRowToVisible(index)
+        }
+    }
+    /// 单条失效也取消整批选择，避免用户随后只对剩余记录执行原定批量操作。
+    private func cancelChangedPageSelection() {
+        let count = selection.count
+        clearSelection()
+        show("所选记录已变化，已取消 \(count) 条选择，请重新选择", failed: true)
+    }
+    /// 到期即撤下普通记录和检查器，更新总数和页码由后续完整查询负责。
+    func revalidateVisibleContent(retentionDays: Int? = nil) {
+        guard let search = publishedSearch else { return }
+        let days = retentionDays ?? search.validity.retentionDays
+        let at = clock.now()
+        let expired = Set(rows.filter { !isUnexpired($0, at: at, retentionDays: days) }.map(\.id))
+        let detailExpired = detail.map { !isUnexpired($0.detail.summary, at: at, retentionDays: days) } ?? false
+        let previewExpired = quickPreviewSummary.map { !isUnexpired($0, at: at, retentionDays: days) } ?? false
+        guard days != search.validity.retentionDays || !search.validity.contains(at) || !expired.isEmpty || detailExpired || previewExpired else {
+            scheduleVisibilityDeadline(); return
+        }
+        // 先使旧操作身份失效，再去掉行；在途详情、预览及迟到回调均不再持有已过期选择。
+        expireSelectAll("历史已变化，已取消全选，请重新选择")
+        if !selection.isDisjoint(with: expired) { cancelChangedPageSelection() }
+        if !expired.isEmpty {
+            rows.removeAll { expired.contains($0.id) }
+            for id in expired { memberships[id] = nil }
+        }
+        if detailExpired {
+            detailTask?.cancel(); detail = nil; detailFailed = false
+        }
+        if previewExpired { closeQuickLook() }
+        // 查询快照的第一次全局截止已处理。即使后台重读失败，留在屏幕上的内容仍按自己的截止撤下。
+        scheduleVisibilityDeadline(retentionDays: days, includeQueryDeadline: false)
+        reload(background: true)
+    }
+    private func scheduleVisibilityDeadline(retentionDays: Int? = nil, includeQueryDeadline: Bool = true) {
+        visibilityDeadline?.cancel(); visibilityDeadline = nil
+        guard let validity = publishedSearch?.validity else { return }
+        let days = retentionDays ?? validity.retentionDays
+        let at = clock.now()
+        var deadlines = rows.compactMap { expiration(of: $0, retentionDays: days) }
+        if let detail, let expiry = expiration(of: detail.detail.summary, retentionDays: days) { deadlines.append(expiry) }
+        if let quickPreviewSummary, let expiry = expiration(of: quickPreviewSummary, retentionDays: days) { deadlines.append(expiry) }
+        if includeQueryDeadline, let expiry = validity.expiresAt { deadlines.append(expiry) }
+        guard let deadline = deadlines.min() else { return }
+        let (delay, overflow) = deadline.subtractingReportingOverflow(at)
+        let milliseconds = deadline <= at ? 0 : (overflow ? Int64.max : delay)
+        visibilityDeadline = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(milliseconds)) } catch { return }
+            guard let self else { return }
+            if clock.now() < deadline { scheduleVisibilityDeadline(retentionDays: days, includeQueryDeadline: includeQueryDeadline) }
+            else { revalidateVisibleContent(retentionDays: days) }
+        }
+    }
+    private func expiration(of row: ClipSummary, retentionDays: Int) -> Instant? {
+        guard retentionDays > 0, !row.isProtected else { return nil }
+        let (deadline, overflow) = row.retentionAnchor.addingReportingOverflow(Int64(retentionDays) * dayMS)
+        return overflow ? nil : deadline
+    }
+    private func isUnexpired(_ row: ClipSummary, at: Instant? = nil, retentionDays: Int? = nil) -> Bool {
+        let days = retentionDays ?? history.settings.retentionDays
+        guard days > 0, !row.isProtected else { return true }
+        let (cutoff, belowRange) = (at ?? clock.now()).subtractingReportingOverflow(Int64(days) * dayMS)
+        return belowRange || row.retentionAnchor > cutoff
     }
     /// 只在详情所示字段变化时重读完整内容，频繁采集不反复解析正文与原图，by AI.Coding。
     private var detailIsCurrent: Bool {
@@ -525,6 +653,7 @@ import LocalClipCore
         guard history.canDisplayContents else { return }
         cancelSelectAll()
         guard blockingProblems().isEmpty else { show("条件未生效，无法选择全部", failed: true); return }
+        guard !membershipsFailed else { show("分类读取失败，请重试后再选择全部", failed: true); return }
         guard !loading, !rows.isEmpty, let displayed = publishedSearch else { return }
         var base = displayed.request
         base.offset = 0; base.pageSize = 50; base.countTotal = false
@@ -538,7 +667,8 @@ import LocalClipCore
                 try Task.checkCancellation()
                 guard snapshot.revision == displayed.revision else { throw StoreError.stalePreview }
                 // 到期可改变可见集合而不推进版本，连同总数、页内顺序一并核对。
-                guard snapshot.derivedGeneration == displayed.derivedGeneration, snapshot.rows.count == total else { throw StoreError.invalidCursor }
+                guard displayed.validity.contains(clock.now()), snapshot.derivedGeneration == displayed.derivedGeneration,
+                      snapshot.validity.signature == displayed.validity.signature, snapshot.rows.count == total else { throw StoreError.invalidCursor }
                 let visible = rows.map(\.id)
                 if displayed.retainedPage {
                     let pageIDs = Set(visible)
@@ -552,7 +682,7 @@ import LocalClipCore
                     try Task.checkCancellation()
                     let batch = snapshot.rows[begin..<min(begin + 50, snapshot.rows.count)]
                     let pageIDs = batch.map(\.id)
-                    let categories = try await read(.memberships, nil) { try await store.categoryMemberships(pageIDs) }
+                    let categories = try await readMemberships(pageIDs)
                     try Task.checkCancellation()
                     for row in batch {
                         let links = categories[row.id] ?? []
@@ -564,16 +694,21 @@ import LocalClipCore
                     memberships.merge(categories) { $1 }
                 }
                 // 最后一批归属读取时也可能有改动，复核成功后再一次性发布整份选择。
-                try await store.validateSelection(snapshot)
-                try Task.checkCancellation()
+                try await validatePage(snapshot.validity)
                 allSummary = summary; allMemberships = memberships; allFavorites = favorites; allFingerprints = fingerprints
-                allMatchingRevision = snapshot.revision; selectAllID = UUID()
+                allMatchingValidity = snapshot.validity; selectAllID = UUID()
                 allMatching = ids
             } catch StoreError.stalePreview {
                 if !Task.isCancelled {
                     expireSelectAll("历史已变化，已取消全选，请重新选择")
                     reload(background: true)
                 }
+                return
+            } catch is MembershipReadFailure {
+                guard !Task.isCancelled else { return }
+                membershipsFailed = true
+                loadFailed()
+                expireSelectAll("选择全部失败：分类读取失败，请重试")
                 return
             } catch {
                 // 已被取消或取代的旧任务不动新的选择；本任务失败则连同页内选择一起清除，不退回原局部选择，by AI.Coding。
@@ -610,12 +745,31 @@ import LocalClipCore
     }
     /// 跨页目标按收集时的收藏状态判断，不读正文，by AI.Coding。
     func allFavorite(_ ids: [ClipID]) -> Bool {
-        let favorites = allMatching != nil ? allFavorites : Set(rows.filter(\.isFavorite).map(\.id))
-        return !ids.isEmpty && ids.allSatisfy(favorites.contains)
+        !ids.isEmpty && favoriteCount(ids) == ids.count
+    }
+    private func favoriteCount(_ ids: [ClipID]) -> Int {
+        let favorites = allMatching != nil ? allFavorites.union(rows.lazy.filter(\.isFavorite).map(\.id)) : Set(rows.filter(\.isFavorite).map(\.id))
+        return ids.lazy.filter(favorites.contains).count
+    }
+    /// 批量栏与右键的三态文案采用相同计数；⌘D 按“全部已收藏”判断切换方向。
+    func favoriteActionTitle(_ ids: [ClipID]) -> String {
+        let count = favoriteCount(ids)
+        if count == 0 { return "收藏" }
+        return count == ids.count ? "取消收藏" : "收藏其余 \(ids.count - count) 条"
+    }
+    func categoryMembershipCount(_ ids: [ClipID], categoryID: String) -> Int {
+        ids.lazy.filter { self.categoryIDs(of: $0).contains(categoryID) }.count
+    }
+    static let deleteRowTitle = "仅删除本条"
+    /// 只有与键盘相同的操作范围才显示快捷键，跨页提示与已收集目标数一致。
+    func selectionDeleteTitle(_ ids: [ClipID], selectAll: UUID?) -> String {
+        let scope = selectAll != nil && ids.count > rows.count ? "跨页所选" : "所选"
+        return "删除\(scope) \(ids.count) 条 · ⌫"
     }
 
     private func selectionChanged() {
         cancelSelectAll()
+        redrawRevealAnchor(nil)
         if publishedSearch?.retainedPage == true, selection.count < 2, subscription != nil, !refreshing, !loading {
             reload(background: true)
         }
@@ -638,8 +792,11 @@ import LocalClipCore
         detailTask = Task {
             do {
                 // 检查器不显示“识别结果”，跳过整份内容判定，by AI.Coding。
-                let value = try await ClipDetailContent.load(try await store.detail(id: id, at: clock.now()), inspect: false)
-                guard !Task.isCancelled, selectedRow?.id == id else { return }
+                let fetched = try await store.detail(id: id, at: clock.now())
+                let content = try await read(.detail, nil) { fetched }
+                let value = try await ClipDetailContent.load(content, inspect: false)
+                guard !Task.isCancelled, history.canDisplayContents, selectedRow?.id == id else { return }
+                guard isUnexpired(value.detail.summary) else { revalidateVisibleContent(); return }
                 if detail?.detail.summary == value.detail.summary, detail?.detail.categoryIDs == value.detail.categoryIDs { return }
                 // 同一路径再次复制时原件或已保存的副本也可能变化，不能只比较路径指纹。
                 let contentChanged = detail.map { old in
@@ -650,7 +807,10 @@ import LocalClipCore
                 detail = value
                 if contentChanged, previewFollowsSelection, quickPreview.isVisible { loadQuickLook(id) }
             } catch is CancellationError {
-            } catch { if !Task.isCancelled, selectedRow?.id == id { detailFailed = true } }
+            } catch {
+                guard !Task.isCancelled, let selectedRow, selectedRow.id == id else { return }
+                if isUnexpired(selectedRow) { detailFailed = true } else { revalidateVisibleContent() }
+            }
         }
     }
 
@@ -669,6 +829,7 @@ import LocalClipCore
             show("全选结果已过期，请重新选择", failed: true); return
         }
         guard !loading, let queryID = publishedSearch?.request.queryID else { return }
+        let validity = identity == nil ? nil : allMatchingValidity
         var fingerprints = identity == nil ? [:] : allFingerprints
         if identity == nil {
             for row in rows { fingerprints[row.id] = row.outputFingerprint }
@@ -681,21 +842,53 @@ import LocalClipCore
             let isCurrent: @MainActor @Sendable () -> Bool = {
                 self.history.canDisplayContents && !self.loading && self.publishedSearch?.request.queryID == queryID
                     && (identity == nil || identity == self.selectAllID)
+                    && (validity?.contains(self.clock.now()) ?? true)
             }
+            let validateSelection: (@MainActor () async throws -> Void)?
+            if let validity {
+                validateSelection = {
+                    do { try await self.validatePage(validity) }
+                    catch StoreError.invalidCursor { throw PasteSelectionInvalidated() }
+                    catch StoreError.stalePreview { throw PasteSelectionInvalidated() }
+                    guard isCurrent() else { throw PasteSelectionInvalidated() }
+                }
+            } else { validateSelection = nil }
+            // 已失效的范围无需载入正文；载荷准备完成后，PasteCoordinator 在写板前调用同一校验。
+            do { try await validateSelection?() }
+            catch is PasteSelectionInvalidated { invalidateCopySelection(identity); return }
+            catch { show("复制失败，请重试", failed: true); return }
             guard isCurrent() else { return }
             let request = PasteRequest(ids: ids, format: plain ? .plainText : history.settings.defaultFormat, action: .copy)
-            let result = await history.output(request, expectedFingerprints: fingerprints, isCurrent: isCurrent)
-            switch result {
+            let outcome = await history.outputOutcome(request, expectedFingerprints: fingerprints,
+                                                      validateSelection: validateSelection, willRecordUse: {
+                // 复制已完成，先注销原全选身份，避免本次置前事件覆盖成功提示。
+                if let identity, identity == self.selectAllID { self.clearSelection() }
+            }, isCurrent: isCurrent)
+            switch outcome {
             case .copied: show(ids.count > 1 ? "已复制 \(ids.count) 条" : "已复制")
-            case .failed: show(result.message, failed: true)
-            default: show(result.message)
+            case .failed(.selectionInvalidated): invalidateCopySelection(identity)
+            case .failed(let reason): show(reason.message, failed: true)
+            default: show(outcome.result.message)
             }
         }
     }
+    /// 旧复制回调只能取消自己捕获的全选，保留期间已经建立的新选择。
+    private func invalidateCopySelection(_ identity: UUID?) {
+        let message = PasteOutcome.Failure.selectionInvalidated.message
+        if let identity, identity == selectAllID { expireSelectAll(message); reload(background: true) }
+        else { show(message, failed: true) }
+    }
     /// selectAll 为入口生成时捕获的全选身份；单条与局部选择不传。
     func setFavorite(_ ids: [ClipID], _ value: Bool, selectAll: UUID? = nil) { apply(.favorites(ids, value), ids, selectAll) }
-    func setCategory(_ ids: [ClipID], _ categoryID: String, _ included: Bool, selectAll: UUID? = nil) { apply(.category(ids, categoryID, included), ids, selectAll) }
+    func setCategory(_ ids: [ClipID], _ categoryID: String, _ included: Bool, selectAll: UUID? = nil) {
+        guard !membershipsFailed else { show("分类读取失败，请重试后再操作", failed: true); return }
+        // 补齐部分归属时只加入缺少的记录，已在分类中的位置不因批量加入而改变。
+        let changed = included ? ids.filter { !categoryIDs(of: $0).contains(categoryID) } : ids
+        if !changed.isEmpty { apply(.category(changed, categoryID, included), ids, selectAll) }
+        else if let selectAll, selectAll != selectAllID { show("全选结果已过期，请重新选择", failed: true) }
+    }
     func delete(_ ids: [ClipID], selectAll: UUID? = nil) { apply(.delete(ids), ids, selectAll) }
+    func deleteRow(_ id: ClipID) { apply(.delete([id]), [id], inferSelectAll: false) }
     /// 确认附页挂在管理窗口上；它以非激活方式前置，右键时不一定是key窗口，by AI.Coding。
     static var window: NSWindow? { NSApp.windows.first { $0 is HistoryManagerWindow && $0.isVisible } }
     /// 删除分类沿用预览→管理窗口附页确认→提交；与记录内容无关，内容隐藏时也可删除，进行中的写入给出提示，by AI.Coding。
@@ -729,18 +922,19 @@ import LocalClipCore
         guard history.canDisplayContents, let drag, tokens.contains(drag.token),
               let category = history.categories.first(where: { $0.id == categoryID }) else { return false }
         self.drag = nil
+        guard !membershipsFailed else { show("分类读取失败，请重试后再操作", failed: true); return false }
         if drag.ids.allSatisfy({ categoryIDs(of: $0).contains(categoryID) }) { show("已在“\(category.name)”中"); return true }
         setCategory(drag.ids, categoryID, true, selectAll: drag.selectAll)
         return true
     }
     /// 内容隐藏时不允许盲改；提交前移出待删记录，by AI.Coding。
     /// 全选收集中拒绝批量写入；作用于全选时预览版本须与收集版本一致，过期则中止并提示重选，by AI.Coding。
-    private func apply(_ change: HistoryChange, _ ids: [ClipID], _ selectAll: UUID? = nil) {
-        guard !changing, history.canDisplayContents else { return }
+    private func apply(_ change: HistoryChange, _ ids: [ClipID], _ selectAll: UUID? = nil, inferSelectAll: Bool = true) {
+        guard !ids.isEmpty, !changing, history.canDisplayContents else { return }
         guard !selectingAll else { show("正在选择全部…"); return }
         // 携带的全选已作废（历史变化、换条件、取消或关闭）则拒绝，不当作局部操作提交。
         if let selectAll, selectAll != selectAllID || allMatching != ids { show("全选结果已过期，请重新选择", failed: true); return }
-        let collected = allMatching == ids ? allMatchingRevision : nil
+        let collected = inferSelectAll && allMatching == ids ? allMatchingValidity : nil
         let identity = collected == nil ? nil : selectAllID
         // 跨页集合有修订保护。页内操作只复核涉及的行，其他记录被复制不应阻断操作。
         guard !loading, let queryID = publishedSearch?.request.queryID else { return }
@@ -761,7 +955,7 @@ import LocalClipCore
                     (identity == nil ? selection == currentSelection : identity == selectAllID)
                 }
                 guard let result = try await history.commit(change, matching: versions,
-                                                            isCurrent: { stillSelected() && (collected == nil || $0.storeRevision == collected) },
+                                                            selection: collected, isCurrent: { _ in stillSelected() },
                                                             confirm: { await ChangeConfirmation.confirm($0, parent: Self.window) && stillSelected() }, willApply: {
                     // 自身写入引起的变更事件不再提示全选过期。
                     if collected != nil { allMatching = nil; selection = [] }
@@ -775,7 +969,7 @@ import LocalClipCore
                     show(result.removed == 1 ? "已删除 1 条" : "已删除 \(result.removed) 条", undo: canUndo)
                 } else { show(history.changeMessage(change, result: result)) }
             } catch StoreError.stalePreview where collected != nil {
-                if identity == selectAllID { clearSelection() }
+                if identity == selectAllID { clearSelection(); reload(background: true) }
                 show("全选结果已过期，请重新选择", failed: true)
             } catch StoreError.notFound {
                 // 目标在确认期间到期，不继续沿用已失效的选择。
@@ -926,7 +1120,9 @@ import LocalClipCore
         guard history.canDisplayContents, editor == nil else { return }
         Task {
             do {
-                guard let editor = ClipContentEditorState(detail: try await store.detail(id: id, at: clock.now())) else { show(ContentEditError.unsupportedContent.message, failed: true); return }
+                let content = try await store.detail(id: id, at: clock.now())
+                guard history.canDisplayContents, isUnexpired(content.summary) else { revalidateVisibleContent(); return }
+                guard let editor = ClipContentEditorState(detail: content) else { show(ContentEditError.unsupportedContent.message, failed: true); return }
                 self.editor = editor
                 await editor.detectLanguage()
             } catch { show(ClipContentEditorState.loadFailure, failed: true) }

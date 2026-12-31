@@ -16,7 +16,7 @@ import LocalClipCore
         let paste = PasteCoordinator(board: board, applications: apps, store: store, capture: capture)
         let model = HistoryViewModel(store: store, capture: capture, paste: paste, derived: DerivedContentService(store: store))
         model.perform(action: .directPaste, ids: [id])
-        try await until { model.message == PasteResult.fallback(PasteCoordinator.permissionFallbackReason).message }
+        try await until { model.message == "已复制，请授予当前LocalClip辅助功能权限，之后在目标应用重新打开历史" }
         return (model, apps)
     }
     /// 有界等待真实异步任务，失败时不无限挂起。

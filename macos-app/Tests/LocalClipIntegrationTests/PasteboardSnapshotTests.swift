@@ -8,11 +8,18 @@ import LocalClipCore
     var items: [[String: Data]] = []
     var reads: [String] = []
     var onRead: ((Int, String) -> Void)?
+    var afterRead: ((String) -> Void)?
     var onTypes: (() -> Void)?
     var writeOK = true
     var types: [[String]]? { let values = items.map { Array($0.keys) }; onTypes?(); return values }
     /// fake 在数据读取时可制造计数变化，不使用真实用户剪贴板。
-    func data(item: Int, type: String) -> Data? { reads.append(type); onRead?(item, type); return items.indices.contains(item) ? items[item][type] : nil }
+    func data(item: Int, type: String) -> Data? {
+        reads.append(type)
+        onRead?(item, type)
+        let value = items.indices.contains(item) ? items[item][type] : nil
+        afterRead?(type)
+        return value
+    }
     /// 精确模拟一次写入与自写控制标记。
     func write(_ payload: ClipboardPayload, fingerprint: String) -> Bool {
         count += 1
