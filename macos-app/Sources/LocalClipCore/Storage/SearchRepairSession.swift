@@ -40,11 +40,11 @@ final class SearchRepairSession {
         private var retainedBytes = 0
 
         func derive(_ id: ClipID, _ index: Int64, _ item: VerifiedTextItem,
-                    extract: (PasteboardItemValue) -> String?) -> DerivedText {
+                    extractor: @Sendable (Representation) -> String?) -> DerivedText {
             let key = Key(id: id, index: index)
             if let entry = entries[key], entry.versions == item.versions { return entry.text }
             if let replaced = entries.removeValue(forKey: key) { retainedBytes -= replaced.bytes }
-            let plain = extract(item.value) ?? ""
+            let plain = BasicTextDecoder.preferredText(in: item.value, using: extractor) ?? ""
             let text = DerivedText(plain: plain, normalized: SearchNormalizer.normalize(plain))
             let bytes = plain.utf8.count + text.normalized.utf8.count
             guard item.byteCount >= 8192, bytes <= 512 * 1024 else { return text }
@@ -59,7 +59,7 @@ final class SearchRepairSession {
     }
 
     /// 每批至少前进一项。小项可合批，大表示在下次继续，避免多次解码连占 actor。
-    func repairBatch(derive: (ClipID, Int64, VerifiedTextItem) -> DerivedText) throws -> Int {
+    func repairBatch(textCache: TextCache, extractor: @Sendable (Representation) -> String?) throws -> Int {
         try Task.checkCancellation()
         let after = cursor == nil ? "" : " AND (r.clipID,r.itemIndex)>(?,?)"
         let values: [SQLValue] = cursor.map { [.text($0.id), .integer($0.index)] } ?? []
@@ -73,7 +73,7 @@ final class SearchRepairSession {
         if missing.isEmpty, cursor != nil {
             // 每轮仅重查一次前段，包含让出actor期间恢复到游标之前的旧记录，by AI.Coding。
             cursor = nil
-            return try repairBatch(derive: derive)
+            return try repairBatch(textCache: textCache, extractor: extractor)
         }
         let deadline = ContinuousClock.now + .milliseconds(8)
         var processed = 0, bytes = 0
@@ -81,7 +81,7 @@ final class SearchRepairSession {
             try Task.checkCancellation()
             let id = row.text("clipID"), index = row.int("itemIndex")
             let item = try Self.verifiedTextItem(db, id: id, index: index)
-            let text = derive(id, index, item)
+            let text = textCache.derive(id, index, item, extractor: extractor)
             try db.run("INSERT INTO search_repair SELECT id,?,?,?,contentHash FROM clips WHERE id=?", [.integer(index), .text(text.plain), .text(text.normalized), .text(id)])
             cursor = (id, index)
             processed += 1

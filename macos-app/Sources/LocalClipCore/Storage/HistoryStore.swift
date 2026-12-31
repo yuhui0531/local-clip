@@ -1312,7 +1312,7 @@ public actor HistoryStore: HistoryRepository, ClipboardOutputRepository {
                         continue retry
                     }
                 }
-                while try repair.repairBatch(derive: { textCache.derive($0, $1, $2, extract: extractedText) }) > 0 {
+                while try repair.repairBatch(textCache: textCache, extractor: extractor) > 0 {
                     await Task.yield()
                     try Task.checkCancellation()
                     if try db.scalarInt("PRAGMA main.data_version") != version {
@@ -1836,7 +1836,7 @@ public actor HistoryStore: HistoryRepository, ClipboardOutputRepository {
                 text = texts[Int(index)] ?? ""
             } else if html, let textCache {
                 let verified = try SearchRepairSession.verifiedTextItem(db, id: id, index: index)
-                let derived = textCache.derive(id, index, verified, extract: extractedText)
+                let derived = textCache.derive(id, index, verified, extractor: extractor)
                 item = verified.value
                 text = derived.plain
                 verifiedNormalized = derived.normalized
