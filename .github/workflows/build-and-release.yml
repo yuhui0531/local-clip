@@ -11,6 +11,9 @@ concurrency:
 permissions:
   contents: read
 
+env:
+  DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
+
 jobs:
   build-and-package:
     name: Build & Package LocalClip
@@ -26,6 +29,8 @@ jobs:
 
       - name: Build macOS Application (Release)
         run: |
+          xcodebuild -version
+          swift --version
           bash macos-app/scripts/build-app.sh release
 
       - name: Package Installer (DMG & ZIP)

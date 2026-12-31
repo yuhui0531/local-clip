@@ -12,6 +12,9 @@ concurrency:
 permissions:
   contents: read
 
+env:
+  DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
+
 jobs:
   regression:
     runs-on: macos-15
@@ -41,6 +44,8 @@ jobs:
         timeout-minutes: 20
         # 与发布构建使用同一套编译参数，不打包或签名。
         run: |
+          xcodebuild -version
+          swift --version
           root="$PWD/macos-app"
           export CLANG_MODULE_CACHE_PATH="$root/.cache/clang"
           export SWIFTPM_MODULECACHE_OVERRIDE="$root/.cache/swift"
