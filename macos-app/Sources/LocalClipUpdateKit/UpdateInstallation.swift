@@ -2,12 +2,13 @@
 import Foundation
 
 @MainActor public enum UpdateInstallation {
-    public struct ProcessHandle {
-        let isTerminated: () -> Bool
-        let terminate: () -> Void
-        let forceTerminate: () -> Void
+    @MainActor public struct ProcessHandle {
+        let isTerminated: @MainActor () -> Bool
+        let terminate: @MainActor () -> Void
+        let forceTerminate: @MainActor () -> Void
 
-        public init(isTerminated: @escaping () -> Bool, terminate: @escaping () -> Void, forceTerminate: @escaping () -> Void) {
+        public init(isTerminated: @escaping @MainActor () -> Bool, terminate: @escaping @MainActor () -> Void,
+                    forceTerminate: @escaping @MainActor () -> Void) {
             self.isTerminated = isTerminated
             self.terminate = terminate
             self.forceTerminate = forceTerminate
@@ -20,7 +21,7 @@ import Foundation
 
     /// 调用者已核验安装请求与签名，并负责从同一受信任归档提取候选程序。
     public static func run(_ request: InstallRequest, targetBuild: Int, locations: UpdateLocations,
-                           originalRunning: () -> Bool, launch: (URL, [String]) async throws -> ProcessHandle,
+                           originalRunning: () -> Bool, launch: @MainActor (URL, [String]) async throws -> ProcessHandle,
                            makeCandidate: (URL) throws -> URL) async {
         await run(request, targetBuild: targetBuild, locations: locations, originalRunning: originalRunning,
                   launch: launch, now: { .now }, sleep: { try await Task.sleep(for: .milliseconds(100)) },
@@ -28,8 +29,8 @@ import Foundation
     }
 
     static func run(_ request: InstallRequest, targetBuild: Int, locations: UpdateLocations,
-                    originalRunning: () -> Bool, launch: (URL, [String]) async throws -> ProcessHandle,
-                    now: @escaping () -> ContinuousClock.Instant, sleep: @escaping () async throws -> Void,
+                    originalRunning: () -> Bool, launch: @MainActor (URL, [String]) async throws -> ProcessHandle,
+                    now: @escaping @MainActor () -> ContinuousClock.Instant, sleep: @escaping @MainActor () async throws -> Void,
                     checkpoint: (Checkpoint) throws -> Void, makeCandidate: (URL) throws -> URL) async {
         let fm = FileManager.default
         let root = request.downloadDirectory
