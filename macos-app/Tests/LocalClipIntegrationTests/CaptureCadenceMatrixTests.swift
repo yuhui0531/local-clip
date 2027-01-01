@@ -182,6 +182,7 @@ import Testing
             let firstDone = ContinuousClock.now
             let firstGeneration = board.changeCount
             try await ContinuousClock().sleep(until: firstDone + .milliseconds(interval), tolerance: .zero)
+            let secondStarted = ContinuousClock.now
             try write(second, to: board)
             let secondDone = ContinuousClock.now
             let secondGeneration = board.changeCount
@@ -189,6 +190,12 @@ import Testing
             writeIntervals.append(Resources.milliseconds(firstDone.duration(to: secondDone)))
 
             try await Task.sleep(for: .milliseconds(140))
+            // 仅在两次写入都结束后取样。按第二次写入开始计，不能把写入自身的耗时算进余量。
+            if let read = stages.withLock({ $0[firstGeneration]?[.bodyRead] }) {
+                let latency = Resources.milliseconds(firstDone.duration(to: read))
+                let margin = Resources.milliseconds(read.duration(to: secondStarted))
+                print("CAPTURE_SILENT_TIMING round=\(round) first_read_ms=\(latency) margin_ms=\(margin)")
+            }
             var bodies: [Int: Data] = [:]
             while let entry = reader.firstEntry(matching: epoch) {
                 if case .payload(let payload) = entry.body {

@@ -139,6 +139,7 @@ final class NativePasteboardPreReader: @unchecked Sendable {
     private var pendingPublication: Int?
     // 只在串行队列上调度。空闲时仅读计数，短时加密仅由实际的新世代触发。
     private var recoveryTimer: DispatchSourceTimer?
+    private var repeatingIdleCheck = false
     // 仅为这次监控复用计数查询对象。正文、类型和来源仍逐代重新读取。
     private var recoveryBoard: NSPasteboard?
     private var monitoringStarted = ContinuousClock.now
@@ -394,7 +395,16 @@ final class NativePasteboardPreReader: @unchecked Sendable {
         // 注册成功不等于能收到通知。确认前保护启动首批写入；确认后仍要覆盖首次静默失效。
         else if !lock.withLock({ $0.deliveryVerified }) && monitoringStarted.duration(to: now) < .milliseconds(500) { delay = 8 }
         else { delay = 24 }
-        recoveryTimer?.schedule(deadline: .now() + .milliseconds(delay), leeway: .nanoseconds(0))
+        // 空闲期间复用固定节拍，避免每次无变化的 IPC 后都重新注册定时器。
+        // 一旦收到新内容立即切回原来的单次快速核对，队列仍然串行。
+        if delay == 24 {
+            guard !repeatingIdleCheck else { return }
+            repeatingIdleCheck = true
+            recoveryTimer?.schedule(deadline: .now() + .milliseconds(24), repeating: .milliseconds(24), leeway: .nanoseconds(0))
+        } else {
+            repeatingIdleCheck = false
+            recoveryTimer?.schedule(deadline: .now() + .milliseconds(delay), leeway: .nanoseconds(0))
+        }
     }
 
     /// 保留独立的健康检查截止时间。工作队列正常时借用最后一次计数核对唤醒，
@@ -443,12 +453,13 @@ final class NativePasteboardPreReader: @unchecked Sendable {
         }
         healthCheck?.finish()
         if unread { handleEventOnWorkerQueue(systemHint: false) }
-        armRecoveryTimer()
+        if !repeatingIdleCheck { armRecoveryTimer() }
     }
 
     private func cancelRecovery() {
         recoveryTimer?.cancel()
         recoveryTimer = nil
+        repeatingIdleCheck = false
         recoveryBoard = nil
         lastActivity = nil
         retryWork?.cancel()

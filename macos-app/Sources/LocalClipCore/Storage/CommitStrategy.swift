@@ -175,7 +175,7 @@ final class CommitStrategy {
         }
         // macOS的fsync不刷写盘缓存；保持原协议F_FULLFSYNC级别的持久性。
         try db.exec("PRAGMA fullfsync=ON")
-        try db.exec("BEGIN IMMEDIATE")
+        try db.beginWrite()
         var committed = false
         do {
             try faults.check(.candidateCreated)
@@ -191,7 +191,7 @@ final class CommitStrategy {
             try faults.check(.candidateValidated)
             if dryRun { try db.exec("ROLLBACK"); return }
             try faults.check(.beforeReplace)
-            try db.exec("COMMIT")
+            try db.commitWrite()
             committed = true
             try faults.check(.afterReplace)
             try faults.check(.reopen)

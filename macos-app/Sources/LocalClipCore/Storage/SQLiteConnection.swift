@@ -17,6 +17,8 @@ final class SQLiteConnection {
     var pendingLongText: (id: ClipID, plain: String, normalized: String, mixedHTML: Bool)?
     var deferredLongText = false
     var indexedTailLookup = false
+    // 写连接只服务一次事务。首次可能删除记录时才建立临时跟踪表。
+    var tracksBlobRemovals = false
     let url: URL
     /// 打开后先只读检查版本，避免旧程序修改高版本库。
     init(_ url: URL, readonly: Bool = false) throws {
@@ -105,6 +107,44 @@ final class SQLiteConnection {
     }
     /// 固定 SQL 的批量执行，用户输入只能通过绑定参数。
     func exec(_ sql: String) throws { try check(sqlite3_exec(handle, sql, nil, nil, nil)) }
+    /// 同进程的只读连接先持有共享锁时，系统 SQLite 有时返回 IOERR_LOCK 而非 BUSY。
+    /// 只重试未进入事务的 BEGIN，其他 I/O 错误及已开始的事务绝不重放。
+    func beginWrite() throws {
+        guard let handle, isInAutocommit else { throw StoreError.ioFailure }
+        let ioLock = SQLITE_IOERR | (15 << 8) // SQLITE_IOERR_LOCK，C 位运算宏
+        var attempt: Int32 = 0
+        while true {
+            let result = sqlite3_exec(handle, "BEGIN IMMEDIATE", nil, nil, nil)
+            guard result != SQLITE_OK, sqlite3_extended_errcode(handle) == ioLock, isInAutocommit else {
+                try check(result)
+                return
+            }
+            let delay = Self.writeRetryDelay(attempt)
+            guard delay > 0 else { throw StoreError.ioFailure }
+            sqlite3_sleep(delay)
+            attempt += 1
+        }
+    }
+    /// 回滚日志提交需要等在途读者释放共享锁。首段短退避，持续竞争时降低重试频率。
+    /// 保留原来的 3 秒等待预算，且只让 SQLite 重试取锁，绝不重放事务正文。
+    func commitWrite() throws {
+        guard let handle else { throw StoreError.ioFailure }
+        try check(sqlite3_busy_handler(handle, { _, attempt in
+            let delay = SQLiteConnection.writeRetryDelay(attempt)
+            guard delay > 0 else { return 0 }
+            sqlite3_sleep(delay)
+            return 1
+        }, nil))
+        defer { sqlite3_busy_timeout(handle, Self.busyTimeout) }
+        try exec("COMMIT")
+    }
+
+    static func writeRetryDelay(_ attempt: Int32) -> Int32 {
+        // 1 + 2 + 3 + 4 + 48 × 5 = 250 ms，余下每次最多等 25 ms。
+        if attempt < 4 { return attempt + 1 }
+        if attempt < 52 { return 5 }
+        return attempt - 52 < (busyTimeout - 250) / 25 ? 25 : 0
+    }
     /// 语句生命周期完全限制在闭包内，不暴露给 UI。
     private func statement<T>(_ sql: String, _ values: [SQLValue], _ body: (OpaquePointer) throws -> T) throws -> T {
         var stmt: OpaquePointer?

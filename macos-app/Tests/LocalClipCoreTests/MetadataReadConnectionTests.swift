@@ -6,6 +6,65 @@ import Testing
 struct MetadataReadConnectionTests {
     private let readValue = "SELECT value FROM fixture"
 
+    @Test func commitBackoffPreservesTimeoutAndRollback() throws {
+        let delays = (0...162).map { SQLiteConnection.writeRetryDelay(Int32($0)) }
+        #expect(delays.prefix(52).allSatisfy { (1...5).contains($0) })
+        #expect(delays.reduce(0, +) == 3000)
+        #expect(delays.last == 0)
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let strategy = try makeStore(root)
+        let writer = try SQLiteConnection(strategy.databaseURL)
+        try writer.configure()
+        try writer.exec("BEGIN IMMEDIATE")
+        try writer.exec("UPDATE fixture SET value='uncommitted'")
+        // 写者取得 RESERVED 后读者仍能看到旧快照，随后只在 COMMIT 处竞争。
+        let reader = try SQLiteConnection(strategy.databaseURL, readonly: true)
+        try reader.exec("BEGIN")
+        #expect(try reader.scalarText(readValue) == "marker-original")
+        #expect(throws: StoreError.ioFailure) { try writer.commitWrite() }
+        #expect(!writer.isInAutocommit)
+        #expect(try writer.scalarInt("PRAGMA busy_timeout") == 3000)
+        try writer.exec("ROLLBACK")
+        try reader.exec("COMMIT")
+        #expect(try reader.scalarText(readValue) == "marker-original")
+        try writer.exec("BEGIN IMMEDIATE; UPDATE fixture SET value='committed'")
+        try writer.commitWrite()
+        #expect(try writer.scalarInt("PRAGMA busy_timeout") == 3000)
+        #expect(try reader.scalarText(readValue) == "committed")
+    }
+
+    @Test func sharedReadBeforeWriterDoesNotDropOrReplayMutation() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let strategy = try makeStore(root)
+        let url = strategy.databaseURL
+        let ready = DispatchSemaphore(value: 0)
+        let finished = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {
+            defer { finished.signal() }
+            do {
+                let reader = try SQLiteConnection(url, readonly: true)
+                try reader.exec("BEGIN; SELECT value FROM fixture")
+                ready.signal()
+                usleep(100_000)
+                try reader.exec("COMMIT")
+            } catch {
+                Issue.record("读事务失败：\(error)")
+            }
+        }
+        defer { _ = finished.wait(timeout: .now() + 5) }
+        try #require(ready.wait(timeout: .now() + 5) == .success)
+        var attempts = 0
+        try strategy.commit(quota: .max) { db in
+            attempts += 1
+            #expect(throws: StoreError.ioFailure) { try db.beginWrite() }
+            try db.exec("UPDATE fixture SET value=value || '-once'")
+        }
+        #expect(attempts == 1)
+        #expect(try strategy.readMetadata { try $0.scalarText(readValue) } == "marker-original-once")
+    }
+
     @Test func cardReadsObserveDeletionAndDoNotReuseOldText() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

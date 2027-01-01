@@ -334,12 +334,18 @@ public actor HistoryStore: HistoryRepository, ClipboardOutputRepository {
     }
     /// 临时触发器捕获所有级联删除，只查本次失去引用的digest，by AI.Coding。
     private func trackBlobRemovals(_ db: SQLiteConnection) throws {
+        guard !db.tracksBlobRemovals else { return }
         try db.exec("CREATE TEMP TABLE removed_blob_refs(digest TEXT PRIMARY KEY); CREATE TEMP TRIGGER track_removed_blob_refs AFTER DELETE ON main.representations BEGIN INSERT OR IGNORE INTO removed_blob_refs VALUES(old.blobDigest); END;")
         // 同一连接记录实际删除ID，覆盖级联/期限/配额淘汰，不扫描所有缓存ID。
         try db.exec("CREATE TEMP TABLE removed_clips(id TEXT PRIMARY KEY); CREATE TEMP TRIGGER track_removed_clips AFTER DELETE ON main.clips BEGIN INSERT OR IGNORE INTO removed_clips VALUES(old.id); END;")
+        db.tracksBlobRemovals = true
     }
     /// 共享BLOB只有最后引用消失才删除，不扫描未变更记录；名称随记录行级联删除。
     private func garbageCollect(_ db: SQLiteConnection) throws {
+        guard db.tracksBlobRemovals else {
+            try db.exec("DELETE FROM blobs WHERE digest IS NULL")
+            return
+        }
         try db.exec("DELETE FROM blobs WHERE digest IS NULL; DELETE FROM blobs WHERE digest IN (SELECT digest FROM removed_blob_refs) AND NOT EXISTS(SELECT 1 FROM representations WHERE blobDigest=blobs.digest); DELETE FROM removed_blob_refs")
     }
     /// 共用候选配额算法，预览与实际执行不能采用不同淘汰规则。
@@ -353,6 +359,7 @@ public actor HistoryStore: HistoryRepository, ClipboardOutputRepository {
         while total > quota {
             let candidate = try db.scalarText("SELECT id FROM clips WHERE \(ordinarySQL) AND id<>? ORDER BY lastCopiedAtMs,firstCopiedAtMs,id LIMIT 1", [.text(protectedID ?? "")])
             guard !candidate.isEmpty else { break }
+            try trackBlobRemovals(db)
             let digests = try db.rows("SELECT DISTINCT blobDigest FROM representations WHERE clipID=?", [.text(candidate)]).map { $0.text("blobDigest") }
             try db.run("DELETE FROM clips WHERE id=?", [.text(candidate)])
             for digest in digests {
@@ -377,7 +384,7 @@ public actor HistoryStore: HistoryRepository, ClipboardOutputRepository {
     /// 单一候选变更入口；淘汰只发生于候选，对外发布仍是一个原子点。
     @discardableResult
     private func mutate(operation: String = UUID().uuidString, quota: Int64, allowOverQuota: Bool = false, growth: Int64 = 0,
-                        trim: Bool = false, protectedID: ClipID? = nil, preservesEmptyImageQueue: Bool = false,
+                        trim: Bool = false, protectedID: ClipID? = nil, preservesEmptyImageQueue: Bool = false, insertingClip: Bool = false,
                         _ body: (SQLiteConnection) throws -> Void) throws -> CommittedMutation {
         try requireAvailable()
         let started = ContinuousClock.now
@@ -398,7 +405,9 @@ public actor HistoryStore: HistoryRepository, ClipboardOutputRepository {
                 try LongTextIndex.flush(db, available: quota - pending)
                 if db.deferredLongText { self.mutationIndex = .waitForSpace }
                 // finalize在配额淘汰之后执行；结果只在commit成功后发布到内存。
-                self.mutationRemovedIDs = Set(try db.rows("SELECT id FROM removed_clips").map { $0.text("id") })
+                if db.tracksBlobRemovals {
+                    self.mutationRemovedIDs = Set(try db.rows("SELECT id FROM removed_clips").map { $0.text("id") })
+                }
                 // 同一次淘汰大记录也可能恢复足够空间。只回收索引本身时避免立即重建。
                 let retry = db.deferredLongText ? !self.mutationRemovedIDs.isEmpty : self.longTextWaitingForSpace
                 if retry, try CommitStrategy.pageBytes(db) + pending + 128 * 1024 <= quota {
@@ -418,7 +427,8 @@ public actor HistoryStore: HistoryRepository, ClipboardOutputRepository {
                 if preservesEmptyImageQueue, let empty = emptyImageQueue {
                     queueVersion = cachedDataVersion(db, stamp: empty.stamp)
                 }
-                try trackBlobRemovals(db)
+                // 新增路径只会因过期、同哈希替换、配额淘汰删除记录，各分支在 DELETE 前启用跟踪。
+                if !insertingClip { try trackBlobRemovals(db) }
                 try body(db)
                 try garbageCollect(db)
                 let nextRevision = previousRevision + 1
@@ -637,7 +647,7 @@ public actor HistoryStore: HistoryRepository, ClipboardOutputRepository {
             item.representations.contains { ImageTextJob.imageTypes.contains($0.type) }
         }
         try mutate(operation: snapshot.captureID, quota: settings.quotaBytes, growth: payload.byteCount + copyBytes + Int64(payload.items.count) * 8192 + 64 * 1024,
-                   trim: true, protectedID: id, preservesEmptyImageQueue: preservesEmptyImageQueue) { db in
+                   trim: true, protectedID: id, preservesEmptyImageQueue: preservesEmptyImageQueue, insertingClip: existing == nil) { db in
             // 到期普通项先删除，随后回收无引用载荷，容量淘汰只考虑仍有效的历史。
             try removeExpired(db, settings: settings, at: expiringAt, preserving: id)
             if let existing {
@@ -666,6 +676,7 @@ public actor HistoryStore: HistoryRepository, ClipboardOutputRepository {
                 // 过期相同内容以新ID保存，不能复活已过期记录。
                 // 在同一写事务内复查。新内容不需要编译包含级联删除的整套语句。
                 if try db.scalarInt("SELECT EXISTS(SELECT 1 FROM clips WHERE contentHash=?)", [.text(hash)]) != 0 {
+                    try trackBlobRemovals(db)
                     try db.run("DELETE FROM clips WHERE contentHash=?", [.text(hash)])
                 }
                 let text = texts.compactMap { $0 }.filter { !BasicTextDecoder.isBlank($0) }.joined(separator: "\n")
@@ -2544,6 +2555,7 @@ public actor HistoryStore: HistoryRepository, ClipboardOutputRepository {
             let condition = "\(ordinarySQL) AND \(captureTimeSQL)<=? AND id<>?"
             let values: [SQLValue] = [.integer(cutoff), .text(id)]
             guard try db.scalarInt("SELECT EXISTS(SELECT 1 FROM clips WHERE \(condition))", values) != 0 else { return }
+            try trackBlobRemovals(db)
             try db.run("DELETE FROM clips WHERE \(condition)", values)
         } else {
             try db.run("DELETE FROM clips WHERE \(ordinarySQL) AND \(captureTimeSQL)<=?", [.integer(cutoff)])

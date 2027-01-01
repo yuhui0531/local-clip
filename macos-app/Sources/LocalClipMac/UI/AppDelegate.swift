@@ -855,7 +855,9 @@ import LocalClipCore
         // 这里测到窗口提交而非首帧；首帧继续由GUI探针记录，by AI.Coding。
         defer { if model.settings.timingEnabled { StageTiming.record("show_history_submitted", since: began, count: 1) } }
         focusState.ownedInteraction()
-        focusDismissal?.cancel(); model.showingDetail = false; model.showingCategoryEditor = false
+        focusDismissal?.cancel()
+        if model.showingDetail { model.showingDetail = false }
+        if model.showingCategoryEditor { model.showingCategoryEditor = false }
         if presentsSurfaces {
             if let target = applications.target() {
                 lastExternal = target
@@ -871,12 +873,12 @@ import LocalClipCore
         model.configureHistoryViewport(width: rect.width, cardWidth: HistoryView.cardSide(height: panelHeight))
         if panel?.isVisible != true { model.showFirstCard() }
         model.panelVisibilityChanged(true)
-        model.target = lastExternal
+        if model.target != lastExternal { model.target = lastExternal }
         model.revalidateVisibleContent()
         if model.items.isEmpty && !model.historyBusy { model.refresh() }
         // 显示周期与入场起点必须在挂载/布局前确定；首帧后改代次会重启文件预览并再次请求焦点，by AI.Coding。
         let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-        model.actualPanelHeight = panelHeight
+        if model.actualPanelHeight != panelHeight { model.actualPanelHeight = panelHeight }
         // 呼出时焦点在结果区（默认选中首张卡片）；直接键入仍由结果区转入搜索框，⌘F 单独聚焦搜索，by AI.Coding。
         model.focusRequest = UUID()
         if panel?.isVisible != true { model.panelEntrance = reduceMotion ? 0 : 12 }

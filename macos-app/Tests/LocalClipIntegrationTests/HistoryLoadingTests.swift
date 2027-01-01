@@ -10,6 +10,27 @@ extension HistoryStore {
 }
 
 @MainActor struct HistoryLoadingTests {
+    @Test func preparedFirstCardAvoidsRedundantScrollingButResetsAfterMovement() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try HistoryStore(location: root)
+        try await seed(store, count: 3)
+        let model = makeModel(store)
+        model.configureHistoryViewport(width: 1400, cardWidth: 320)
+        try await model.start()
+        model.capture.stop()
+        try await until { !model.historyBusy && model.items.count == 3 }
+        model.showFirstCard()
+        let initial = try #require(model.scrollRestoration)
+        model.showFirstCard()
+        #expect(model.scrollRestoration == initial)
+        model.select(model.items.last?.id)
+        model.historyScrolled(offset: 92, epoch: model.listState.snapshot.scrollEpoch)
+        model.showFirstCard()
+        #expect(model.scrollRestoration != initial && model.scrollRestoration?.offset == 0)
+        #expect(model.selectedID == model.items.first?.id)
+    }
+
     /// 直接派发给未挂窗按钮，不注入桌面输入；双击不能撤销第一次选择或改写分类。
     @Test func categorySingleSelectsAndDoubleClickRenames() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

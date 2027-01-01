@@ -621,8 +621,13 @@ struct HiddenRefreshCadence {
     }
     /// 打开面板显示第一张卡片：回到最左并选中首项；隐藏期间有新记录或首屏仍在准备时，随后的刷新也选中新的首项，by AI.Coding。
     func showFirstCard() {
+        let needsScroll = historyOffset != 0 || scrollRestoration?.offset != 0
         scrollAnchor = nil; historyOffset = 0; firstCardPending = firstCardPending || hiddenChanges
-        listState.update { scrollRestoration = .init(offset: 0); select(items.first?.id) }
+        listState.update {
+            // 已在最左侧时不再向 SwiftUI 发布新的滚动代次。仍复核首卡选择和元数据。
+            if needsScroll { scrollRestoration = .init(offset: 0) }
+            select(items.first?.id)
+        }
     }
     private var firstCardPending = false
     /// 隐藏时把下次打开的首帧备好：回到首卡、只取最新首屏并预解码其图片，打开不再先露出旧列表，by AI.Coding。
@@ -641,6 +646,13 @@ struct HiddenRefreshCadence {
             await self.searching?.value
             guard !Task.isCancelled, !self.panelVisible else { return }
             await self.prewarmFirstScreenThumbnails()
+            // 常驻后台时首屏仍会换代，不能只依靠关闭窗口时的那一次清理。
+            // 关闭后的宽限期由原任务负责。新首屏就绪后再回收离屏图片，防止抢占打开路径。
+            guard !Task.isCancelled, !self.panelVisible, self.hiddenRefreshGeneration == generation,
+                  self.thumbnailCleanup == nil, !self.items.isEmpty, self.thumbnails.byteCount > 0 else { return }
+            let before = self.thumbnails.byteCount
+            self.thumbnails.retainOnly(Set(self.items.prefix(self.viewportPageSize).map(\.id)))
+            if self.thumbnails.byteCount < before { await self.store.releaseThumbnailMemoryCache() }
         }
     }
     /// 首屏图片在隐藏期间解码进内存缓存，打开首帧直接命中而不经过加载占位；文件预览仍按每次打开的代次校验，by AI.Coding。
@@ -1252,7 +1264,7 @@ struct HiddenRefreshCadence {
     func revalidateVisibleContent() {
         refreshQueuePreview()
         let previousIDs = itemIDs
-        items.removeAll { !isVisible($0) }
+        if items.contains(where: { !isVisible($0) }) { items.removeAll { !isVisible($0) } }
         listState.remove(previousIDs.subtracting(itemIDs).union(pendingDeletion))
         if let detail, !isVisible(detail.summary) { invalidateDetail() }
         if let selectedID, !contains(selectedID) { selectAfterPruning(fallback: items.first?.id) }

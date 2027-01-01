@@ -69,6 +69,34 @@ import LocalClipCore
             #expect(model.thumbnails.object(forKey: first) === firstImage)
         }
     }
+    @Test func hiddenRefreshReclaimsDisplacedThumbnailsWithoutClosingPanel() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try HistoryStore(location: root), now = SystemClock().now()
+        let board = MacPasteboardClient(access: RawBoard()), capture = CaptureCoordinator(board: board, store: store)
+        let model = HistoryViewModel(store: store, capture: capture,
+            paste: PasteCoordinator(board: board, applications: FakeApplications(), store: store, capture: capture),
+            derived: DerivedContentService(store: store))
+        model.configureHistoryViewport(width: 1300, cardWidth: HistoryView.cardSide(height: 340))
+        model.thumbnailCleanupDelay = .milliseconds(30)
+        model.panelVisibilityChanged(false)
+        try await model.start()
+        model.capture.stop()
+        for n in 0..<5 {
+            _ = try await store.ingest(.init(payload: .init([.init([.init(SupportedType.string, Data("warm-\(n)".utf8))])])), at: now + Int64(n))
+        }
+        try await wait { !model.historyBusy && model.items.count == 5 }
+        let retained = try #require(model.items.first?.id) as NSString
+        let displaced = try #require(model.items.last?.id) as NSString
+        let warm = try image()
+        model.thumbnails.setObject(warm, forKey: retained)
+        model.thumbnails.setObject(try image(), forKey: displaced)
+        _ = try await store.ingest(.init(payload: .init([.init([.init(SupportedType.string, Data("next".utf8))])])), at: now + 6)
+        try await wait { model.items.first?.preview == "next" && model.thumbnails.object(forKey: displaced) == nil }
+        #expect(model.thumbnails.object(forKey: retained) === warm)
+        #expect(model.thumbnails.byteCount == 40_000)
+    }
+
     /// 清理编码缓存只影响可再生内存，持久缩略图、原图和修订号保持不变。
     @Test func encodedCacheReloadPreservesOriginal() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
