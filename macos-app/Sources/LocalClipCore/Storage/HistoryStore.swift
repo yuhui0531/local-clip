@@ -861,7 +861,7 @@ public actor HistoryStore: HistoryRepository, ClipboardOutputRepository {
     public func metadata(id: ClipID, at: Instant) throws -> ClipMetadata {
         try Task.checkCancellation()
         let settings = try settings()
-        return try strategy.read { db in
+        return try strategy.readMetadata { db in
             guard let row = try db.rows("SELECT *, (\(protectedSQL)) AS isProtected FROM clips WHERE id=?", [.text(id)]).first,
                   visible(row, at: at, settings: settings) else { throw StoreError.notFound }
             let categories = Set(try db.rows("SELECT categoryID FROM clip_categories WHERE clipID=?", [.text(id)]).map { $0.text("categoryID") })
@@ -882,7 +882,7 @@ public actor HistoryStore: HistoryRepository, ClipboardOutputRepository {
         guard !ids.isEmpty else { return false }
         let values = Array(ids)
         let (condition, filters, _) = searchCondition(.init(), settings: try settings(), at: at)
-        return try strategy.read { db in
+        return try strategy.readMetadata { db in
             for start in stride(from: 0, to: values.count, by: 512) {
                 try Task.checkCancellation()
                 let batch = values[start..<min(start + 512, values.count)]
@@ -1018,7 +1018,7 @@ public actor HistoryStore: HistoryRepository, ClipboardOutputRepository {
     }
     public func textCharacterCount(id: ClipID, at: Instant) throws -> Int? {
         let settings = try settings()
-        return try strategy.read { db in
+        return try strategy.readMetadata { db in
             guard let row = try db.rows("SELECT *, (\(protectedSQL)) AS isProtected FROM clips WHERE id=?", [.text(id)]).first,
                   visible(row, at: at, settings: settings) else { throw StoreError.notFound }
             let hash = row.text("contentHash")
@@ -2109,7 +2109,7 @@ public actor HistoryStore: HistoryRepository, ClipboardOutputRepository {
                 try self.removeExpired(db, settings: settings, at: at)
                 try garbageCollect(db)
             }
-            count = Int(oldCount - strategy.lastCandidateClipCount)
+            count = Int(oldCount - strategy.lastPreviewClipCount)
             estimated = max(0, before - strategy.lastCandidateBytes - (try CommitStrategy.bytes(strategy.staging)))
         }
         let preview = ChangePreview(token: UUID(), operation: change, storeRevision: revision, settingsRevision: settings.revision,

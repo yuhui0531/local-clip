@@ -27,9 +27,9 @@ struct HiddenRefreshCadence {
     public let paste: PasteCoordinator
     public let derived: DerivedContentService
     /// 卡片字符数按记录与内容指纹缓存，修改后不会复用旧值，by AI.Coding。
-    let characterCounts = NSCache<NSString, NSNumber>()
+    let characterCounts: NSCache<NSString, NSNumber> = { let value = NSCache<NSString, NSNumber>(); value.countLimit = 256; return value }()
     /// 图片文件引用的文件数；预览文本截断时据此显示准确张数。
-    let fileCounts = NSCache<NSString, NSNumber>()
+    let fileCounts: NSCache<NSString, NSNumber> = { let value = NSCache<NSString, NSNumber>(); value.countLimit = 200; return value }()
     /// 文本文件引用的开头内容。
     let fileTexts: NSCache<NSString, NSString> = { let value = NSCache<NSString, NSString>(); value.countLimit = 200; return value }()
     let thumbnails = ThumbnailMemoryCache()

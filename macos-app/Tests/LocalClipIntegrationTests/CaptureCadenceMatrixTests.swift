@@ -166,6 +166,14 @@ import Testing
             let sampledAt = try #require(await iterator.next())
             reader.afterRecoverySampleForTesting.withLock { $0 = nil }
             samples.continuation.finish()
+            let stages = OSAllocatedUnfairLock(initialState: [Int: [CaptureTrace: ContinuousClock.Instant]]())
+            reader.traceForTesting.withLock { trace in
+                trace = { generation, stage in
+                    stages.withLock { times in
+                        if times[generation]?[stage] == nil { times[generation, default: [:]][stage] = .now }
+                    }
+                }
+            }
 
             // 两次写入只依赖同一个已完成的空闲计数检查。写入后从不等采集回执。
             let first = "boundary-\(round)-first"
@@ -188,7 +196,12 @@ import Testing
                 }
                 reader.consume(entry)
             }
-            if bodies[firstGeneration] == nil { firstMissing += 1 }
+            if bodies[firstGeneration] == nil {
+                firstMissing += 1
+                let trace = stages.withLock { $0[firstGeneration] ?? [:] }
+                let offsets = trace.mapValues { Resources.milliseconds(firstDone.duration(to: $0)) }
+                print("CAPTURE_SILENT_MISS round=\(round) interval_ms=\(writeIntervals.last ?? 0) stages_ms=\(offsets)")
+            }
             else { #expect(bodies[firstGeneration] == Data(first.utf8)) }
             if bodies[secondGeneration] == nil { secondMissing += 1 }
             else { #expect(bodies[secondGeneration] == Data(second.utf8)) }

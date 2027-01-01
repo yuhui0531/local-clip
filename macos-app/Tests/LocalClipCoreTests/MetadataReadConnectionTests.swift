@@ -6,6 +6,39 @@ import Testing
 struct MetadataReadConnectionTests {
     private let readValue = "SELECT value FROM fixture"
 
+    @Test func cardReadsObserveDeletionAndDoNotReuseOldText() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let clock = TestClock(), store = try HistoryStore(location: root, clock: clock)
+        let first = insertedID(try await store.ingest(fixture("旧文"), at: clock.now()))
+        let second = insertedID(try await store.ingest(fixture("另一条"), at: clock.now()))
+        #expect(try await store.metadata(id: first, at: clock.now()).hasTextRepresentations)
+        #expect(try await store.textCharacterCount(id: first, at: clock.now()) == 2)
+        #expect(try await store.canCopyAsText([first, second], at: clock.now()))
+        let preview = try await store.preview(.delete([first]))
+        _ = try await store.apply(preview.token)
+        #expect(try await !store.canCopyAsText([first, second], at: clock.now()))
+        #expect(try await store.canCopyAsText([second], at: clock.now()))
+        await #expect(throws: StoreError.notFound) { _ = try await store.metadata(id: first, at: clock.now()) }
+        await #expect(throws: StoreError.notFound) { _ = try await store.textCharacterCount(id: first, at: clock.now()) }
+        #expect(try await store.textCharacterCount(id: second, at: clock.now()) == 3)
+    }
+
+    @Test func onlyPreviewCountsCandidateRows() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let strategy = try makeStore(root)
+        try strategy.commit(quota: 64 * MiB) { db in
+            try db.exec("CREATE TABLE clips(id INTEGER PRIMARY KEY); INSERT INTO clips VALUES(1),(2)")
+        }
+        #expect(strategy.lastPreviewClipCount == 0)
+        try strategy.commit(quota: 64 * MiB, dryRun: true) { db in
+            try db.exec("DELETE FROM clips WHERE id=1")
+        }
+        #expect(strategy.lastPreviewClipCount == 1)
+        #expect(try strategy.readMetadata { try $0.scalarInt("SELECT COUNT(*) FROM clips") } == 2)
+    }
+
     @Test func reuseProbeDoesNotSpendAnotherBusyTimeout() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

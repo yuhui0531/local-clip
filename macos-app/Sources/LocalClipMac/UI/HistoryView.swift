@@ -1099,23 +1099,28 @@ struct ClipCard: View, Equatable {
                 Spacer(minLength: 2)
                 // 编辑、详情、收藏三个固定槽位始终占位，悬停或选中才显示，度量文字与角标位置不随之移动，by AI.Coding。
                 if !tiny {
-                    HStack(spacing: 0) {
-                        Group {
-                            if [ClipKind.text, .url].contains(item.kind) {
-                                Button {
-                                    if !model.selectedIDs.contains(item.id) { model.select(item.id) }
-                                    model.beginContentEdit(item.id)
-                                } label: { slotIcon("square.and.pencil") }
-                                    .buttonStyle(CardSlotStyle(active: nil, visible: slotsVisible)).help("编辑内容 · ⌘E").accessibilityLabel("编辑内容")
-                            } else { Color.clear.frame(width: 24, height: 24) }
-                            Button { model.showDetail(id: item.id) } label: {
-                                if detailPending { ProgressView().controlSize(.mini).frame(width: 24, height: 24) } else { slotIcon("info.circle") }
-                            }.buttonStyle(CardSlotStyle(active: nil, visible: slotsVisible)).help("详情 · ⌘I").accessibilityLabel(detailPending ? "正在准备预览" : "详情")
-                            Button { model.change(.favorites(model.selectedIDs.contains(item.id) ? model.orderedSelection : [item.id], favoriteState != .all)) } label: {
-                                slotIcon(favoriteState == .all ? "star.fill" : "star")
-                            }.buttonStyle(CardSlotStyle(active: favoriteState == .all ? .orange : nil, visible: slotsVisible)).help(favoriteState.favoriteTitle).accessibilityLabel(favoriteState.favoriteTitle)
+                    // 常驻三个 24pt 槽位的布局和拖动避让区域，仅为可见操作创建按钮及悬停状态。
+                    Color.clear.frame(width: 72, height: 24)
+                        .overlay {
+                            if slotsVisible {
+                                HStack(spacing: 0) {
+                                    if [ClipKind.text, .url].contains(item.kind) {
+                                        Button {
+                                            if !model.selectedIDs.contains(item.id) { model.select(item.id) }
+                                            model.beginContentEdit(item.id)
+                                        } label: { slotIcon("square.and.pencil") }
+                                            .buttonStyle(CardSlotStyle(active: nil)).help("编辑内容 · ⌘E").accessibilityLabel("编辑内容")
+                                    } else { Color.clear.frame(width: 24, height: 24) }
+                                    Button { model.showDetail(id: item.id) } label: {
+                                        if detailPending { ProgressView().controlSize(.mini).frame(width: 24, height: 24) } else { slotIcon("info.circle") }
+                                    }.buttonStyle(CardSlotStyle(active: nil)).help("详情 · ⌘I").accessibilityLabel(detailPending ? "正在准备预览" : "详情")
+                                    Button { model.change(.favorites(model.selectedIDs.contains(item.id) ? model.orderedSelection : [item.id], favoriteState != .all)) } label: {
+                                        slotIcon(favoriteState == .all ? "star.fill" : "star")
+                                    }.buttonStyle(CardSlotStyle(active: favoriteState == .all ? .orange : nil)).help(favoriteState.favoriteTitle).accessibilityLabel(favoriteState.favoriteTitle)
+                                }.transition(.opacity)
+                            }
                         }
-                    }.opacity(slotsVisible ? 1 : 0).allowsHitTesting(slotsVisible).accessibilityHidden(!slotsVisible)
+                        .allowsHitTesting(slotsVisible).accessibilityHidden(!slotsVisible)
                         .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(item.id)) } action: { infoRect = $0 }
                 }
                 if index < 9 && !tiny {
@@ -1787,13 +1792,10 @@ struct ToolbarTabStyle: ButtonStyle {
 /// 卡片槽位按钮：默认次要灰，单按钮悬停/按下才显示强调色与浅底；已收藏常驻橙色，by AI.Coding。
 private struct CardSlotStyle: ButtonStyle {
     let active: Color?
-    /// 槽位隐藏时关闭命中测试，可能收不到移出事件；隐藏即复位悬停态，再出现时不残留强调色。
-    let visible: Bool
-    func makeBody(configuration: Configuration) -> some View { SlotBody(configuration: configuration, active: active, visible: visible) }
+    func makeBody(configuration: Configuration) -> some View { SlotBody(configuration: configuration, active: active) }
     struct SlotBody: View {
         let configuration: Configuration
         let active: Color?
-        let visible: Bool
         @State private var hovering = false
         @Environment(\.accessibilityReduceMotion) private var reduceMotion
         var body: some View {
@@ -1801,7 +1803,6 @@ private struct CardSlotStyle: ButtonStyle {
                 .foregroundStyle(active ?? (hovering || configuration.isPressed ? Color.accentColor : Color.secondary))
                 .background(Color.primary.opacity(configuration.isPressed ? 0.10 : hovering ? 0.06 : 0), in: RoundedRectangle(cornerRadius: LCStyle.Radius.control, style: .continuous))
                 .onHover { hovering = $0 }
-                .onChange(of: visible) { _, shown in if !shown { hovering = false } }
                 .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: hovering)
         }
     }

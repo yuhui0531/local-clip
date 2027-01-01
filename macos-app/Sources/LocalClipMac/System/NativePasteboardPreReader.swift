@@ -138,6 +138,8 @@ final class NativePasteboardPreReader: @unchecked Sendable {
     private var pendingPublication: Int?
     // 只在串行队列上调度。空闲时仅读计数，短时加密仅由实际的新世代触发。
     private var recoveryTimer: DispatchSourceTimer?
+    // 仅为这次监控复用计数查询对象。正文、类型和来源仍逐代重新读取。
+    private var recoveryBoard: NSPasteboard?
     private var monitoringStarted = ContinuousClock.now
     private var lastActivity: ContinuousClock.Instant?
 
@@ -371,8 +373,10 @@ final class NativePasteboardPreReader: @unchecked Sendable {
         guard acceptingHints, !sealed, !boardName.isEmpty, lock.withLock({ $0.active && $0.allowPreRead })
         else { cancelRecovery(); return }
         guard recoveryTimer == nil else { return }
-        let timer = DispatchSource.makeTimerSource(queue: queue)
+        // 30ms 连写中还需给声明稳定和正文 IPC 留出时间，防止系统合并推迟首次补读。
+        let timer = DispatchSource.makeTimerSource(flags: .strict, queue: queue)
         timer.setEventHandler { [weak self] in self?.recoverMissedChange() }
+        recoveryBoard = NSPasteboard(name: .init(boardName))
         recoveryTimer = timer
         monitoringStarted = .now
         armRecoveryTimer()
@@ -389,14 +393,14 @@ final class NativePasteboardPreReader: @unchecked Sendable {
         // 注册成功不等于能收到通知。确认前保护启动首批写入；确认后仍要覆盖首次静默失效。
         else if !lock.withLock({ $0.deliveryVerified }) && monitoringStarted.duration(to: now) < .milliseconds(500) { delay = 8 }
         else { delay = 24 }
-        recoveryTimer?.schedule(deadline: .now() + .milliseconds(delay), leeway: .milliseconds(1))
+        recoveryTimer?.schedule(deadline: .now() + .milliseconds(delay), leeway: .nanoseconds(0))
     }
 
     /// 定时核对只弥补系统提示空洞。没有变化时不打开项目、不发主线程任务。
     private func recoverMissedChange() {
         guard acceptingHints, !sealed, lock.withLock({ $0.active && $0.allowPreRead })
         else { cancelRecovery(); return }
-        let count = NSPasteboard(name: .init(boardName)).changeCount
+        guard let count = recoveryBoard?.changeCount else { return }
         #if DEBUG
         afterRecoverySampleForTesting.withLock { $0 }?(.now)
         #endif
@@ -415,6 +419,7 @@ final class NativePasteboardPreReader: @unchecked Sendable {
     private func cancelRecovery() {
         recoveryTimer?.cancel()
         recoveryTimer = nil
+        recoveryBoard = nil
         lastActivity = nil
         retryWork?.cancel()
         retryWork = nil

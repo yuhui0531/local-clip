@@ -14,7 +14,7 @@ final class CommitStrategy {
         didSet { if pausedForHandoff { closeMetadataReader() } }
     }
     private(set) var peakTemporaryBytes: Int64 = 0
-    private(set) var lastCandidateClipCount: Int64 = 0
+    private(set) var lastPreviewClipCount: Int64 = 0
     private(set) var lastCandidateBytes: Int64 = 0
     /// 创建专用布局；历史日志与待回收候选均纳入实际占用。
     init(root: URL, faults: any StorageFaultInjector = NoStorageFault()) throws {
@@ -184,7 +184,8 @@ final class CommitStrategy {
             try faults.check(.candidateWritten)
             let used = try Self.pageBytes(db)
             peakTemporaryBytes = max(peakTemporaryBytes, used)
-            if try db.scalarInt("SELECT COUNT(*) FROM sqlite_master WHERE name='clips'") == 1 { lastCandidateClipCount = try db.scalarInt("SELECT COUNT(*) FROM clips") }
+            // 仅回滚预演使用条数，正常写入无需扫描整张索引。
+            if dryRun, try db.scalarInt("SELECT COUNT(*) FROM sqlite_master WHERE name='clips'") == 1 { lastPreviewClipCount = try db.scalarInt("SELECT COUNT(*) FROM clips") }
             lastCandidateBytes = used
             if !allowOverQuota && used + pending > quota { throw StoreError.quotaExceeded }
             try faults.check(.candidateValidated)
