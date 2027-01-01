@@ -3,6 +3,25 @@ import Foundation
 import Testing
 @testable import LocalClipCore
 struct SearchRetentionQuotaTests {
+    @Test func expireRechecksDeadlineAndReturnsCurrentRevision() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let clock = TestClock()
+        let store = try HistoryStore(location: root, clock: clock)
+        for value in ["first", "second"] {
+            _ = try await store.ingest(fixture(value), at: clock.now())
+        }
+        let revision = try await store.search(.init()).revision
+        clock.advance(30 * dayMS - 1)
+        let early = try await store.expire(at: clock.now())
+        #expect(early.removed == 0 && early.revision == revision)
+        clock.advance(1)
+        let expired = try await store.expire(at: clock.now())
+        #expect(expired.removed == 2 && expired.revision == revision + 1)
+        let next = try await store.expire(at: clock.now())
+        #expect(next.removed == 0 && next.revision == expired.revision)
+    }
+
     /// SQL文本绑定必须保留内嵌NUL；上下文按字素映射原始NFD和emoji。
     @Test func AC05_embeddedNULAndCanonicalContext() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

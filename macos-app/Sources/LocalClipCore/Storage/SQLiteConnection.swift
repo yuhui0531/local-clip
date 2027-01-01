@@ -4,6 +4,7 @@ import CSQLite
 enum SQLValue { case text(String), integer(Int64), blob(Data), null }
 final class SQLiteConnection {
     private var handle: OpaquePointer?
+    private static let busyTimeout: Int32 = 3000
     private let literalMatcher = SQLLiteralMatcher()
     var longTextMatches: LongTextMatches? {
         get { literalMatcher.windows }
@@ -24,7 +25,7 @@ final class SQLiteConnection {
         guard sqlite3_open_v2(url.path, &handle, flags | SQLITE_OPEN_FULLMUTEX, nil) == SQLITE_OK else {
             if let handle { sqlite3_close(handle) }; handle = nil; throw StoreError.ioFailure
         }
-        sqlite3_busy_timeout(handle, 3000)
+        sqlite3_busy_timeout(handle, Self.busyTimeout)
         // 仅在同一读快照的查询中安装匹配窗口。缓存未覆盖的记录由 COALESCE 惰性读取正文。
         let matcher = Unmanaged.passRetained(literalMatcher).toOpaque()
         guard sqlite3_create_function_v2(handle, "clip_literal_rank", 4, SQLITE_UTF8 | SQLITE_DETERMINISTIC, matcher, { context, count, values in
@@ -72,6 +73,24 @@ final class SQLiteConnection {
     func close() throws {
         if let handle { guard sqlite3_close(handle) == SQLITE_OK else { throw StoreError.ioFailure }; self.handle = nil }
     }
+    var isInAutocommit: Bool {
+        guard let handle else { return false }
+        return sqlite3_get_autocommit(handle) != 0
+    }
+    /// 路径在打开期间被换走又换回时，仅比较前后的路径属性不足以验证已打开的文件。
+    var mainFileStillAtPath: Bool {
+        guard let handle else { return false }
+        var moved: Int32 = 1
+        return sqlite3_file_control(handle, "main", SQLITE_FCNTL_HAS_MOVED, &moved) == SQLITE_OK && moved == 0
+    }
+    var needsWritableRecovery: Bool {
+        guard let handle else { return false }
+        let code = sqlite3_extended_errcode(handle)
+        // SQLite 的扩展码是带位运算的 C 宏，Swift 未导入。
+        let readonlyRecovery = SQLITE_READONLY | (1 << 8)
+        let readonlyRollback = SQLITE_READONLY | (3 << 8)
+        return code == readonlyRecovery || code == readonlyRollback
+    }
     /// 仅在搜索专用连接启用。同步 SQLite 回调沿用当前 Swift 任务，写事务不安装中断器。
     func enableSearchCancellation() {
         sqlite3_progress_handler(handle, 2048, { _ in Task.isCancelled ? 1 : 0 }, nil)
@@ -108,6 +127,19 @@ final class SQLiteConnection {
     }
     /// 所有动态载荷参数绑定，不拼接正文。
     func run(_ sql: String, _ values: [SQLValue] = []) throws { try statement(sql, values) { try check(sqlite3_step($0)) } }
+    /// 版本与文档取自同一行，直接复制 SQLite 的 UTF-8 字节，避免有损文本转换。
+    func readSettingsDocument(expectedVersion: Int64) throws -> Data {
+        try statement("SELECT schemaVersion,document FROM settings WHERE singletonID=1", []) { stmt in
+            let result = sqlite3_step(stmt)
+            try check(result)
+            guard result == SQLITE_ROW,
+                  sqlite3_column_type(stmt, 0) == SQLITE_INTEGER,
+                  sqlite3_column_int64(stmt, 0) == expectedVersion else { throw StoreError.incompatibleSchema }
+            guard sqlite3_column_type(stmt, 1) == SQLITE_TEXT,
+                  let document = sqlite3_column_text(stmt, 1) else { throw StoreError.invalidSettings }
+            return Data(bytes: document, count: Int(sqlite3_column_bytes(stmt, 1)))
+        }
+    }
     /// 读取轻量行；调用方选择是否包含 BLOB。
     func rows(_ sql: String, _ values: [SQLValue] = []) throws -> [[String: SQLValue]] {
         try mapRows(sql, values) { $0 }
@@ -161,6 +193,20 @@ final class SQLiteConnection {
         guard try scalarInt("PRAGMA foreign_keys") == 1, try scalarInt("PRAGMA synchronous") == 2,
               try scalarInt("PRAGMA secure_delete") == 1,
               try scalarText("PRAGMA journal_mode") == "delete" else { throw StoreError.ioFailure }
+    }
+    /// 复用探测不能再消耗一次锁等待预算，遇到独占锁交由常规连接处理。
+    func probeMetadataVersion(configuring: Bool = false) throws -> Int64 {
+        guard let handle else { throw StoreError.ioFailure }
+        sqlite3_busy_timeout(handle, 0)
+        defer { sqlite3_busy_timeout(handle, Self.busyTimeout) }
+        if configuring { try configureMetadataRead() }
+        return try scalarInt("PRAGMA main.data_version")
+    }
+    /// 专用连接由 READONLY 打开，禁用临时写入，并限制读完后保留的页缓存。
+    func configureMetadataRead() throws {
+        try exec("PRAGMA query_only=ON; PRAGMA cache_size=-512; PRAGMA mmap_size=0")
+        guard try scalarInt("PRAGMA query_only") == 1,
+              try scalarText("PRAGMA main.journal_mode") == "delete" else { throw StoreError.ioFailure }
     }
 }
 extension SQLValue {

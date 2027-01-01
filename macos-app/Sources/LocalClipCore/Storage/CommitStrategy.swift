@@ -6,21 +6,33 @@ final class CommitStrategy {
     let databaseURL: URL
     let staging: URL
     let faults: any StorageFaultInjector
-    var pausedForHandoff = false
+    private let databasePath: String
+    private let journalPath: String
+    private let walPath: String
+    private var metadataReader: MetadataReader?
+    var pausedForHandoff = false {
+        didSet { if pausedForHandoff { closeMetadataReader() } }
+    }
     private(set) var peakTemporaryBytes: Int64 = 0
     private(set) var lastCandidateClipCount: Int64 = 0
     private(set) var lastCandidateBytes: Int64 = 0
     /// 创建专用布局；历史日志与待回收候选均纳入实际占用。
     init(root: URL, faults: any StorageFaultInjector = NoStorageFault()) throws {
         self.root = root; self.faults = faults
-        databaseURL = root.appendingPathComponent("History/history.sqlite")
+        let databaseURL = root.appendingPathComponent("History/history.sqlite")
+        self.databaseURL = databaseURL
         staging = root.appendingPathComponent("Staging")
+        let databasePath = databaseURL.path
+        self.databasePath = databasePath
+        journalPath = databasePath + "-journal"
+        walPath = databasePath + "-wal"
         try FileManager.default.createDirectory(at: databaseURL.deletingLastPathComponent(), withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true)
     }
     /// 首次初始化在独立候选内完成并rename发布，不能留下半份 schema。
     func initialize(_ body: (SQLiteConnection) throws -> Void) throws {
         guard !FileManager.default.fileExists(atPath: databaseURL.path) else { return }
+        closeMetadataReader()
         try create(body)
     }
     /// 每次访问一个连接，actor 调用期间没有 await。
@@ -31,6 +43,68 @@ final class CommitStrategy {
         let result = try body(db)
         try db.close()
         return result
+    }
+    /// 仅同步元数据读取使用。搜索状态、临时表及写入各自使用独立连接。
+    func readMetadata<T>(_ body: (SQLiteConnection) throws -> T) throws -> T {
+        try requireActive()
+        guard let stamp = MetadataStamp(path: databasePath),
+              Self.isMissing(journalPath), Self.isMissing(walPath),
+              let db = metadataConnection(for: stamp) else {
+            closeMetadataReader()
+            // 原有读路径负责热日志恢复及数据库模式的校验和处理。
+            return try readUncachedMetadata(body)
+        }
+        do {
+            let result = try body(db)
+            if !db.isInAutocommit || MetadataStamp(path: databasePath) != stamp { closeMetadataReader() }
+            return result
+        } catch {
+            // 外部进程可能在检查后开始写入并留下热日志。旧读路径可完成回滚。
+            let needsRecovery = db.needsWritableRecovery
+            closeMetadataReader()
+            if needsRecovery { return try readUncachedMetadata(body) }
+            throw error
+        }
+    }
+
+    private func readUncachedMetadata<T>(_ body: (SQLiteConnection) throws -> T) throws -> T {
+        try read { db in
+            try db.configureMetadataRead()
+            return try body(db)
+        }
+    }
+
+    private func metadataConnection(for stamp: MetadataStamp) -> SQLiteConnection? {
+        if let current = metadataReader, current.db.mainFileStillAtPath {
+            if current.stamp == stamp { return current.db }
+            // SQLite 与文件戳都确认同一文件的更新后，才可继续使用此连接。
+            // 单独修改文件内容又保持 SQLite 页头不变时，必须用新连接读磁盘。
+            if current.stamp.hasSameIdentityAndPermissions(as: stamp), access(databasePath, R_OK) == 0,
+               let version = try? current.db.probeMetadataVersion(), version != current.version,
+               MetadataStamp(path: databasePath) == stamp {
+                metadataReader = .init(db: current.db, stamp: stamp, version: version)
+                return current.db
+            }
+            closeMetadataReader()
+        } else if metadataReader != nil {
+            closeMetadataReader()
+        }
+        guard let db = try? SQLiteConnection(databaseURL, readonly: true),
+              let version = try? db.probeMetadataVersion(configuring: true),
+              db.mainFileStillAtPath,
+              MetadataStamp(path: databasePath) == stamp else { return nil }
+        metadataReader = .init(db: db, stamp: stamp, version: version)
+        return db
+    }
+
+    private func closeMetadataReader() {
+        try? metadataReader?.db.close()
+        metadataReader = nil
+    }
+
+    private static func isMissing(_ path: String) -> Bool {
+        var info = stat()
+        return lstat(path, &info) != 0 && errno == ENOENT
     }
     /// 实际文件长度，包括目录下 SQLite 日志、派生和垃圾，不假装失败为零。
     static func bytes(_ directory: URL, countHardLinksOnce: Bool = false) throws -> Int64 {
@@ -61,6 +135,7 @@ final class CommitStrategy {
     /// 清理失败的 staging 留存并在 usage 计量。
     func recover() throws -> Int64 {
         try requireActive()
+        closeMetadataReader()
         for file in try FileManager.default.contentsOfDirectory(at: staging, includingPropertiesForKeys: nil) {
             do { try FileManager.default.removeItem(at: file) } catch { /* 无法回收时仍纳入容量，不能报已释放。 */ }
         }
@@ -172,5 +247,40 @@ final class CommitStrategy {
         guard descriptor >= 0 else { throw StoreError.postCommitUnavailable }
         defer { Darwin.close(descriptor) }
         guard fsync(descriptor) == 0 else { throw StoreError.postCommitUnavailable }
+    }
+}
+
+private struct MetadataReader {
+    let db: SQLiteConnection
+    let stamp: MetadataStamp
+    let version: Int64
+}
+
+private struct MetadataStamp: Equatable {
+    let device: dev_t
+    let inode: ino_t
+    let mode: mode_t
+    let owner: uid_t
+    let group: gid_t
+    let flags: UInt32
+    let size: off_t
+    let mtimeSeconds: time_t
+    let mtimeNanos: Int
+    let ctimeSeconds: time_t
+    let ctimeNanos: Int
+
+    init?(path: String) {
+        var info = stat()
+        guard lstat(path, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { return nil }
+        device = info.st_dev; inode = info.st_ino
+        mode = info.st_mode; owner = info.st_uid; group = info.st_gid; flags = info.st_flags
+        size = info.st_size
+        mtimeSeconds = info.st_mtimespec.tv_sec; mtimeNanos = info.st_mtimespec.tv_nsec
+        ctimeSeconds = info.st_ctimespec.tv_sec; ctimeNanos = info.st_ctimespec.tv_nsec
+    }
+
+    func hasSameIdentityAndPermissions(as other: Self) -> Bool {
+        device == other.device && inode == other.inode && mode == other.mode &&
+        owner == other.owner && group == other.group && flags == other.flags
     }
 }

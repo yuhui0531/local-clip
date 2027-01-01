@@ -44,6 +44,11 @@ public actor HistoryStore: HistoryRepository, ClipboardOutputRepository {
     private var previews: [UUID: (preview: ChangePreview, selection: SearchValidity?)] = [:]
     var unavailable = false
     private let allowSmallQuota: Bool
+    // 仅复用按本实例配额规则成功校验的解码结果，每次仍以库里的版本和原始字节为准。
+    private var decodedSettings: (document: Data, value: SettingsSnapshot)?
+    #if DEBUG
+    private(set) var settingsDecodeCount = 0
+    #endif
     // 打开阶段已校验库；仅首次恢复复用，后续恢复仍重新检查，by AI.Coding。
     private var openingValidation: DatabaseStamp?
     struct DatabaseStamp: Equatable {
@@ -83,7 +88,7 @@ public actor HistoryStore: HistoryRepository, ClipboardOutputRepository {
               (try? db.scalarInt("PRAGMA main.data_version")) == version else { return nil }
         return stamp
     }
-    // 仅在同步入库操作内部复用配置；操作结束即释放，不缓存跨调用的持久状态，by AI.Coding。
+    // 同步入库操作内复用同一策略快照，操作结束即释放，by AI.Coding。
     private var operationSettings: SettingsSnapshot?
     // finalize闭包结果保持actor隔离；同步事务无await，失败时统一清空，by AI.Coding。
     private var mutationRemovedIDs = Set<ClipID>()
@@ -215,11 +220,21 @@ public actor HistoryStore: HistoryRepository, ClipboardOutputRepository {
         invalidateSearchCache()
         strategy.pausedForHandoff = false
     }
-    /// 返回当前持久配置。
+    /// 返回当前持久配置，只有确认版本与文档字节后才复用解码结果。
     public func settings() throws -> SettingsSnapshot {
         try requireAvailable()
         if let operationSettings { return operationSettings }
-        return try strategy.read { try Schema.readSettings($0, allowSmallQuota: allowSmallQuota) }
+        return try strategy.readMetadata { db in
+            let document = try db.readSettingsDocument(expectedVersion: Schema.version)
+            // 修订号可能相同，Swift String 相等也不等同于持久化字节相等。
+            if let decodedSettings, decodedSettings.document == document { return decodedSettings.value }
+            let value = try Schema.decodeSettings(document, allowSmallQuota: allowSmallQuota)
+            decodedSettings = (document, value)
+            #if DEBUG
+            settingsDecodeCount += 1
+            #endif
+            return value
+        }
     }
     /// 名称只更新轻量元数据，原始表示与采集策略版本保持不变，by AI.Coding。
     public func renameClip(id: ClipID, title: String) throws {
@@ -277,7 +292,7 @@ public actor HistoryStore: HistoryRepository, ClipboardOutputRepository {
     /// 持久分类列表不与历史载荷混存；顺序按创建时间稳定排列。
     public func categories() throws -> [ClipCategory] {
         try requireAvailable()
-        return try strategy.read { db in
+        return try strategy.readMetadata { db in
             try db.rows("SELECT * FROM categories ORDER BY position,id").map { .init(id: $0.text("id"), name: $0.text("name"), colorHex: $0.text("colorHex"), position: Int($0.int("position"))) }
         }
     }
@@ -594,7 +609,7 @@ public actor HistoryStore: HistoryRepository, ClipboardOutputRepository {
                 && text.map(BasicTextDecoder.isBlank) == true
         }) { return .skipped(.blank) }
         let hash = digests.fingerprint
-        let existing = try strategy.read { db -> [String: SQLValue]? in
+        let existing = try strategy.readMetadata { db -> [String: SQLValue]? in
             guard let row = try db.rows("SELECT *, (\(protectedSQL)) AS isProtected FROM clips WHERE contentHash=?", [.text(hash)]).first,
                   visible(row, at: at, settings: settings) else { return nil }
             try verifyDuplicateRepresentations(db, id: row.text("id"), payload: payload, digests: digests.representations)
@@ -602,7 +617,7 @@ public actor HistoryStore: HistoryRepository, ClipboardOutputRepository {
         }
         let id = existing?.text("id") ?? UUID().uuidString
         // 提交后不可用时 caller 不可重放；同 operationID 再调用不增加次数。
-        if let existing, try strategy.read({ try $0.scalarText("SELECT lastOperationID FROM store_meta") }) == snapshot.captureID {
+        if let existing, try strategy.readMetadata({ try $0.scalarText("SELECT lastOperationID FROM store_meta") }) == snapshot.captureID {
             return .deduplicated(existing.text("id"))
         }
         // 先按时间比较，同一毫秒内按采集顺序，迟到的旧快照仅增加复制次数。
@@ -2199,10 +2214,16 @@ public actor HistoryStore: HistoryRepository, ClipboardOutputRepository {
     public func expire(at: Instant) throws -> ChangeResult {
         let settings = try settings()
         guard let cutoff = retentionCutoff(settings: settings, at: at) else {
-            return .init(removed: 0, reclaimedBytes: 0, revision: try strategy.read { try self.revision($0) })
+            return .init(removed: 0, reclaimedBytes: 0, revision: try strategy.readMetadata { try revision($0) })
         }
-        let count = try strategy.read { try $0.scalarInt("SELECT COUNT(*) FROM clips WHERE \(ordinarySQL) AND \(captureTimeSQL)<=?", [.integer(cutoff)]) }
-        if count == 0 { return .init(removed: 0, reclaimedBytes: 0, revision: try strategy.read { try self.revision($0) }) }
+        // 采集事务已经做过到期清理。仍用当前时刻复查跨过的期限，命中首条即停止。
+        let unchanged = try strategy.readMetadata { db -> ChangeResult? in
+            if try db.scalarInt("SELECT EXISTS(SELECT 1 FROM clips WHERE \(ordinarySQL) AND \(captureTimeSQL)<=?)", [.integer(cutoff)]) != 0 {
+                return nil
+            }
+            return .init(removed: 0, reclaimedBytes: 0, revision: try revision(db))
+        }
+        if let unchanged { return unchanged }
         let before = try? strategy.measuredBytes()
         let commit = try mutate(quota: settings.quotaBytes, allowOverQuota: true) { db in
             try db.run("DELETE FROM clips WHERE \(ordinarySQL) AND \(captureTimeSQL)<=?", [.integer(cutoff)])

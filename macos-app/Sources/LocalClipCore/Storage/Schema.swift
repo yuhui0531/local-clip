@@ -128,11 +128,16 @@ enum Schema {
         let document = String(decoding: try JSONEncoder().encode(settings), as: UTF8.self)
         try db.run("INSERT OR REPLACE INTO settings VALUES(1,?,?)", [.integer(version), .text(document)])
     }
-    /// 迁移前和每次读取均按写入规则校验，异常值不能参与自动到期或容量淘汰。
+    /// 直接读取时校验单例版本，并按写入规则校验文档。
     static func readSettings(_ db: SQLiteConnection, expectedVersion: Int64 = version, allowSmallQuota: Bool = false) throws -> SettingsSnapshot {
-        guard let row = try db.rows("SELECT * FROM settings WHERE singletonID=1").first,
-              row.int("schemaVersion") == expectedVersion else { throw StoreError.incompatibleSchema }
-        guard let settings = try? JSONDecoder().decode(SettingsSnapshot.self, from: Data(row.text("document").utf8)) else {
+        try decodeSettings(db.readSettingsDocument(expectedVersion: expectedVersion), allowSmallQuota: allowSmallQuota)
+    }
+
+    /// 只接受完整的 UTF-8 JSON，异常值不能参与采集、自动到期或容量淘汰。
+    static func decodeSettings(_ document: Data, allowSmallQuota: Bool) throws -> SettingsSnapshot {
+        // JSON 里的 NUL 必须转义。拒绝字面 NUL 可避免把非 UTF-8 文档交给解码器自动识别其他编码。
+        guard !document.contains(0), String(data: document, encoding: .utf8) != nil,
+              let settings = try? JSONDecoder().decode(SettingsSnapshot.self, from: document) else {
             throw StoreError.invalidSettings
         }
         try settings.validate(allowSmallQuota: allowSmallQuota)
