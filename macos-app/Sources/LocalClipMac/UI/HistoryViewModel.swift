@@ -2,6 +2,23 @@
 import AppKit
 import SwiftUI
 import LocalClipCore
+
+/// 后台短间隔变更越密集，越少重建隐藏的 SwiftUI 卡片。单次操作和重新打开不继承退避。
+struct HiddenRefreshCadence {
+    private var previous: ContinuousClock.Instant?
+    private var delay: Duration = .zero
+
+    mutating func next(at now: ContinuousClock.Instant, base: Duration) -> Duration {
+        defer { previous = now }
+        guard let previous, now - previous < max(base * 2, delay) else {
+            delay = base
+            return base
+        }
+        delay = min(max(base, .milliseconds(1500)), delay * 2)
+        return delay
+    }
+}
+
 @MainActor public final class HistoryViewModel: ObservableObject {
     /// 主界面的未提交输入统一参与关闭与切换保护。
     let surfaceEdits = SurfaceEdits()
@@ -30,8 +47,9 @@ import LocalClipCore
     }
     private var thumbnailCleanup: Task<Void, Never>?
     var thumbnailCleanupDelay: Duration = .seconds(30)
-    /// 隐藏期间新增静默300ms后预备首屏；打开前至多等待在途准备80ms，by AI.Coding。
+    /// 单次变更保持 300ms 预热。连续变更时只合并隐藏首屏，打开面板仍立即准备。
     var hiddenRefreshDelay: Duration = .milliseconds(300)
+    private var hiddenCadence = HiddenRefreshCadence()
     private var hiddenRefresh: Task<Void, Never>?
     private(set) var hiddenRefreshGeneration = UUID()
     private(set) var preparingFirstScreen = false
@@ -544,7 +562,11 @@ import LocalClipCore
                 self.assignIfChanged(\.canUndoDeletion, await self.store.undoAvailable())
                 if await self.store.longTextRepairPending { self.resumeIndexRepair() }
                 if !self.panelVisible {
-                    self.hiddenChanges = true; self.prepareHiddenFirstScreen(after: self.hiddenRefreshDelay)
+                    self.hiddenChanges = true
+                    let delay: Duration
+                    if case .changed = event { delay = self.hiddenCadence.next(at: .now, base: self.hiddenRefreshDelay) }
+                    else { delay = self.hiddenRefreshDelay }
+                    self.prepareHiddenFirstScreen(after: delay)
                     // 历史管理窗口可在面板隐藏时增删分类；只刷新共享分类，不改面板筛选与选择，by AI.Coding。
                     await self.reloadCategories()
                     do { self.acceptSettings(try await self.store.settings()) }
@@ -643,6 +665,7 @@ import LocalClipCore
         }
     }
     public func panelVisibilityChanged(_ visible: Bool, forPaste: Bool = false) {
+        hiddenCadence = HiddenRefreshCadence()
         panelVisible = visible
         refreshPastePermissionNotice()
         thumbnailCleanup?.cancel(); thumbnailCleanup = nil

@@ -404,6 +404,45 @@ extension HistoryStore {
         #expect(model.selectedID == model.items.first?.id && model.selectedIDs.count == 1)
     }
     #if DEBUG
+    @Test func hiddenRefreshBackoffIsBoundedAndResetsAfterQuiet() {
+        var cadence = HiddenRefreshCadence()
+        let start = ContinuousClock.now
+        let intervals = [0, 500, 1000, 1700, 3000, 4500, 5100]
+        let delays = intervals.map { offset in
+            cadence.next(at: start + .milliseconds(offset), base: .milliseconds(300))
+        }
+        #expect(delays == [300, 600, 1200, 1500, 1500, 300, 300].map { .milliseconds($0) })
+    }
+
+    /// 连续写入已提交时，隐藏列表只在间隔结束或用户打开时刷新。
+    @Test func hiddenBurstDefersOnlyTheListAndOpenUsesNewestRecord() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try HistoryStore(location: root)
+        let model = makeModel(store)
+        model.panelVisibilityChanged(false)
+        try await model.start()
+        model.capture.stop()
+        try await until { !model.preparingFirstScreen && !model.historyBusy }
+        let queries = model.historyWindowQueryCount
+        let at = SystemClock().now()
+        for i in 0..<4 {
+            let previous = model.hiddenRefreshGeneration
+            let payload = ClipboardPayload([.init([.init(SupportedType.string, Data("burst-\(i)".utf8))])])
+            _ = try await store.ingest(.init(payload: payload), at: at + Int64(i))
+            try await until { model.hiddenRefreshGeneration != previous }
+        }
+        try await Task.sleep(for: .milliseconds(720))
+        #expect(model.hiddenChanges && model.preparingFirstScreen)
+        #expect(model.historyWindowQueryCount == queries)
+        let stored = try await store.search(.init())
+        #expect(stored.items.map(\.preview) == ["burst-3", "burst-2", "burst-1", "burst-0"])
+        await model.awaitHiddenFirstScreen(timeout: .seconds(5))
+        #expect(model.items.first?.preview == "burst-3")
+        #expect(model.selectedID == model.items.first?.id)
+        #expect(!model.preparingFirstScreen && !model.hiddenChanges)
+        #expect(model.historyWindowQueryCount == queries + 1)
+    }
     /// 关闭即裁回首屏；隐藏期间新增在后台备好最新首屏，打开不再查询也不露出旧列表，by AI.Coding。
     @Test func hiddenCapturesPrepareFirstScreenBeforeOpen() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
