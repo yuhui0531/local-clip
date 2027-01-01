@@ -664,7 +664,10 @@ public actor HistoryStore: HistoryRepository, ClipboardOutputRepository {
                 }
             } else {
                 // 过期相同内容以新ID保存，不能复活已过期记录。
-                try db.run("DELETE FROM clips WHERE contentHash=?", [.text(hash)])
+                // 在同一写事务内复查。新内容不需要编译包含级联删除的整套语句。
+                if try db.scalarInt("SELECT EXISTS(SELECT 1 FROM clips WHERE contentHash=?)", [.text(hash)]) != 0 {
+                    try db.run("DELETE FROM clips WHERE contentHash=?", [.text(hash)])
+                }
                 let text = texts.compactMap { $0 }.filter { !BasicTextDecoder.isBlank($0) }.joined(separator: "\n")
                 try db.run("INSERT INTO clips(id,contentHash,firstCopiedAtMs,lastCopiedAtMs,lastCapturedAtMs,copyCount,kind,isFavorite,sourceBundleID,sourceName,sourceBasis,previewText) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)", [.text(id), .text(hash), .integer(at), .integer(at), .integer(at), .integer(1),
                     .text(payload.kind.rawValue), .integer(0), snapshot.source.bundleID.map(SQLValue.text) ?? .null,
@@ -2538,7 +2541,10 @@ public actor HistoryStore: HistoryRepository, ClipboardOutputRepository {
     private func removeExpired(_ db: SQLiteConnection, settings: SettingsSnapshot, at: Instant, preserving id: ClipID? = nil) throws {
         guard let cutoff = retentionCutoff(settings: settings, at: at) else { return }
         if let id {
-            try db.run("DELETE FROM clips WHERE \(ordinarySQL) AND \(captureTimeSQL)<=? AND id<>?", [.integer(cutoff), .text(id)])
+            let condition = "\(ordinarySQL) AND \(captureTimeSQL)<=? AND id<>?"
+            let values: [SQLValue] = [.integer(cutoff), .text(id)]
+            guard try db.scalarInt("SELECT EXISTS(SELECT 1 FROM clips WHERE \(condition))", values) != 0 else { return }
+            try db.run("DELETE FROM clips WHERE \(condition)", values)
         } else {
             try db.run("DELETE FROM clips WHERE \(ordinarySQL) AND \(captureTimeSQL)<=?", [.integer(cutoff)])
         }

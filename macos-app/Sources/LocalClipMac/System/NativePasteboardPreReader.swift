@@ -128,6 +128,7 @@ final class NativePasteboardPreReader: @unchecked Sendable {
         var mainWakePending = false
         var emptyRetryCount: Int?
         var emptyRetryStarted: ContinuousClock.Instant?
+        var healthCheck: (earliest: ContinuousClock.Instant, id: UUID, signal: AsyncStream<Void>.Continuation)?
     }
 
     // These fields belong exclusively to the serial worker, including the exit fence.
@@ -201,7 +202,7 @@ final class NativePasteboardPreReader: @unchecked Sendable {
     private let onMainWake: @Sendable () -> Void
     private let lock = OSAllocatedUnfairLock(initialState: State())
     // 仅在 queue 上访问。
-    private var retryWork: DispatchWorkItem?
+    private var retryWork: DispatchSourceTimer?
     private var pendingUnavailable: (generation: Int, session: UInt64)?
 
     init(boardName: String, clock: any ClipClock, inferFrontmost: Bool, onMainWake: @escaping @Sendable () -> Void) {
@@ -396,7 +397,30 @@ final class NativePasteboardPreReader: @unchecked Sendable {
         recoveryTimer?.schedule(deadline: .now() + .milliseconds(delay), leeway: .nanoseconds(0))
     }
 
-    /// 定时核对只弥补系统提示空洞。没有变化时不打开项目、不发主线程任务。
+    /// 保留独立的健康检查截止时间。工作队列正常时借用最后一次计数核对唤醒，
+    /// 队列被外部提供者阻塞、暂停或退出时仍可独立到期或取消。
+    @MainActor func waitForHealthCheck(until deadline: ContinuousClock.Instant) async {
+        let remaining = ContinuousClock.now.duration(to: deadline)
+        guard remaining > .zero, !Task.isCancelled else { return }
+        // 提前结束 Task.sleep 仍可能留下原到期点的唤醒。独立定时器在任一路径结束时撤销。
+        let id = UUID()
+        let (events, signal) = AsyncStream<Void>.makeStream()
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        timer.setEventHandler { signal.finish() }
+        timer.schedule(deadline: .now() + (remaining / Duration.seconds(1)), leeway: .milliseconds(2))
+        timer.activate()
+        lock.withLock { $0.healthCheck = (deadline - .milliseconds(27), id, signal) }
+        defer {
+            timer.cancel()
+            lock.withLock { state in
+                if state.healthCheck?.id == id { state.healthCheck = nil }
+            }
+        }
+        // 主任务取消时 AsyncStream 会结束等待，不依赖预读队列或下一个定时周期。
+        for await _ in events {}
+    }
+
+    /// 定时核对只弥补系统提示空洞。没有变化时不打开项目。
     private func recoverMissedChange() {
         guard acceptingHints, !sealed, lock.withLock({ $0.active && $0.allowPreRead })
         else { cancelRecovery(); return }
@@ -405,13 +429,19 @@ final class NativePasteboardPreReader: @unchecked Sendable {
         afterRecoverySampleForTesting.withLock { $0 }?(.now)
         #endif
         let hasScheduledRetry = retryWork != nil
-        let unread = lock.withLock { state in
+        let (unread, healthCheck) = lock.withLock { state -> (Bool, AsyncStream<Void>.Continuation?) in
+            var healthCheck: AsyncStream<Void>.Continuation?
+            if let check = state.healthCheck, ContinuousClock.now >= check.earliest {
+                healthCheck = check.signal
+                state.healthCheck = nil
+            }
             guard count != state.baseline, count != state.lastProcessedCount,
-                  count != state.blockedGeneration, count != state.ownReceiptCount else { return false }
-            guard count == state.emptyRetryCount, let started = state.emptyRetryStarted else { return true }
+                  count != state.blockedGeneration, count != state.ownReceiptCount else { return (false, healthCheck) }
+            guard count == state.emptyRetryCount, let started = state.emptyRetryStarted else { return (true, healthCheck) }
             // 若专用任务已取消，保底仍可核对这一代。持续空板到达上限后停止补读。
-            return !hasScheduledRetry && started.duration(to: .now) < .seconds(1)
+            return (!hasScheduledRetry && started.duration(to: .now) < .seconds(1), healthCheck)
         }
+        healthCheck?.finish()
         if unread { handleEventOnWorkerQueue(systemHint: false) }
         armRecoveryTimer()
     }
@@ -800,14 +830,18 @@ final class NativePasteboardPreReader: @unchecked Sendable {
     }
 
     private func scheduleRetry(at deadline: DispatchTime) {
-        let work = DispatchWorkItem { [weak self] in
+        // 声明稳定的 2ms 等待不能被合并到下一次兜底。空板及提供者退避仍使用普通调度。
+        let work = DispatchSource.makeTimerSource(flags: pendingPublication == nil ? [] : .strict, queue: queue)
+        work.setEventHandler { [weak self] in
             guard let self else { return }
             self.pendingUnavailable = nil
+            self.retryWork?.cancel()
             self.retryWork = nil
             self.handleEventOnWorkerQueue(systemHint: false)
         }
         retryWork = work
-        queue.asyncAfter(deadline: deadline, execute: work)
+        work.schedule(deadline: deadline)
+        work.activate()
     }
 
     private func scheduleMainWake() {

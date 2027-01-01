@@ -280,9 +280,13 @@ private final class PasteboardEventLifetime: Sendable {
                 guard let interval = self?.pollInterval(cadence: cadence) else { return }
                 let timeSensitivePreflight = self?.requiresFrontmostPreflight == true && interval <= .milliseconds(20)
                 self?.waitingForNextCheck = true
-                do {
-                    try await clock.sleep(until: previousStart + interval, tolerance: timeSensitivePreflight ? .zero : .milliseconds(2))
-                } catch { return }
+                if let reader = self?.preReader, self?.allowsBackgroundPreRead == true, interval == .milliseconds(500) {
+                    await reader.waitForHealthCheck(until: previousStart + interval)
+                } else {
+                    do {
+                        try await clock.sleep(until: previousStart + interval, tolerance: timeSensitivePreflight ? .zero : .milliseconds(2))
+                    } catch { return }
+                }
                 guard let self, !Task.isCancelled else { return }
                 self.waitingForNextCheck = false
                 previousStart = clock.now
@@ -923,15 +927,17 @@ private final class PasteboardEventLifetime: Sendable {
 
     private func prepare(_ raw: ClipboardSnapshot) -> Task<ClipboardSnapshot, Never> {
         let timing = policy.timingEnabled
-        return Task.detached(priority: .utility) {
-            let started = ContinuousClock.now
-            guard !Task.isCancelled else { return raw }
-            var decoded = ContentDecoder.decode(raw)
-            if !Task.isCancelled, [.image, .mixed].contains(decoded.payload.kind),
-               case .image(let data) = ThumbnailRenderer.render(decoded.payload) { decoded.thumbnail = data }
-            if timing { StageTiming.record("capture_decode", since: started, count: decoded.payload.items.count) }
-            return decoded
-        }
+        return Task.detached(priority: .utility) { Self.decodeForCapture(raw, timing: timing, checkThumbnail: true) }
+    }
+
+    private nonisolated static func decodeForCapture(_ raw: ClipboardSnapshot, timing: Bool, checkThumbnail: Bool) -> ClipboardSnapshot {
+        let started = ContinuousClock.now
+        guard !Task.isCancelled else { return raw }
+        var decoded = ContentDecoder.decode(raw)
+        if checkThumbnail, !Task.isCancelled, [.image, .mixed].contains(decoded.payload.kind),
+           case .image(let data) = ThumbnailRenderer.render(decoded.payload) { decoded.thumbnail = data }
+        if timing { StageTiming.record("capture_decode", since: started, count: decoded.payload.items.count) }
+        return decoded
     }
 
     /// 同步、异步和事件预读都经过此处。按原始快照复核删除，切换采集路径不改变结果。
@@ -946,11 +952,18 @@ private final class PasteboardEventLifetime: Sendable {
                 if epoch == captureEpoch { readDeletions[raw.changeCount] = nil }
             }
             signalQueueSpace()
-            let preparation = nextPreparation ?? prepare(raw)
-            currentPreparation = preparation
-            nextPreparation = nil
-            prepareNextImage()
-            let snapshot = await preparation.value
+            let snapshot: ClipboardSnapshot
+            if raw.payload.isCompactCaptureText && nextPreparation == nil {
+                // 单项、单一 UTF-8 表示且不超过 4 KiB，不必等待后台富文本/缩略图任务。
+                snapshot = Self.decodeForCapture(raw, timing: policy.timingEnabled, checkThumbnail: false)
+                prepareNextImage()
+            } else {
+                let preparation = nextPreparation ?? prepare(raw)
+                currentPreparation = preparation
+                nextPreparation = nil
+                prepareNextImage()
+                snapshot = await preparation.value
+            }
             // stop() 之后可能已有新的 drain 接管队列。
             guard !Task.isCancelled else { return }
             currentPreparation = nil

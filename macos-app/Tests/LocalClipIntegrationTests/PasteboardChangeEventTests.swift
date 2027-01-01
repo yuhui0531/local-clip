@@ -13,6 +13,32 @@ import LocalClipPasteboardEvents
     }
 
     #if DEBUG
+    @Test func workerHealthDeadlineAndCancellationAreIndependentOfPublication() async throws {
+        // 尚未开始监控的队列无法贡献计数样本，独立截止时间仍须生效。
+        let reader = NativePasteboardPreReader(boardName: "", clock: SystemClock(), inferFrontmost: false) {}
+        defer { reader.invalidate() }
+        let deadline = ContinuousClock.now + .milliseconds(60)
+        await reader.waitForHealthCheck(until: deadline)
+        #expect(ContinuousClock.now >= deadline)
+        let wait = Task { await reader.waitForHealthCheck(until: .now + .seconds(10)) }
+        await Task.yield()
+        wait.cancel()
+        let cancelled = ContinuousClock.now
+        await wait.value
+        #expect(cancelled.duration(to: .now) < .seconds(1))
+    }
+
+    @Test func compactCaptureRequiresExactlyOneSmallPlainRepresentation() {
+        let small = Representation(SupportedType.string, Data(repeating: 65, count: 4096))
+        let large = Representation(SupportedType.string, Data(repeating: 65, count: 4097))
+        let html = Representation(SupportedType.html, Data("<b>text</b>".utf8))
+        #expect(ClipboardPayload([.init([small])]).isCompactCaptureText)
+        #expect(!ClipboardPayload([.init([large])]).isCompactCaptureText)
+        #expect(!ClipboardPayload([.init([html])]).isCompactCaptureText)
+        #expect(!ClipboardPayload([.init([small, html])]).isCompactCaptureText)
+        #expect(!ClipboardPayload([.init([small]), .init([small])]).isCompactCaptureText)
+    }
+
     @Test(arguments: ["html", "text", "addsText", "addsSensitive", "addsExcludedSource", "revoked"])
     func publicationWaitRechecksAllTypesAndReadPermission(_ mode: String) async throws {
         let raw = RawBoard()
